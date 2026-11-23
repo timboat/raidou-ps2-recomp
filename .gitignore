@@ -1,0 +1,16 @@
+# Game data and anything built from it: never commit, never publish.
+/game/
+/out/
+/recompiled/
+/build*/
+/ghidra_project/
+/exports/
+*.iso
+*.elf
+*.irx
+*.bin
+# Third-party tools (cloned / downloaded)
+/deps/
+# Logs and test output
+/logs/
+*.log
