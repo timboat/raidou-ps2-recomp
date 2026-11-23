@@ -41,6 +41,44 @@ jobs / workers, one game copy at a time with vsync or a frame cap, no stress tes
   `PS2X_ENABLE_FFMPEG=OFF`: the upstream default downloads a third-party prebuilt FFmpeg; without it, MPEG movies
   show stub frames.
 
-## Open / next
+- Runtime built (Release, `-j 12`): `build/runtime/ps2xRuntime/Release/ps2EntryRunner.exe`, 71 MB, 0 errors.
+  Run: `ps2EntryRunner.exe <repo>\game\SLUS_214.31` (working folder `run/`). The window is a 640x448 raylib
+  window, capped at 60 fps (`SetTargetFPS(60)`), drawn by the runtime's software (CPU) GS.
 
-- See the boot report at the end of this file once the first run is in.
+## 3. First boot runs (2026-11-23)
+
+- **Run 1:** the ELF loads (code 0x100000-0x3AD1D8, data to 0x50F970), entry 0x100008. SIF init. IRX 1
+  `SIO2MAN.IRX` and 2 `PADMAN.IRX` load in ps2xIOP. Then **90 s at pc 0x37AEC0**: `sceCdLayerSearchFile`
+  (0x0037AE08, CD library) binds to the IOP CD search-file RPC server 0x80000597 in a delay loop until it answers,
+  and nothing serves it.
+- **Fix:** a game override, `overrides/zz_raidou_overrides.cpp` (copied into `ps2xRuntime/src/runner`; matched by
+  ELF name SLUS_214.31, entry 0x00100008 and CRC32 0x58ECD41E). It binds 0x0037AE08 to the runtime's
+  `sceCdSearchFile`, which looks files up in the game folder (same fp/name arguments; the layer argument does not
+  matter on a single-layer disc). Rebuilding only that unity batch takes 25 s.
+- **Run 2:**
+  - `sceCdSearchFile` finds `\DDS3.IMG` (LSN 0x100000, 0x47C89000 bytes);
+  - IRX 3-6 load and start: `MCMAN`, `MCSERV`, `MSIFRPC` (prints "Multi-thread available sifrpc module..."), and the
+    game's own `USERIRX\SDFIOP.IRX` (sound);
+  - the first `sceDmaSend` (ch 0x10008000, VIF1);
+  - 7 EE threads.
+- **Now stuck at pc 0x37C3E8:** `sceSifMInitRpc` (0x0037C348, the multi-thread RPC client). It adds a SIF command
+  handler (func_395DA0), sends SIF command 0x80000001 with 0x18 bytes (func_395F30, logged as
+  `[sceSifSendCmd] cid=0x80000001 ... psize=0x18`), then loops `while (func_395A70(1) == 0)`; func_395A70 is likely
+  `sceSifGetSreg(1)`. The IOP's MSIFRPC is supposed to set SIF software register 1 in reply. That write does not
+  reach the EE side.
+
+## What's missing to boot (next steps)
+
+1. **The MSIFRPC handshake:** make the IOP's reply to command 0x80000001 set EE-visible SIF software register 1.
+   Check how ps2xIOP routes SIF commands and SREG writes (upstream added syscalls 0x79 / 0x7A for SIF registers in
+   2c5fbb9). Confirm what func_395A70 is (sceSifGetSreg) and func_395F30 (sceSifSendCmd). Then the game's
+   multi-thread RPC calls to MSIFRPC servers must work, since its file and sound streaming likely goes through
+   them.
+2. **The data archive:** `DDS3.IMG` is opened through sceCdSearchFile and read with `sceCdRead` (runtime handler
+   bound by the analyzer). Check that the reads return the right sectors once boot gets there.
+3. **Sound:** `SDFIOP.IRX` is the game's own sound driver on the IOP. Expect gaps in the SPU2 emulation.
+4. **Graphics:** VIF1 DMA has started. The software GS and the VU1 interpreter will be slow ("performance is very
+   bad for VU and GS" upstream). A GPU GS renderer is the long-term fix, like Demon's Souls' D3D12 work.
+5. **Better function boundaries:** an Emotion Engine language add-on for Ghidra 12.1.3, then
+   `ExportPS2Functions.java`, would replace the analyzer's heuristics (992 unresolved computed jumps today).
+6. **Movies:** FFmpeg is off (stub frames). Building FFmpeg ourselves, or a vetted prebuilt, would turn it on.
