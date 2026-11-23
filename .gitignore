@@ -14,3 +14,4 @@
 # Logs and test output
 /logs/
 *.log
+/run/
