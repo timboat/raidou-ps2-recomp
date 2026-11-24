@@ -1,3 +1,15 @@
+diff --git a/ps2xIOP/CMakeLists.txt b/ps2xIOP/CMakeLists.txt
+index f8d3e44..cb06155 100644
+--- a/ps2xIOP/CMakeLists.txt
++++ b/ps2xIOP/CMakeLists.txt
+@@ -12,6 +12,7 @@ add_library(ps2_iop STATIC
+     src/emulator/core/iop_cpu.cpp
+     src/emulator/core/iop_kernel.cpp
+     src/emulator/core/iop_memory.cpp
++    src/emulator/core/iop_spu2.cpp
+     src/emulator/services/iop_module_loader.cpp
+     src/emulator/services/iop_rpc.cpp
+     src/emulator/imports/iop_cdvd.cpp
 diff --git a/ps2xIOP/include/ps2x/iop/iop_host.h b/ps2xIOP/include/ps2x/iop/iop_host.h
 index 1eceb08..66c29e5 100644
 --- a/ps2xIOP/include/ps2x/iop/iop_host.h
@@ -268,7 +280,7 @@ index 4832d8f..6e717d3 100644
      {
          IopThread *best = nullptr;
 diff --git a/ps2xIOP/src/emulator/core/iop_kernel.h b/ps2xIOP/src/emulator/core/iop_kernel.h
-index 4977102..9ef2271 100644
+index 4977102..be4e9f2 100644
 --- a/ps2xIOP/src/emulator/core/iop_kernel.h
 +++ b/ps2xIOP/src/emulator/core/iop_kernel.h
 @@ -4,6 +4,7 @@
@@ -304,7 +316,15 @@ index 4977102..9ef2271 100644
          void delayCurrentUntil(uint64_t wakeCycle, IopCpuState &cpu);
  
          [[nodiscard]] IopThread *beginNextReady(uint64_t currentCycle);
-@@ -86,6 +93,16 @@ namespace ps2x::iop::detail
+@@ -67,6 +74,7 @@ namespace ps2x::iop::detail
+         void terminateThreadsInRange(uint32_t base, uint32_t size);
+ 
+         [[nodiscard]] size_t threadCount() const noexcept { return m_threads.size(); }
++        [[nodiscard]] const std::map<int, IopThread> &threads() const noexcept { return m_threads; }
+ 
+     private:
+         struct Semaphore
+@@ -86,6 +94,16 @@ namespace ps2x::iop::detail
              uint32_t option = 0;
          };
  
@@ -321,7 +341,7 @@ index 4977102..9ef2271 100644
          [[nodiscard]] bool referThreadStatus(int id, uint32_t outputAddress);
          void wakeOneSemaphore(int id);
          [[nodiscard]] static bool eventSatisfied(const EventFlag &event, uint32_t bits, uint32_t mode);
-@@ -95,6 +112,9 @@ namespace ps2x::iop::detail
+@@ -95,6 +113,9 @@ namespace ps2x::iop::detail
          std::map<int, IopThread> m_threads;
          std::map<int, Semaphore> m_semaphores;
          std::map<int, EventFlag> m_eventFlags;
@@ -331,6 +351,560 @@ index 4977102..9ef2271 100644
          uint32_t m_nextThreadId = 1;
          uint32_t m_nextSemaphoreId = 1;
          uint32_t m_nextEventFlagId = 1;
+diff --git a/ps2xIOP/src/emulator/core/iop_memory.cpp b/ps2xIOP/src/emulator/core/iop_memory.cpp
+index 25e9b36..9bb78d3 100644
+--- a/ps2xIOP/src/emulator/core/iop_memory.cpp
++++ b/ps2xIOP/src/emulator/core/iop_memory.cpp
+@@ -1,6 +1,7 @@
+ #include "iop_memory.h"
+ 
+ #include <algorithm>
++#include <cstdio>
+ #include <cstring>
+ 
+ namespace ps2x::iop::detail
+@@ -37,6 +38,7 @@ namespace ps2x::iop::detail
+         m_interruptMask = 0;
+         m_interruptControl = 1;
+         m_dmaStart.reset();
++        m_spu2.reset();
+     }
+ 
+     uint32_t IopMemory::physicalAddress(uint32_t address) noexcept
+@@ -51,6 +53,8 @@ namespace ps2x::iop::detail
+             return m_ram[phys];
+         if (phys >= ScratchBase && phys < ScratchBase + ScratchSize)
+             return m_scratch[phys - ScratchBase];
++        if (Spu2::contains(phys))
++            return static_cast<uint8_t>(m_spu2.read16(phys & ~1u) >> ((phys & 1u) * 8u));
+         const uint32_t value = readHardware32(phys & ~3u);
+         return static_cast<uint8_t>(value >> ((phys & 3u) * 8u));
+     }
+@@ -64,6 +68,8 @@ namespace ps2x::iop::detail
+             std::memcpy(&value, m_ram.data() + phys, sizeof(value));
+             return value;
+         }
++        if ((phys & 1u) == 0u && Spu2::contains(phys))
++            return m_spu2.read16(phys);
+         return static_cast<uint16_t>(read8(address) | (static_cast<uint16_t>(read8(address + 1u)) << 8u));
+     }
+ 
+@@ -105,6 +111,13 @@ namespace ps2x::iop::detail
+             m_scratch[phys - ScratchBase] = value;
+             return;
+         }
++        if (Spu2::contains(phys))
++        {
++            const uint32_t shift16 = (phys & 1u) * 8u;
++            const uint16_t current16 = m_spu2.read16(phys & ~1u);
++            m_spu2.write16(phys & ~1u, static_cast<uint16_t>((current16 & ~(0xFFu << shift16)) | (static_cast<uint32_t>(value) << shift16)));
++            return;
++        }
+         const uint32_t aligned = phys & ~3u;
+         uint32_t current = readHardware32(aligned);
+         const uint32_t shift = (phys & 3u) * 8u;
+@@ -121,6 +134,11 @@ namespace ps2x::iop::detail
+             markOwned(phys, sizeof(value));
+             return;
+         }
++        if ((phys & 1u) == 0u && Spu2::contains(phys))
++        {
++            m_spu2.write16(phys, value);
++            return;
++        }
+         write8(address, static_cast<uint8_t>(value));
+         write8(address + 1u, static_cast<uint8_t>(value >> 8u));
+     }
+@@ -213,6 +231,8 @@ namespace ps2x::iop::detail
+ 
+     uint32_t IopMemory::readHardware32(uint32_t address) const
+     {
++        if (Spu2::contains(address))
++            return static_cast<uint32_t>(m_spu2.read16(address)) | (static_cast<uint32_t>(m_spu2.read16(address + 2u)) << 16u);
+         const auto value = m_hardware.find(address);
+         if (value != m_hardware.end())
+             return value->second;
+@@ -231,6 +251,12 @@ namespace ps2x::iop::detail
+ 
+     void IopMemory::writeHardware32(uint32_t address, uint32_t value)
+     {
++        if (Spu2::contains(address))
++        {
++            m_spu2.write16(address, static_cast<uint16_t>(value));
++            m_spu2.write16(address + 2u, static_cast<uint16_t>(value >> 16u));
++            return;
++        }
+         switch (address)
+         {
+         case 0x1F801070u:
+@@ -252,27 +278,15 @@ namespace ps2x::iop::detail
+ 
+         const bool secondCore = address == kDmaSpu1Chcr;
+         m_hardware[address] = value & ~kDmaStart;
+-
+-        const uint32_t statusAddress = 0x1F900344u + (secondCore ? 0x400u : 0u);
+-        const uint32_t alignedStatus = statusAddress & ~3u;
+-        const uint32_t shift = (statusAddress & 2u) * 8u;
+-        uint32_t status = 0u;
+-        if (const auto current = m_hardware.find(alignedStatus); current != m_hardware.end())
+-            status = current->second;
+-        status |= 0x80u << shift;
+-        m_hardware[alignedStatus] = status;
+-
+-        const uint32_t blockControlAddress = address - sizeof(uint32_t);
+-        uint32_t blockControl = 0u;
+-        if (const auto current = m_hardware.find(blockControlAddress); current != m_hardware.end())
+-            blockControl = current->second;
++        const uint32_t base = address - 8u;
++        const uint32_t madr = m_hardware.count(base) ? m_hardware.at(base) : 0u;
++        const uint32_t blockControl = m_hardware.count(base + 4u) ? m_hardware.at(base + 4u) : 0u;
+         const uint32_t wordsPerBlock = std::max<uint32_t>(blockControl & 0xFFFFu, 1u);
+         const uint32_t blockCount = std::max<uint32_t>(blockControl >> 16u, 1u);
+-        const uint64_t transferWords = static_cast<uint64_t>(wordsPerBlock) * blockCount;
+-        m_dmaStart = DmaStart{
+-            secondCore ? kDmaSpu1Irq : kDmaSpu0Irq,
+-            std::max<uint64_t>(transferWords * 2u, 64u),
+-        };
++        const uint64_t bytes = static_cast<uint64_t>(wordsPerBlock) * blockCount * 4u;
++        const uint64_t delay = m_spu2.dma(secondCore ? 1 : 0, m_ram.data(), RamSize, madr,
++                                          static_cast<uint32_t>(std::min<uint64_t>(bytes, Spu2::RamBytes)), (value & 1u) != 0u);
++        m_dmaStart = DmaStart{secondCore ? kDmaSpu1Irq : kDmaSpu0Irq, delay};
+     }
+ 
+     std::optional<IopMemory::DmaStart> IopMemory::takeDmaStart() noexcept
+diff --git a/ps2xIOP/src/emulator/core/iop_memory.h b/ps2xIOP/src/emulator/core/iop_memory.h
+index a932a5d..048e54b 100644
+--- a/ps2xIOP/src/emulator/core/iop_memory.h
++++ b/ps2xIOP/src/emulator/core/iop_memory.h
+@@ -8,6 +8,8 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#include "iop_spu2.h"
++
+ namespace ps2x::iop::detail
+ {
+     class IopMemory
+@@ -68,6 +70,8 @@ namespace ps2x::iop::detail
+         void setInterruptControl(uint32_t value) noexcept { m_interruptControl = value & 1u; }
+ 
+         [[nodiscard]] std::optional<DmaStart> takeDmaStart() noexcept;
++        // Runs the SPU2 voices to IOP cycle `cycle`; true when the SPU2 interrupt (Spu2::Irq) is due.
++        bool advanceSpu2(uint64_t cycle) { return m_spu2.advance(cycle); }
+         [[nodiscard]] std::span<const uint8_t> ram() const noexcept { return m_ram; }
+ 
+         [[nodiscard]] static uint32_t physicalAddress(uint32_t address) noexcept;
+@@ -87,5 +91,6 @@ namespace ps2x::iop::detail
+         uint32_t m_interruptMask = 0;
+         uint32_t m_interruptControl = 1;
+         std::optional<DmaStart> m_dmaStart;
++        mutable Spu2 m_spu2; // reads have side effects (IRQINFO clears)
+     };
+ }
+diff --git a/ps2xIOP/src/emulator/core/iop_spu2.cpp b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+new file mode 100644
+index 0000000..1f68d90
+--- /dev/null
++++ b/ps2xIOP/src/emulator/core/iop_spu2.cpp
+@@ -0,0 +1,318 @@
++#include "iop_spu2.h"
++
++#include <algorithm>
++#include <cstring>
++
++namespace ps2x::iop::detail
++{
++    namespace
++    {
++        // Offsets inside one core's register block (core 1 = +0x400).
++        constexpr uint32_t kCoreStride = 0x400u;
++        constexpr uint32_t kVoiceParams = 0x000u; // + voice * 0x10: VOLL VOLR PITCH ADSR1 ADSR2 ENVX VOLXL VOLXR
++        constexpr uint32_t kPitch = 0x4u;
++        constexpr uint32_t kEnvx = 0xAu;
++        constexpr uint32_t kAttr = 0x19Au;
++        constexpr uint32_t kIrqa = 0x19Cu; // hi, lo
++        constexpr uint32_t kKon = 0x1A0u;  // voices 0-15, 16-23
++        constexpr uint32_t kKoff = 0x1A4u;
++        constexpr uint32_t kTsa = 0x1A8u; // hi, lo
++        constexpr uint32_t kData = 0x1ACu;
++        constexpr uint32_t kAdmas = 0x1B0u;
++        constexpr uint32_t kVoiceAddr = 0x1C0u; // + voice * 0xC: SSA hi/lo, LSAX hi/lo, NAX hi/lo
++        constexpr uint32_t kEndx = 0x340u;     // voices 0-15, 16-23
++        constexpr uint32_t kStatx = 0x344u;
++        constexpr uint32_t kIrqInfo = 0x7C2u;
++
++        constexpr uint16_t kAttrIrqEnable = 1u << 6;
++        constexpr uint16_t kStatxDmaReady = 1u << 7;
++
++        constexpr uint32_t kAddressMask = 0xFFFFFu; // halfwords
++        constexpr uint32_t kBlockSamples = 28u;
++        constexpr uint64_t kCyclesPerSample = 768u; // 36.864 MHz / 48 kHz
++
++        constexpr uint8_t kFlagLoopEnd = 1u;
++        constexpr uint8_t kFlagLoopRepeat = 2u;
++        constexpr uint8_t kFlagLoopStart = 4u;
++    }
++
++    Spu2::Spu2()
++        : m_ram(RamBytes)
++    {
++        reset();
++    }
++
++    void Spu2::reset()
++    {
++        m_regs.fill(0u);
++        std::fill(m_ram.begin(), m_ram.end(), uint8_t{0});
++        m_cores = {};
++        m_cycle = 0u;
++        m_sampleCarry = 0u;
++        m_irqPending = false;
++        m_irqInfo = 0u;
++    }
++
++    void Spu2::setAddress(uint32_t hiOffset, uint32_t value)
++    {
++        reg(hiOffset) = static_cast<uint16_t>((value >> 16) & 0xFu);
++        reg(hiOffset + 2u) = static_cast<uint16_t>(value);
++    }
++
++    uint16_t Spu2::read16(uint32_t phys)
++    {
++        const uint32_t offset = (phys - Base) & ~1u;
++        if (offset == kIrqInfo)
++        {
++            const uint16_t info = m_irqInfo; // cleared by the read, as LIBSD's handler expects
++            m_irqInfo = 0u;
++            return info;
++        }
++        if (offset >= 0x760u)
++            return reg(offset);
++
++        const int core = offset >= kCoreStride ? 1 : 0;
++        const uint32_t local = offset - static_cast<uint32_t>(core) * kCoreStride;
++        Core &c = m_cores[core];
++
++        if (local < 24u * 0x10u)
++        {
++            const int voice = static_cast<int>(local / 0x10u);
++            if ((local & 0xFu) == kEnvx)
++                return c.voices[voice].active && !c.voices[voice].released ? 0x7FFFu : 0u;
++            return reg(offset);
++        }
++        if (local >= kVoiceAddr && local < kVoiceAddr + 24u * 0xCu)
++        {
++            const int voice = static_cast<int>((local - kVoiceAddr) / 0xCu);
++            const uint32_t field = (local - kVoiceAddr) % 0xCu;
++            if (field == 8u)
++                return static_cast<uint16_t>((c.voices[voice].nax >> 16) & 0xFu);
++            if (field == 10u)
++                return static_cast<uint16_t>(c.voices[voice].nax);
++            return reg(offset);
++        }
++        switch (local)
++        {
++        case kEndx:
++            return static_cast<uint16_t>(c.endx);
++        case kEndx + 2u:
++            return static_cast<uint16_t>(c.endx >> 16);
++        case kStatx:
++            // Bit 7 reads 1 when the DMA side is ready; LIBSD's transfer-complete handler polls for it. Transfers
++            // finish by the time their interrupt is delivered, so it always reads ready.
++            return static_cast<uint16_t>(reg(offset) | kStatxDmaReady);
++        case kTsa:
++            return static_cast<uint16_t>((c.tsa >> 16) & 0xFu);
++        case kTsa + 2u:
++            return static_cast<uint16_t>(c.tsa);
++        default:
++            return reg(offset);
++        }
++    }
++
++    void Spu2::write16(uint32_t phys, uint16_t value)
++    {
++        const uint32_t offset = (phys - Base) & ~1u;
++        reg(offset) = value;
++        if (offset >= 0x760u)
++            return;
++
++        const int core = offset >= kCoreStride ? 1 : 0;
++        const uint32_t local = offset - static_cast<uint32_t>(core) * kCoreStride;
++        Core &c = m_cores[core];
++
++        if (local >= kVoiceAddr && local < kVoiceAddr + 24u * 0xCu)
++        {
++            const int voice = static_cast<int>((local - kVoiceAddr) / 0xCu);
++            const uint32_t field = (local - kVoiceAddr) % 0xCu;
++            const uint32_t hi = offset - (field & 2u);
++            Voice &v = c.voices[voice];
++            if (field < 4u)
++                v.ssa = address(hi);
++            else if (field < 8u)
++            {
++                v.lsa = address(hi);
++                v.lsaWritten = true;
++                v.softwareLsa = true;
++            }
++            else
++                v.nax = address(hi);
++            return;
++        }
++        switch (local)
++        {
++        case kKon:
++            keyOn(core, value);
++            break;
++        case kKon + 2u:
++            keyOn(core, static_cast<uint32_t>(value & 0xFFu) << 16);
++            break;
++        case kKoff:
++            keyOff(core, value);
++            break;
++        case kKoff + 2u:
++            keyOff(core, static_cast<uint32_t>(value & 0xFFu) << 16);
++            break;
++        case kEndx:
++            c.endx &= 0xFF0000u;
++            break;
++        case kEndx + 2u:
++            c.endx &= 0xFFFFu;
++            break;
++        case kTsa:
++        case kTsa + 2u:
++            c.tsa = address(static_cast<uint32_t>(core) * kCoreStride + kTsa);
++            break;
++        case kData:
++        {
++            const uint32_t byte = (c.tsa & kAddressMask) * 2u;
++            std::memcpy(m_ram.data() + byte, &value, sizeof(value));
++            c.tsa = (c.tsa + 1u) & kAddressMask;
++            break;
++        }
++        case kAttr:
++            if ((value & kAttrIrqEnable) == 0u)
++                m_irqInfo &= static_cast<uint16_t>(~(4u << core));
++            break;
++        default:
++            break;
++        }
++    }
++
++    void Spu2::keyOn(int core, uint32_t mask)
++    {
++        Core &c = m_cores[core];
++        for (int i = 0; i < 24; ++i)
++        {
++            if ((mask & (1u << i)) == 0u)
++                continue;
++            Voice &v = c.voices[i];
++            v.active = true;
++            v.released = false;
++            v.nax = v.ssa & ~7u;
++            v.phase = 0u;
++            // LSAX written before this key-on stays and pins the loop; otherwise it starts at SSA and the
++            // loop-start flags in the data move it.
++            if (!v.lsaWritten)
++                v.lsa = v.ssa & ~7u;
++            v.softwareLsa = v.lsaWritten;
++            v.lsaWritten = false;
++            c.endx &= ~(1u << i);
++        }
++    }
++
++    void Spu2::keyOff(int core, uint32_t mask)
++    {
++        Core &c = m_cores[core];
++        for (int i = 0; i < 24; ++i)
++            if ((mask & (1u << i)) != 0u && c.voices[i].active)
++                c.voices[i].released = true; // ENVX reads 0; the release itself is not timed
++    }
++
++    bool Spu2::stepBlock(int core, int voice)
++    {
++        Core &c = m_cores[core];
++        Voice &v = c.voices[voice];
++        const uint32_t block = v.nax & kAddressMask & ~7u;
++        bool hit = false;
++        for (int other = 0; other < 2; ++other)
++        {
++            const uint32_t coreBase = static_cast<uint32_t>(other) * kCoreStride;
++            if ((reg(coreBase + kAttr) & kAttrIrqEnable) == 0u)
++                continue;
++            const uint32_t irqa = address(coreBase + kIrqa) & kAddressMask;
++            if (irqa >= block && irqa < block + 8u)
++            {
++                raiseIrq(other);
++                hit = true;
++            }
++        }
++        const uint8_t flags = m_ram[block * 2u + 1u];
++        if ((flags & kFlagLoopStart) != 0u && !v.softwareLsa)
++            v.lsa = block;
++        if ((flags & kFlagLoopEnd) != 0u)
++        {
++            c.endx |= 1u << voice;
++            v.nax = v.lsa & kAddressMask & ~7u;
++            if ((flags & kFlagLoopRepeat) == 0u)
++            {
++                v.active = false; // the voice goes silent (ENVX 0) at a one-shot end
++                v.released = true;
++            }
++        }
++        else
++        {
++            v.nax = (block + 8u) & kAddressMask;
++        }
++        return hit;
++    }
++
++    void Spu2::raiseIrq(int core)
++    {
++        m_irqInfo |= static_cast<uint16_t>(4u << core);
++        m_irqPending = true;
++    }
++
++    bool Spu2::advance(uint64_t cycle)
++    {
++        if (cycle > m_cycle)
++        {
++            const uint64_t elapsed = cycle - m_cycle + m_sampleCarry;
++            const uint64_t samples = elapsed / kCyclesPerSample;
++            m_sampleCarry = elapsed % kCyclesPerSample;
++            m_cycle = cycle;
++            if (samples != 0u)
++            {
++                for (int core = 0; core < 2; ++core)
++                {
++                    for (int i = 0; i < 24; ++i)
++                    {
++                        Voice &v = m_cores[core].voices[i];
++                        if (!v.active)
++                            continue;
++                        const uint32_t pitch = reg(static_cast<uint32_t>(core) * kCoreStride + kVoiceParams + i * 0x10u + kPitch) & 0x3FFFu;
++                        uint64_t phase = v.phase + static_cast<uint64_t>(pitch) * samples;
++                        constexpr uint64_t kBlockPhase = static_cast<uint64_t>(kBlockSamples) << 12;
++                        while (phase >= kBlockPhase && v.active)
++                        {
++                            phase -= kBlockPhase;
++                            (void)stepBlock(core, i);
++                        }
++                        v.phase = v.active ? static_cast<uint32_t>(phase) : 0u;
++                    }
++                }
++            }
++        }
++        const bool raise = m_irqPending;
++        m_irqPending = false;
++        return raise;
++    }
++
++    uint64_t Spu2::dma(int core, uint8_t *iopRam, uint32_t iopRamSize, uint32_t madr, uint32_t bytes, bool toSpu)
++    {
++        Core &c = m_cores[core];
++        const uint32_t coreBase = static_cast<uint32_t>(core) * kCoreStride;
++        const bool autoDma = (reg(coreBase + kAdmas) & 3u) != 0u;
++        uint64_t delay = std::max<uint64_t>(static_cast<uint64_t>(bytes / 4u) * 2u, 64u);
++        if (autoDma)
++        {
++            // AutoDMA feeds the core's PCM input at the output rate: 4 bytes (one stereo 16-bit sample) per 48 kHz tick.
++            delay = std::max<uint64_t>(static_cast<uint64_t>(bytes / 4u) * kCyclesPerSample, 64u);
++        }
++        else
++        {
++            madr &= 0x1FFFFFu;
++            for (uint32_t i = 0; i + 1u < bytes && madr + i + 1u < iopRamSize; i += 2u)
++            {
++                const uint32_t byte = (c.tsa & kAddressMask) * 2u;
++                if (toSpu)
++                    std::memcpy(m_ram.data() + byte, iopRam + madr + i, 2u);
++                else
++                    std::memcpy(iopRam + madr + i, m_ram.data() + byte, 2u);
++                c.tsa = (c.tsa + 1u) & kAddressMask;
++            }
++        }
++        return delay;
++    }
++}
+diff --git a/ps2xIOP/src/emulator/core/iop_spu2.h b/ps2xIOP/src/emulator/core/iop_spu2.h
+new file mode 100644
+index 0000000..6ab3e56
+--- /dev/null
++++ b/ps2xIOP/src/emulator/core/iop_spu2.h
+@@ -0,0 +1,74 @@
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <vector>
++
++namespace ps2x::iop::detail
++{
++    // SPU2 progress model for sound drivers that run as real IRX code (LIBSD, SDRDRV, game streamers).
++    // It keeps the 16-bit register file, the 2 MB sound RAM (written by DMA channels 4 / 7 and the DATA port),
++    // and the voice address counters: a keyed-on voice walks its 16-byte ADPCM blocks at its pitch, follows the
++    // block loop flags, sets ENDX and raises the IRQ-address interrupt (IOP IRQ 9, IRQINFO bit 2 / 3) when it
++    // fetches the block holding IRQA. Samples are not decoded or mixed: drivers only need the addresses, flags
++    // and interrupts to stream (double-buffered ADPCM, AutoDMA pacing) as on hardware.
++    class Spu2
++    {
++    public:
++        static constexpr uint32_t Base = 0x1F900000u;
++        static constexpr uint32_t Size = 0x800u;
++        static constexpr uint32_t RamBytes = 2u * 1024u * 1024u;
++        static constexpr int Irq = 9;
++
++        Spu2();
++        void reset();
++
++        [[nodiscard]] static bool contains(uint32_t phys) noexcept { return phys >= Base && phys < Base + Size; }
++
++        uint16_t read16(uint32_t phys);
++        void write16(uint32_t phys, uint16_t value);
++
++        // A DMA (channel 4 = core 0, channel 7 = core 1) of `bytes` between IOP RAM and sound RAM at the core's TSA.
++        // Returns the cycles until the transfer-complete interrupt.
++        uint64_t dma(int core, uint8_t *iopRam, uint32_t iopRamSize, uint32_t madr, uint32_t bytes, bool toSpu);
++
++        // Runs the voices up to IOP cycle `cycle`. True when the SPU2 interrupt (IRQ 9) should be raised.
++        bool advance(uint64_t cycle);
++
++    private:
++        struct Voice
++        {
++            bool active = false;
++            bool released = false;
++            uint32_t ssa = 0u;  // start address, halfwords
++            uint32_t lsa = 0u;  // loop start
++            uint32_t nax = 0u;  // next block
++            uint32_t phase = 0u; // 0x1000 units of samples inside the current block
++            bool lsaWritten = false;  // LSAX written since the last key-on
++            bool softwareLsa = false; // loop-start flags in the data do not move LSA
++        };
++
++        struct Core
++        {
++            std::array<Voice, 24> voices{};
++            uint32_t endx = 0u;
++            uint32_t tsa = 0u;
++        };
++
++        uint16_t &reg(uint32_t offset) { return m_regs[(offset & (Size - 1u)) >> 1]; }
++        uint32_t address(uint32_t hiOffset) { return ((static_cast<uint32_t>(reg(hiOffset)) & 0xFu) << 16) | reg(hiOffset + 2u); }
++        void setAddress(uint32_t hiOffset, uint32_t value);
++        void keyOn(int core, uint32_t mask);
++        void keyOff(int core, uint32_t mask);
++        bool stepBlock(int core, int voice); // one 28-sample ADPCM block; true if the IRQ address was fetched
++        void raiseIrq(int core);
++
++        std::array<uint16_t, Size / 2> m_regs{};
++        std::vector<uint8_t> m_ram;
++        std::array<Core, 2> m_cores{};
++        uint64_t m_cycle = 0u;      // cycle of the last advance
++        uint64_t m_sampleCarry = 0u;
++        bool m_irqPending = false;
++        uint16_t m_irqInfo = 0u;
++    };
++}
 diff --git a/ps2xIOP/src/emulator/imports/iop_ioman.cpp b/ps2xIOP/src/emulator/imports/iop_ioman.cpp
 index 3eb4119..18c0d59 100644
 --- a/ps2xIOP/src/emulator/imports/iop_ioman.cpp
@@ -622,7 +1196,7 @@ index eed2b61..5861a04 100644
          case 10:
              setV0(0xFFFFFFFFu);
 diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
-index e5f63a9..541fd97 100644
+index e5f63a9..09b016e 100644
 --- a/ps2xIOP/src/emulator/iop_emulator.cpp
 +++ b/ps2xIOP/src/emulator/iop_emulator.cpp
 @@ -19,6 +19,7 @@
@@ -683,7 +1257,73 @@ index e5f63a9..541fd97 100644
              if (iequals(call.library, "modload") && call.ordinal == 13u)
              {
                  checkKelfPathCallback = {a0, cpu.gpr[28]};
-@@ -588,7 +609,7 @@ namespace ps2x::iop::detail
+@@ -512,6 +533,18 @@ namespace ps2x::iop::detail
+             servicingDmaInterrupts = false;
+         }
+ 
++        // SPU2 voices run on the IOP clock; an IRQ-address hit raises the SPU2 interrupt like a DMA completion.
++        void advanceSpu2()
++        {
++            if (memory.advanceSpu2(totalCycles))
++            {
++                pendingDmaInterrupts[Spu2::Irq] = totalCycles;
++                static int s_log = 0; // RAIDOU-DEBUG
++                if (s_log++ < 40 || (s_log % 1000) == 0)
++                    log(LogLevel::Info, "[spu2] irq #" + std::to_string(s_log) + " at cycle " + std::to_string(totalCycles));
++            }
++        }
++
+         void servicePendingGuestCallbacks()
+         {
+             if (servicingGuestCallbacks || pendingGuestCallbacks.empty())
+@@ -560,6 +593,7 @@ namespace ps2x::iop::detail
+                 const uint64_t target = totalCycles + cycles;
+                 while (totalCycles < target)
+                 {
++                    advanceSpu2();
+                     servicePendingDmaInterrupts();
+                     servicePendingGuestCallbacks();
+                     timrman.serviceDue(totalCycles, *this);
+@@ -576,19 +610,45 @@ namespace ps2x::iop::detail
+                         continue;
+                     }
+                     const uint64_t before = totalCycles;
++                    {
++                        static uint64_t s_nextSample = 0; // RAIDOU-DEBUG: IOP thread pc samples
++                        if (totalCycles >= s_nextSample)
++                        {
++                            s_nextSample = totalCycles + 40'000'000ull;
++                            char line[160];
++                            std::snprintf(line, sizeof(line), "[iop-sample] cycle=%llu thread=%d pc=0x%08X ra=0x%08X",
++                                          static_cast<unsigned long long>(totalCycles), next->id, next->cpu.pc, next->cpu.gpr[31]);
++                            log(LogLevel::Info, line);
++                            for (const auto &[id, thread] : kernel.threads())
++                            {
++                                std::snprintf(line, sizeof(line), "[iop-thread] id=%d state=%d wait=%d pc=0x%08X ra=0x%08X entry=0x%08X",
++                                              id, static_cast<int>(thread.state), thread.waitId, thread.cpu.pc, thread.cpu.gpr[31], thread.entry);
++                                log(LogLevel::Info, line);
++                            }
++                        }
++                    }
+                     runCpu(next->cpu, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, target - totalCycles)));
+                     kernel.endTimeslice(*next, kThreadReturnSentinel);
+                     if (totalCycles == before)
+                         ++totalCycles;
+                 }
+             }
+-            catch (...)
++            catch (const std::exception &error)
+             {
+                 // Runtime scheduling must never throw through EeScheduler::accountCycles().
++                static int s_log = 0; // RAIDOU-DEBUG
++                if (s_log++ < 10)
++                    log(LogLevel::Error, std::string("[IOP] runCycles exception: ") + error.what());
++            }
++            catch (...)
++            {
++                static int s_log = 0; // RAIDOU-DEBUG
++                if (s_log++ < 10)
++                    log(LogLevel::Error, "[IOP] runCycles exception (unknown)");
              }
          }
  
@@ -692,7 +1332,7 @@ index e5f63a9..541fd97 100644
          {
              ModuleLoadResult result{true, -1, -1};
              const IopImageLoadResult loaded = IopModuleLoader::load(image, memory, moduleCursor);
-@@ -614,6 +635,18 @@ namespace ps2x::iop::detail
+@@ -614,6 +674,18 @@ namespace ps2x::iop::detail
              module.entry = loaded.entry;
              module.gp = loaded.gp;
  
@@ -711,7 +1351,7 @@ index e5f63a9..541fd97 100644
              uint32_t args = 0u;
              if (arguments && argumentSize)
              {
-@@ -628,6 +661,7 @@ namespace ps2x::iop::detail
+@@ -628,6 +700,7 @@ namespace ps2x::iop::detail
              if (args)
                  freeAllocation(args);
              module.resident = startResult == 0u || startResult == 2u;
@@ -719,7 +1359,7 @@ index e5f63a9..541fd97 100644
              result.moduleId = module.id;
              result.startResult = static_cast<int32_t>(startResult);
              modules[module.id] = std::move(module);
-@@ -641,6 +675,64 @@ namespace ps2x::iop::detail
+@@ -641,6 +714,64 @@ namespace ps2x::iop::detail
              return result;
          }
  
@@ -784,7 +1424,7 @@ index e5f63a9..541fd97 100644
          ModuleLoadResult loadModule(std::string_view path, const void *arguments, uint32_t argumentSize)
          {
              std::vector<uint8_t> image;
-@@ -758,6 +850,11 @@ namespace ps2x::iop::detail
+@@ -758,6 +889,11 @@ namespace ps2x::iop::detail
          return m_impl->rpc.hasServer(sid);
      }
  
@@ -809,7 +1449,7 @@ index 01b48df..a280f89 100644
          [[nodiscard]] uint32_t allocateMemory(uint32_t size, uint32_t alignment = 16u);
          [[nodiscard]] bool freeMemory(uint32_t address);
 diff --git a/ps2xIOP/src/emulator/services/iop_rpc.cpp b/ps2xIOP/src/emulator/services/iop_rpc.cpp
-index cf4fdc6..5f73a2e 100644
+index cf4fdc6..4f729cc 100644
 --- a/ps2xIOP/src/emulator/services/iop_rpc.cpp
 +++ b/ps2xIOP/src/emulator/services/iop_rpc.cpp
 @@ -21,6 +21,9 @@ namespace ps2x::iop::detail
@@ -822,7 +1462,7 @@ index cf4fdc6..5f73a2e 100644
          m_nextDmaId = 1u;
          m_sifInitialized = false;
      }
-@@ -139,17 +142,92 @@ namespace ps2x::iop::detail
+@@ -139,17 +142,97 @@ namespace ps2x::iop::detail
          };
          switch (ordinal)
          {
@@ -853,10 +1493,13 @@ index cf4fdc6..5f73a2e 100644
 +        {
 +            const uint32_t client = cpu.gpr[4];
 +            uint32_t server = 0u;
-+            if (client != 0u && m_host.findEeRpcServer(cpu.gpr[5], server))
++            if (client != 0u)
 +            {
-+                m_memory.write32(client + 0x24u, server);
-+                m_memory.write32(client + 0x10u, cpu.gpr[5]); // command / sid, informational
++                // The sid is kept in the client (offset 0x10) so a call can still resolve a server the EE registers after
++                // the bind: on hardware the bind's SIF round trip gives the EE thread time to register it, and some
++                // modules (SDFSDMAN's "TRNS" client) bind once without retrying.
++                m_memory.write32(client + 0x10u, cpu.gpr[5]);
++                m_memory.write32(client + 0x24u, m_host.findEeRpcServer(cpu.gpr[5], server) ? server : 0u);
 +            }
 +            setV0(0);
 +            return true;
@@ -871,7 +1514,9 @@ index cf4fdc6..5f73a2e 100644
 +            const int32_t sendSize = static_cast<int32_t>(m_memory.read32(sp + 16u));
 +            const uint32_t receive = m_memory.read32(sp + 20u);
 +            const int32_t receiveSize = static_cast<int32_t>(m_memory.read32(sp + 24u));
-+            const uint32_t server = client != 0u ? m_memory.read32(client + 0x24u) : 0u;
++            uint32_t server = client != 0u ? m_memory.read32(client + 0x24u) : 0u;
++            if (server == 0u && client != 0u && m_host.findEeRpcServer(m_memory.read32(client + 0x10u), server))
++                m_memory.write32(client + 0x24u, server); // late bind (see sceSifBindRpc)
 +            if (server == 0u)
 +            {
 +                setV0(0xFFFFFFFFu);
@@ -921,7 +1566,7 @@ index cf4fdc6..5f73a2e 100644
              setV0(0);
              return true;
          case 12: // sceSifSendCmd
-@@ -320,6 +398,49 @@ namespace ps2x::iop::detail
+@@ -320,6 +403,49 @@ namespace ps2x::iop::detail
          return result;
      }
  
@@ -1061,16 +1706,17 @@ index 4b9242c..15be6fd 100644
      std::atomic<bool> m_missingFunctionReported{false};
 diff --git a/ps2xRuntime/include/runtime/ps2_ipu.h b/ps2xRuntime/include/runtime/ps2_ipu.h
 new file mode 100644
-index 0000000..e758348
+index 0000000..883b8d8
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/ps2_ipu.h
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,103 @@
 +#pragma once
 +
 +#include <algorithm>
 +#include <array>
 +#include <cstdint>
 +#include <deque>
++#include <string>
 +#include <vector>
 +
 +class PS2Memory;
@@ -1107,6 +1753,8 @@ index 0000000..e758348
 +    // DMA channel CHCR written with STR set.
 +    void startToIpu();   // D4 (0x1000B400)
 +    void startFromIpu(); // D3 (0x1000B000)
++
++    std::string debugLine() const; // RAIDOU-DEBUG
 +
 +private:
 +    struct NeedInput
@@ -1156,6 +1804,8 @@ index 0000000..e758348
 +    int m_dcPred[3] = {0, 0, 0};
 +    int m_quantScale = 0;
 +    uint32_t m_macroblocks = 0u;
++    uint32_t m_idecDone = 0u;    // RAIDOU-DEBUG
++    uint32_t m_commands = 0u;    // RAIDOU-DEBUG
 +
 +    std::array<uint8_t, 64> m_intraQ{};    // raster order
 +    std::array<uint8_t, 64> m_nonIntraQ{}; // raster order
@@ -1282,10 +1932,10 @@ index c5e31c4..d419f5a 100644
          GuestInvocation invocation{};
 diff --git a/ps2xRuntime/src/lib/Kernel/IpuDevice.cpp b/ps2xRuntime/src/lib/Kernel/IpuDevice.cpp
 new file mode 100644
-index 0000000..45b3284
+index 0000000..59e30f2
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/Kernel/IpuDevice.cpp
-@@ -0,0 +1,863 @@
+@@ -0,0 +1,908 @@
 +// PS2 IPU device: see include/runtime/ps2_ipu.h. MPEG-2 intra decoding follows ISO/IEC 13818-2 (VLC tables B.1,
 +// B.12-B.15, intra dequantisation with mismatch control, 8x8 IDCT) and the IPU command set from Sony's EE manual.
 +
@@ -1804,9 +2454,24 @@ index 0000000..45b3284
 +
 +// ---------------------------------------------------------------------------------------------- commands
 +
++namespace // RAIDOU-DEBUG: recent IPU commands
++{
++    struct CmdTrace
++    {
++        uint32_t cmd;
++        uint64_t bit;
++        size_t inBytes;
++        uint32_t d4qwc;
++    };
++    CmdTrace g_cmdTrace[16];
++    unsigned g_cmdTraceNext = 0;
++}
++
 +void Ps2Ipu::writeCommand(uint32_t value)
 +{
++    g_cmdTrace[g_cmdTraceNext++ % 16u] = CmdTrace{value, m_bit, m_in.size(), reg(0x1000B420u)};
 +    m_cmd = value;
++    ++m_commands;
 +    m_busy = true;
 +    m_fbSkipped = false;
 +    m_idecActive = false;
@@ -1949,6 +2614,7 @@ index 0000000..45b3284
 +    drainOutput();
 +    static int s_idecLog = 0;
 +    ++s_idecLog;
++    ++m_idecDone;
 +    if (s_idecLog <= 6 || (s_idecLog % 20) == 0)
 +        std::fprintf(stderr, "[ipu] IDEC done: %u macroblocks, ctrl=0x%08X\n", m_macroblocks, readControl());
 +}
@@ -1984,6 +2650,9 @@ index 0000000..45b3284
 +        if (increment < 0)
 +        {
 +            m_ctrl |= 1u << 15; // SCD: start code reached
++            // Start codes are byte aligned: the IPU leaves BP on the start code (past the zero stuffing bits of
++            // the last macroblock), and players read IPU_BP to find the next picture's header.
++            m_bit = (m_bit + 7u) & ~static_cast<uint64_t>(7u);
 +            return false;
 +        }
 +        if (increment > 1)
@@ -2001,6 +2670,22 @@ index 0000000..45b3284
 +        if (getBits(1) == 0u)
 +        {
 +            m_ctrl |= 1u << 14; // ECD: not an intra macroblock
++            static int s_ecdLog = 0; // RAIDOU-DEBUG
++            if (s_ecdLog++ < 20)
++            {
++                std::fprintf(stderr, "[ipu] ECD at mb=%u cmd=0x%08X ctrl=0x%08X bit=%llu inBytes=%zu bytes:", m_macroblocks, m_cmd, m_ctrl,
++                             static_cast<unsigned long long>(m_bit), m_in.size());
++                const size_t from = m_bit / 8u >= 18u ? m_bit / 8u - 18u : 0u;
++                for (size_t i = from; i < m_in.size() && i < from + 40u; ++i)
++                    std::fprintf(stderr, "%s%02X", i == m_bit / 8u ? " |" : " ", m_in[i]);
++                std::fprintf(stderr, "\n%s\n", debugLine().c_str());
++                for (unsigned i = 0; i < 16u; ++i)
++                {
++                    const CmdTrace &t = g_cmdTrace[(g_cmdTraceNext + i) % 16u];
++                    std::fprintf(stderr, "[ipu]   recent cmd=0x%08X bit=%llu inBytes=%zu d4qwc=0x%X\n", t.cmd,
++                                 static_cast<unsigned long long>(t.bit), t.inBytes, t.d4qwc);
++                }
++            }
 +            return false;
 +        }
 +        quant = true;
@@ -2148,6 +2833,16 @@ index 0000000..45b3284
 +            }
 +        }
 +    }
++}
++
++std::string Ps2Ipu::debugLine() const // RAIDOU-DEBUG
++{
++    char line[256];
++    std::snprintf(line, sizeof(line),
++                  "[ipu-status] cmds=%u idecDone=%u busy=%d cmd=0x%08X mb=%u inBits=%u d4chcr=0x%X d4qwc=0x%X d4madr=0x%08X d3chcr=0x%X d3qwc=0x%X out=%zu",
++                  m_commands, m_idecDone, m_busy ? 1 : 0, m_cmd, m_macroblocks, availableBits(), reg(0x1000B400u),
++                  reg(0x1000B420u), reg(0x1000B410u), reg(0x1000B000u), reg(0x1000B020u), m_out.size());
++    return line;
 +}
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
 index 56a978e..3da38e2 100644
@@ -2376,13 +3071,15 @@ index d6b7549..410931f 100644
  
  static constexpr uint32_t kSifRpcModeNowait = 0x01;
 diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
-index 07fcd29..4a5d0ce 100644
+index 07fcd29..71e434b 100644
 --- a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
-@@ -1,5 +1,10 @@
+@@ -1,5 +1,12 @@
  #include "Common.h"
  #include "RPC.h"
 +
++#include <algorithm>
++#include <cstring>
 +#include <deque>
 +#include <memory>
 +#include <unordered_map>
@@ -2390,7 +3087,7 @@ index 07fcd29..4a5d0ce 100644
  #include "../../ps2_iop_transport.h"
  
  namespace ps2_syscalls
-@@ -709,13 +714,10 @@ namespace ps2_syscalls
+@@ -709,13 +716,10 @@ namespace ps2_syscalls
          uint32_t func = getRegU32(ctx, 6);
          uint32_t buf = getRegU32(ctx, 7);
          // stack args: cfunc, cbuf, qd...
@@ -2408,7 +3105,7 @@ index 07fcd29..4a5d0ce 100644
  
          t_SifRpcServerData *sd = reinterpret_cast<t_SifRpcServerData *>(getMemPtr(rdram, sdPtr));
          if (!sd)
-@@ -970,34 +972,108 @@ namespace ps2_syscalls
+@@ -970,34 +974,126 @@ namespace ps2_syscalls
  
      void sceSifSendCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
      {
@@ -2418,12 +3115,7 @@ index 07fcd29..4a5d0ce 100644
 -        uint32_t srcExtra = getRegU32(ctx, 7);
 +        ps2_stubs::sceSifSendCmd(rdram, ctx, runtime); // one implementation: delivers to the IOP
 +    }
- 
--        uint32_t sp = getRegU32(ctx, 29);
--        uint32_t destExtra = 0;
--        uint32_t sizeExtra = 0;
--        readStackU32(rdram, sp, 0x10, destExtra);
--        readStackU32(rdram, sp, 0x14, sizeExtra);
++
 +    namespace
 +    {
 +        struct IopToEeRequest
@@ -2437,7 +3129,12 @@ index 07fcd29..4a5d0ce 100644
 +        std::deque<IopToEeRequest> g_iopToEePending;
 +        std::unordered_map<uint32_t, IopToEeRequest> g_iopToEeActive;
 +    }
-+
+ 
+-        uint32_t sp = getRegU32(ctx, 29);
+-        uint32_t destExtra = 0;
+-        uint32_t sizeExtra = 0;
+-        readStackU32(rdram, sp, 0x10, destExtra);
+-        readStackU32(rdram, sp, 0x14, sizeExtra);
 +    bool iopFindEeRpcServer(uint32_t sid, uint32_t &serverAddress)
 +    {
 +        std::lock_guard<std::mutex> lock(g_rpc_mutex);
@@ -2456,15 +3153,20 @@ index 07fcd29..4a5d0ce 100644
 +            return false;
 +        g_iopToEePending.push_back(IopToEeRequest{serverAddress, rpcNumber, std::move(sendData), receiveSize, std::move(completion)});
 +        if (const t_SifRpcDataQueue *queue = reinterpret_cast<const t_SifRpcDataQueue *>(getConstMemPtr(rdram, sd->base)))
-         {
--            rpcCopyToRdram(rdram, destExtra, srcExtra, sizeExtra);
++        {
 +            if (queue->thread_id > 0)
 +                (void)runtime->eeScheduler().wakeupThread(queue->thread_id, true);
++        }
++        static int s_log = 0; // RAIDOU-DEBUG
++        if (s_log++ < 20 || (rpcNumber < 0x20u && s_log < 400))
+         {
+-            rpcCopyToRdram(rdram, destExtra, srcExtra, sizeExtra);
++            uint32_t w[4] = {};
++            const auto &sent = g_iopToEePending.back().sendData;
++            std::memcpy(w, sent.data(), std::min<size_t>(sent.size(), sizeof(w)));
++            std::fprintf(stderr, "[iop->ee rpc] server 0x%08X (sid 0x%X) fno=0x%X send=%zu recv=%u data %08X %08X %08X %08X\n", serverAddress,
++                         static_cast<unsigned>(sd->sid), rpcNumber, sent.size(), receiveSize, w[0], w[1], w[2], w[3]);
          }
-+        static int s_log = 0;
-+        if (s_log++ < 20)
-+            std::fprintf(stderr, "[iop->ee rpc] server 0x%08X (sid 0x%X) fno=0x%X send=%zu recv=%u\n", serverAddress,
-+                         static_cast<unsigned>(sd->sid), rpcNumber, g_iopToEePending.back().sendData.size(), receiveSize);
 +        return true;
 +    }
  
@@ -2528,6 +3230,19 @@ index 07fcd29..4a5d0ce 100644
 +            for (uint32_t i = 0; i < receiveSize && replyAddress != 0u; ++i)
 +                if (const uint8_t *src = getConstMemPtr(rdram, replyAddress + i))
 +                    reply[i] = *src;
++            {
++                static int s_replyLog = 0; // RAIDOU-DEBUG
++                static int s_failed = 0;
++                if (receiveSize >= 4u && reply[0] == 0xFFu && reply[1] == 0xFFu && reply[2] == 0xFFu && reply[3] == 0xFFu)
++                    ++s_failed;
++                if ((s_replyLog++ < 300 || (s_replyLog % 500) == 0) && receiveSize >= 4u)
++                {
++                    uint32_t w[4] = {};
++                    std::memcpy(w, reply.data(), std::min<size_t>(reply.size(), sizeof(w)));
++                    std::fprintf(stderr, "[iop->ee rpc] reply #%d (failed so far %d)\n", s_replyLog, s_failed);
++                    std::fprintf(stderr, "[iop->ee rpc] reply %08X %08X %08X %08X\n", w[0], w[1], w[2], w[3]);
++                }
++            }
 +            if (*completion)
 +                (*completion)(true, reply);
 +            if (resumePc != 0u)
@@ -2937,7 +3652,7 @@ index 37b6a4d..8c5f00b 100644
  
      if (address == 0x10003020u) // GIF_STAT
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index 45cb9d2..1128003 100644
+index 45cb9d2..ff32ad7 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -90,7 +90,13 @@ namespace
@@ -3049,10 +3764,12 @@ index 45cb9d2..1128003 100644
                                                 << std::dec
                                                 << " activeThreads=" << eeSnapshot.threads.size()
                                                 << " dma=" << curDma
-@@ -2417,6 +2443,17 @@ void PS2Runtime::run()
+@@ -2417,6 +2443,19 @@ void PS2Runtime::run()
                                                 << " gsw=" << curGs
                                                 << " vif=" << curVif
                                                 << std::endl);
++                if ((tick % 120) == 0)
++                    RUNTIME_LOG(m_memory.ipu().debugLine() << std::endl); // RAIDOU-DEBUG
 +                if ((tick % 600) == 0)
 +                {
 +                    for (const auto &thread : eeSnapshot.threads)

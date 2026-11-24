@@ -178,19 +178,27 @@ which looks like a VIF parse desync.
   SETIQ/SETVQ/SETTH, fromIPU (D3) output. sceIpuInit/Sync/StopDMA/RestartDMA are no longer stubs (the runtime's
   sceIpuInit HLE was hard-wired to another game's addresses). Result: the title movie decodes correctly
   (`logs/title_movie_ipu.png`, 640 macroblocks per picture).
-- **Shown so far:** the S-Force splash, then the title movie's first frames.
-- **Where it stops:** the movie freezes after ~6 frames. The IPS demuxer stops reading (11 x 16 KB) because the audio
-  side never drains: the APCM audio goes to the IOP sound driver (SDFSDMAN / LIBSD / SDRDRV, real IRX code), which
-  waits for SPU2 voice playback / IRQs that ps2xIOP does not emulate (it only completes SPU2 DMA). Pad input works
-  (scePadRead sees START/Cross from `test_run.ps1 -Keys`), but the title does not react while the movie is frozen.
+- **Late RPC bind:** SDFSDMAN binds the EE "TRNS" server (sid 0x54524E53) once at start-up, before the EE thread
+  registers it, so every ADPCM read failed ("sdfAdpcm : on memory file header err!(0)"). On hardware the bind's SIF
+  round trip hides this. ps2xIOP now keeps the sid in the client (offset 0x10) and resolves the server on call.
+- **SPU2 progress (new `ps2xIOP/src/emulator/core/iop_spu2.{h,cpp}`):** the 16-bit register file, 2 MB sound RAM
+  (DMA ch4/ch7 at TSA, DATA port), and voices: KON starts at SSA, a voice walks 16-byte ADPCM blocks at its pitch
+  (768 IOP cycles per 48 kHz sample), follows loop flags (LSA/ENDX), and raises IOP IRQ 9 (IRQINFO bit 2/3, cleared
+  on read) when it fetches the block holding IRQA on a core with ATTR bit 6. AutoDMA transfers complete at the
+  output rate. STATX bit 7 reads 1 ("DMA ready"): LIBSD's DMA handler polls for it. No samples are mixed yet.
+  SDFSDMAN's movie ADPCM streamer (double buffer, sceSdSetSpu2IntrHandler + semaphore) now drains.
+- **IPU BP at start codes:** when IDEC stops at a start code (SCD), BP is now byte aligned on it. The player reads
+  IPU_BP to place the next picture (BCLR BP); an unaligned BP (end of the last macroblock) started picture 19 one
+  bit early and the movie froze there.
+- **Shown so far:** S-Force splash, the full title movie (t_loop01.IPS, 1000+ pictures), the title screen
+  ("PRESS X BUTTON"), the title menu (LOAD GAME / NEW GAME / VIBRATION) and the load screen behind LOAD GAME
+  (`test_run.ps1 -Keys "60:ENTER,80:ENTER,95:X"`). No sound output yet.
 
 ## What's missing to be playable (next steps)
 
-1. **SPU2 progress (movies + sound):** emulate SPU2 voice playback addresses (NAX), the IRQ address interrupt and
-   AutoDMA pacing in ps2xIOP so the sound driver drains its stream buffers; then the movie demuxer keeps reading and
-   the title movie / cutscenes play. Mixing real audio output on top of that is the follow-up.
-   (Shortcut if needed: find the demuxer's audio-queue check and let video run without audio.)
-2. **Title menu -> new game -> field/battle:** check each screen renders (VU1 microprograms, textures) and fix the
-   next stops.
+1. **New game -> field/battle:** pick NEW GAME, check each screen renders (VU1 microprograms, textures) and fix
+   the next stops. The memory card load screen needs a check too.
+2. **Audio output:** decode the SPU2 voices' ADPCM (envelopes, volumes) and the core inputs, mix, and play through
+   raylib. The SPU2 model already tracks addresses and timing.
 3. **Performance:** software GS + VU1 interpreter; a GPU GS path later.
 4. **Clean-up:** the `RAIDOU-DEBUG` logging in the patch and override (rate-limited).
