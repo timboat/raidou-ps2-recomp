@@ -2185,6 +2185,61 @@ index f247ff9..a7d6956 100644
  
      mutable std::mutex m_snapshotMutex;
      EeKernelSnapshot m_snapshot;
+diff --git a/ps2xRuntime/include/runtime/gs/gs_frontend.h b/ps2xRuntime/include/runtime/gs/gs_frontend.h
+index 4c3f641..5cd45ed 100644
+--- a/ps2xRuntime/include/runtime/gs/gs_frontend.h
++++ b/ps2xRuntime/include/runtime/gs/gs_frontend.h
+@@ -5,7 +5,10 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <memory>
++#include <atomic>
++#include <condition_variable>
+ #include <mutex>
++#include <thread>
+ #include <vector>
+ 
+ #include "runtime/gs/gs_backend.h"
+@@ -100,7 +103,11 @@ class GS
+ {
+ public:
+     GS();
+-    ~GS() = default;
++    ~GS();
++
++    // RAIDOU: GIF packets, native uploads and register writes go to a GS thread (PS2X_GS_ASYNC=0: inline). Every
++    // other entry point first waits for the queued work (fence), so readers see the same state as before.
++    void asyncFence() const;
+ 
+     void init(uint8_t *vram, uint32_t vramSize, struct GSRegisters *privRegs = nullptr);
+     void reset();
+@@ -242,6 +249,26 @@ private:
+     bool m_debugHistoryPaused = true;
+ 
+     std::unique_ptr<GSRasterBackend> m_backend;
++
++    // Async GS queue (RAIDOU).
++    void processGIFPacketNow(const uint8_t *data, uint32_t sizeBytes);
++    bool processNativePackedGIFPacketNow(const uint8_t *data, uint32_t sizeBytes);
++    void asyncEnqueue(uint32_t kind, const uint64_t *args, uint32_t argCount, const uint8_t *data, uint32_t sizeBytes);
++    void asyncWorker();
++    bool asyncActive() const;
++    mutable std::mutex m_asyncMutex;
++    mutable std::condition_variable m_asyncWake;
++    mutable std::condition_variable m_asyncDone;
++    std::vector<uint8_t> m_asyncPending;
++    uint64_t m_asyncEnqueued = 0;
++    uint64_t m_asyncCompleted = 0;
++    bool m_asyncStop = false;
++    int m_asyncMode = -1; // -1 unknown, 0 off, 1 on
++    std::thread m_asyncThread;
++    std::thread::id m_asyncThreadId{};
+ };
+ 
++// Called by PS2Memory before GS CSR reads/writes (FINISH / SIGNAL bits are set by queued packets).
++void ps2GsAsyncFence();
++
+ #endif
 diff --git a/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h b/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h
 index c784ff7..a245d14 100644
 --- a/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h
@@ -2345,7 +2400,7 @@ index ea86a9c..4785184 100644
      // Registers
      GSRegisters gs_regs;
 diff --git a/ps2xRuntime/include/runtime/ps2_vu1.h b/ps2xRuntime/include/runtime/ps2_vu1.h
-index 67c8184..8ae4d81 100644
+index 67c8184..143ead2 100644
 --- a/ps2xRuntime/include/runtime/ps2_vu1.h
 +++ b/ps2xRuntime/include/runtime/ps2_vu1.h
 @@ -1,6 +1,8 @@
@@ -2392,7 +2447,25 @@ index 67c8184..8ae4d81 100644
      };
  
      struct FlagPipelineEntry
-@@ -225,6 +248,39 @@ private:
+@@ -210,6 +233,17 @@ private:
+     bool m_decodedCodeCacheValid = false;
+ 
+     std::array<FlagPipelineEntry, kMaxFlagEntries> m_flagPipeline{};
++    // Flag entries all use kFmacLatency, so they become due in issue order: a ring (head + count) over the array.
++    uint32_t m_flagHead = 0;
++    uint32_t m_flagCount = 0;
++    FlagPipelineEntry *allocFlagEntry()
++    {
++        if (m_flagCount >= kMaxFlagEntries)
++            return nullptr;
++        FlagPipelineEntry *entry = &m_flagPipeline[(m_flagHead + m_flagCount) % kMaxFlagEntries];
++        ++m_flagCount;
++        return entry;
++    }
+     ScalarPipelineEntry m_fdiv{};
+     std::array<ScalarPipelineEntry, 2> m_efu{};
+     std::array<PendingStore, kMaxPendingStores> m_storePipeline{};
+@@ -225,6 +259,39 @@ private:
      std::array<uint64_t, 4> m_accLatestWrite{};
  
      uint64_t m_cycle = 0;
@@ -2432,7 +2505,7 @@ index 67c8184..8ae4d81 100644
      uint64_t m_nextWriteSequence = 0;
      uint64_t m_efuResourceReady = 0;
      uint32_t m_workingClip = 0;
-@@ -237,6 +293,9 @@ private:
+@@ -237,6 +304,9 @@ private:
      GS *m_activeGs = nullptr;
      PS2Memory *m_activeMemory = nullptr;
      bool m_stopRequested = false;
@@ -2442,7 +2515,7 @@ index 67c8184..8ae4d81 100644
      bool m_pendingHaltD = false;
      bool m_pendingHaltT = false;
  
-@@ -250,7 +309,7 @@ private:
+@@ -250,7 +320,7 @@ private:
      static void addVfWrite(InstructionUsage &usage, uint8_t reg, uint8_t lanes);
      static uint8_t vfReadLanes(const InstructionUsage &usage, uint8_t reg);
      DecodedInstructionPair decodeInstructionPair(const uint8_t *vuCode, uint32_t pc) const;
@@ -2451,7 +2524,7 @@ index 67c8184..8ae4d81 100644
      void rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize, const PS2Memory *memory, uint64_t generation);
  
      void execUpper(uint32_t instr);
-@@ -287,7 +346,18 @@ private:
+@@ -287,7 +357,18 @@ private:
      void markPairWrites(const DecodedInstructionPair &decoded);
      bool pipelinesPending() const;
  
@@ -5518,10 +5591,15 @@ index f0ad507..cad642d 100644
      if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
          return;
 diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
-index 9281d5f..bfc271f 100644
+index 9281d5f..b4a253d 100644
 --- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
 +++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
-@@ -9,6 +9,32 @@
+@@ -1,3 +1,4 @@
++#include <cfenv>
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/gs/gs_cpu_backend.h"
+ #include "ps2_log.h"
+@@ -9,6 +10,32 @@
  #include <cstring>
  #include <iostream>
  #include <sstream>
@@ -5554,17 +5632,292 @@ index 9281d5f..bfc271f 100644
  
  namespace
  {
-@@ -640,7 +666,9 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
+@@ -111,6 +138,158 @@ GS::GS()
+     reset();
+ }
+ 
++namespace
++{
++    std::atomic<GS *> s_asyncFenceGs{nullptr};
++    enum : uint32_t
++    {
++        kAsyncGifPacket = 0,
++        kAsyncNativePacked = 1,
++        kAsyncUploadImage = 2,
++        kAsyncWriteRegister = 3,
++    };
++    struct AsyncHeader
++    {
++        uint32_t kind;
++        uint32_t sizeBytes;
++        int32_t rounding;
++        uint32_t argCount;
++        uint64_t args[4];
++    };
++    constexpr size_t kAsyncMaxPendingBytes = 16u * 1024u * 1024u;
++}
++
++void ps2GsAsyncFence()
++{
++    if (GS *gs = s_asyncFenceGs.load(std::memory_order_acquire))
++        gs->asyncFence();
++}
++
++GS::~GS()
++{
++    if (m_asyncThread.joinable())
++    {
++        {
++            std::lock_guard<std::mutex> lock(m_asyncMutex);
++            m_asyncStop = true;
++        }
++        m_asyncWake.notify_all();
++        m_asyncThread.join();
++    }
++    GS *self = this;
++    s_asyncFenceGs.compare_exchange_strong(self, nullptr);
++}
++
++bool GS::asyncActive() const
++{
++    if (m_asyncMode < 0)
++    {
++        const char *env = std::getenv("PS2X_GS_ASYNC");
++        const_cast<GS *>(this)->m_asyncMode = (env && env[0] == '0') ? 0 : 1;
++    }
++    return m_asyncMode == 1 && std::this_thread::get_id() != m_asyncThreadId;
++}
++
++void GS::asyncEnqueue(uint32_t kind, const uint64_t *args, uint32_t argCount, const uint8_t *data, uint32_t sizeBytes)
++{
++    AsyncHeader header{};
++    header.kind = kind;
++    header.sizeBytes = data ? sizeBytes : 0u;
++    // GS work queued from VU1 (XGKICK) ran under its round-toward-zero mode; keep the producer's mode.
++    header.rounding = std::fegetround();
++    header.argCount = argCount;
++    for (uint32_t i = 0; i < argCount && i < 4u; ++i)
++        header.args[i] = args[i];
++    const size_t padded = (static_cast<size_t>(header.sizeBytes) + 15u) & ~static_cast<size_t>(15u);
++
++    std::unique_lock<std::mutex> lock(m_asyncMutex);
++    if (!m_asyncThread.joinable())
++    {
++        m_asyncStop = false;
++        m_asyncThread = std::thread([this]() { asyncWorker(); });
++        m_asyncThreadId = m_asyncThread.get_id();
++        s_asyncFenceGs.store(this, std::memory_order_release);
++    }
++    // Back-pressure: let the GS catch up when the EE runs far ahead.
++    m_asyncDone.wait(lock, [&]() { return m_asyncPending.size() < kAsyncMaxPendingBytes; });
++    const size_t at = m_asyncPending.size();
++    m_asyncPending.resize(at + sizeof(header) + padded);
++    std::memcpy(m_asyncPending.data() + at, &header, sizeof(header));
++    if (header.sizeBytes != 0u)
++        std::memcpy(m_asyncPending.data() + at + sizeof(header), data, header.sizeBytes);
++    ++m_asyncEnqueued;
++    lock.unlock();
++    m_asyncWake.notify_one();
++}
++
++void GS::asyncWorker()
++{
++    std::vector<uint8_t> work;
++    std::unique_lock<std::mutex> lock(m_asyncMutex);
++    for (;;)
++    {
++        m_asyncWake.wait(lock, [&]() { return m_asyncStop || !m_asyncPending.empty(); });
++        if (m_asyncPending.empty() && m_asyncStop)
++            return;
++        work.clear();
++        work.swap(m_asyncPending);
++        const uint64_t batchEnd = m_asyncEnqueued;
++        lock.unlock();
++        m_asyncDone.notify_all(); // room for producers again
++
++        size_t at = 0;
++        int currentRounding = std::fegetround();
++        while (at + sizeof(AsyncHeader) <= work.size())
++        {
++            AsyncHeader header{};
++            std::memcpy(&header, work.data() + at, sizeof(header));
++            const uint8_t *payload = work.data() + at + sizeof(header);
++            at += sizeof(header) + ((static_cast<size_t>(header.sizeBytes) + 15u) & ~static_cast<size_t>(15u));
++            if (header.rounding != currentRounding && header.rounding >= 0)
++            {
++                std::fesetround(header.rounding);
++                currentRounding = header.rounding;
++            }
++            switch (header.kind)
++            {
++            case kAsyncGifPacket:
++                processGIFPacketNow(payload, header.sizeBytes);
++                break;
++            case kAsyncNativePacked:
++                processNativePackedGIFPacketNow(payload, header.sizeBytes);
++                break;
++            case kAsyncUploadImage:
++            {
++                std::lock_guard<std::recursive_mutex> stateLock(m_stateMutex);
++                uploadImageNativeUnlocked(header.args[0], header.args[1], header.args[2], header.args[3], payload, header.sizeBytes);
++                break;
++            }
++            case kAsyncWriteRegister:
++            {
++                std::lock_guard<std::recursive_mutex> stateLock(m_stateMutex);
++                writeRegisterUnlocked(static_cast<uint8_t>(header.args[0]), header.args[1]);
++                break;
++            }
++            default:
++                break;
++            }
++        }
++
++        lock.lock();
++        m_asyncCompleted = batchEnd;
++        m_asyncDone.notify_all();
++    }
++}
++
++void GS::asyncFence() const
++{
++    if (!m_asyncThread.joinable() || std::this_thread::get_id() == m_asyncThreadId)
++        return;
++    std::unique_lock<std::mutex> lock(m_asyncMutex);
++    const uint64_t target = m_asyncEnqueued;
++    m_asyncDone.wait(lock, [&]() { return m_asyncCompleted >= target; });
++}
++
+ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
+ {
+     m_localMemoryStorage = vram;
+@@ -124,6 +303,7 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
+ 
+ void GS::reset()
+ {
++    asyncFence();
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     std::memset(m_ctx, 0, sizeof(m_ctx));
+     m_prim = {};
+@@ -197,6 +377,7 @@ GSContext &GS::activeContext()
+ 
+ void GS::snapshotVRAM()
+ {
++    asyncFence();
+     // Presentation/debug snapshots run outside m_stateMutex so the EE can keep
+     // feeding the GS while a backend performs host-side conversion. Keep the
+     // selected backend alive and unswappable for the duration of the call.
+@@ -225,6 +406,7 @@ const uint8_t *GS::lockDisplaySnapshot(uint32_t &outSize)
+ 
+ GSDebugSnapshot GS::getDebugSnapshot() const
+ {
++    asyncFence();
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+ 
+     GSDebugSnapshot snapshot{};
+@@ -265,6 +447,7 @@ GSDebugSnapshot GS::getDebugSnapshot() const
+ 
+ std::vector<GSDebugHistoryEntry> GS::getDebugHistory() const
+ {
++    asyncFence();
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+ 
+     std::vector<GSDebugHistoryEntry> out;
+@@ -279,6 +462,7 @@ std::vector<GSDebugHistoryEntry> GS::getDebugHistory() const
+ 
+ void GS::clearDebugHistory()
+ {
++    asyncFence();
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     m_debugHistoryWrite = 0;
+     m_debugHistoryCount = 0;
+@@ -475,6 +659,7 @@ void GS::recordPresentDebugEventUnlocked(uint32_t displayFbp, uint32_t sourceFbp
+ 
+ bool GS::getPreferredDisplaySource(GSFrameReg &outSource, uint32_t &outDestFbp) const
+ {
++    asyncFence();
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     if (!m_hasPreferredDisplaySource)
+     {
+@@ -526,6 +711,7 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
+ 
+ void GS::latchHostPresentationFrame()
+ {
++    asyncFence();
+     GSPresentationRequest request{};
+     {
+         std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+@@ -640,7 +826,20 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
  
  void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
  {
++    if (asyncActive())
++    {
++        if (data && sizeBytes >= 16u)
++            asyncEnqueue(kAsyncGifPacket, nullptr, 0u, data, sizeBytes);
++        return;
++    }
++    processGIFPacketNow(data, sizeBytes);
++}
++
++void GS::processGIFPacketNow(const uint8_t *data, uint32_t sizeBytes)
++{
 +    const auto raidouLockStart = std::chrono::steady_clock::now(); // RAIDOU-DEBUG
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
 +    g_raidouProfNs[6] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - raidouLockStart).count();
      if (!data || sizeBytes < 16 || !m_backend)
          return;
  
-@@ -1507,9 +1535,14 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -738,6 +937,19 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+ }
+ 
+ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
++{
++    if (asyncActive())
++    {
++        // The caller falls back to the generic path on false: decide that here (validation only reads the data).
++        if (!data || sizeBytes < 16u || !m_backend || !validatePackedGifPacket(data, sizeBytes))
++            return false;
++        asyncEnqueue(kAsyncNativePacked, nullptr, 0u, data, sizeBytes);
++        return true;
++    }
++    return processNativePackedGIFPacketNow(data, sizeBytes);
++}
++
++bool GS::processNativePackedGIFPacketNow(const uint8_t *data, uint32_t sizeBytes)
+ {
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     if (!data || sizeBytes < 16u || !m_backend)
+@@ -784,6 +996,15 @@ void GS::uploadImageNative(uint64_t bitbltbuf,
+                            const uint8_t *data,
+                            uint32_t sizeBytes)
+ {
++    if (asyncActive())
++    {
++        if (data && sizeBytes != 0u)
++        {
++            const uint64_t args[4] = {bitbltbuf, trxpos, trxreg, trxdir};
++            asyncEnqueue(kAsyncUploadImage, args, 4u, data, sizeBytes);
++        }
++        return;
++    }
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     uploadImageNativeUnlocked(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
+ }
+@@ -1062,6 +1283,12 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+ 
+ void GS::writeRegister(uint8_t regAddr, uint64_t value)
+ {
++    if (asyncActive())
++    {
++        const uint64_t args[2] = {regAddr, value};
++        asyncEnqueue(kAsyncWriteRegister, args, 2u, nullptr, 0u);
++        return;
++    }
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     writeRegisterUnlocked(regAddr, value);
+ }
+@@ -1507,9 +1734,14 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
              m_privRegs->display1 = value;
          break;
      case 0x5b:
@@ -5579,7 +5932,7 @@ index 9281d5f..bfc271f 100644
      case 0x5c:
          if (m_privRegs)
              m_privRegs->display2 = value;
-@@ -1575,6 +1608,20 @@ void GS::vertexKick(bool drawing)
+@@ -1575,6 +1807,20 @@ void GS::vertexKick(bool drawing)
  
      if (drawing && m_backend)
      {
@@ -5600,6 +5953,50 @@ index 9281d5f..bfc271f 100644
          GSPrimitiveBatch batch = buildDrawBatch(needed);
          updatePreferredDisplaySourceForDraw(batch);
          m_backend->Submit(batch);
+@@ -1617,24 +1863,28 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
+ 
+ bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
+ {
++    asyncFence();
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     return m_backend && m_backend->ClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
+ }
+ 
+ bool GS::clearActiveFramebuffer(uint32_t rgba)
+ {
++    asyncFence();
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     return m_backend && m_backend->ClearFramebuffer(activeContext(), rgba);
+ }
+ 
+ uint32_t GS::consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
+ {
++    asyncFence();
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     return m_backend ? m_backend->ConsumeLocalToHostBytes(dst, maxBytes) : 0u;
+ }
+ 
+ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
+ {
++    asyncFence();
+     if (!backend)
+         backend = std::make_unique<GSCpuBackend>();
+ 
+@@ -1664,12 +1914,14 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
+ 
+ uint32_t GS::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
+ {
++    asyncFence();
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     return m_backend ? m_backend->ReadVram(psm, base, bw, x, y) : 0u;
+ }
+ 
+ void GS::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
+ {
++    asyncFence();
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+     if (m_backend)
+         m_backend->WriteVram(psm, base, bw, x, y, value);
 diff --git a/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp b/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp
 index a8f9fa8..12edf9e 100644
 --- a/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp
@@ -5689,7 +6086,7 @@ index 89d8576..73a571c 100644
      void log(ps2x::iop::LogLevel level, std::string_view message) override;
  
 diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
-index 37b6a4d..8c5f00b 100644
+index 37b6a4d..630e001 100644
 --- a/ps2xRuntime/src/lib/ps2_memory.cpp
 +++ b/ps2xRuntime/src/lib/ps2_memory.cpp
 @@ -2,6 +2,7 @@
@@ -5716,7 +6113,23 @@ index 37b6a4d..8c5f00b 100644
      // Atomically apply a 32-bit write to one half (off=0 low dword, off=4 high
      // dword) of the GS CSR register. Bits 0..1 of the low dword (SIGNAL/FINISH) are
      // write-one-to-clear; everything else is a plain merge. Uses compare_exchange
-@@ -242,6 +252,7 @@ PS2Memory::PS2Memory()
+@@ -107,6 +117,7 @@ namespace
+     // other threads, so a load-then-store here would race with them.
+     inline void writeCsrHalf(std::atomic<uint64_t> &csr, uint32_t off, uint32_t value)
+     {
++        ps2GsAsyncFence();
+         constexpr uint32_t kW1cMask = 0x3u;
+         uint64_t expected = csr.load();
+         uint64_t desired;
+@@ -131,6 +142,7 @@ namespace
+     // write-one-to-clear against the current value).
+     inline void writeCsrFull(std::atomic<uint64_t> &csr, uint64_t value)
+     {
++        ps2GsAsyncFence();
+         constexpr uint64_t kW1cMask = 0x3ull;
+         uint64_t expected = csr.load();
+         uint64_t desired;
+@@ -242,6 +254,7 @@ PS2Memory::PS2Memory()
      : m_rdram(nullptr), m_scratchpad(nullptr), iop_ram(nullptr), m_seenGifCopy(false), m_gsVRAM(nullptr)
  {
      ps2SetScratchpadHostPtr(nullptr);
@@ -5724,7 +6137,7 @@ index 37b6a4d..8c5f00b 100644
  }
  
  PS2Memory::~PS2Memory()
-@@ -529,7 +540,15 @@ bool PS2Memory::isScratchpad(uint32_t address) const
+@@ -529,7 +542,15 @@ bool PS2Memory::isScratchpad(uint32_t address) const
  
  uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit)
  {
@@ -5741,7 +6154,23 @@ index 37b6a4d..8c5f00b 100644
  }
  
  const uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit) const
-@@ -821,6 +840,8 @@ uint64_t PS2Memory::read64(uint32_t address)
+@@ -746,6 +767,7 @@ uint32_t PS2Memory::read32(uint32_t address)
+     {
+         uint32_t off = address & 7;
+         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
++        ps2GsAsyncFence(); // queued GS packets may still set FINISH / SIGNAL / LABEL
+         if (regOff == kGsCsrRegOffset)
+         {
+             uint64_t val = gs_regs.csr.load();
+@@ -793,6 +815,7 @@ uint64_t PS2Memory::read64(uint32_t address)
+     if (isGsPrivReg(address))
+     {
+         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
++        ps2GsAsyncFence();
+         if (regOff == kGsCsrRegOffset)
+         {
+             return gs_regs.csr.load();
+@@ -821,6 +844,8 @@ uint64_t PS2Memory::read64(uint32_t address)
  
      // 64-bit IO read: compose from the two adjacent 32-bit IO register slots
      // to avoid any side-effects from read32 handlers.
@@ -5750,7 +6179,7 @@ index 37b6a4d..8c5f00b 100644
      if (isIoRegister(address))
      {
          uint32_t lo = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
-@@ -845,6 +866,12 @@ __m128i PS2Memory::read128(uint32_t address)
+@@ -845,6 +870,12 @@ __m128i PS2Memory::read128(uint32_t address)
          inRange(physAddr, sizeof(__m128i), PS2_SCRATCHPAD_SIZE, "read128 scratchpad", address);
          return _mm_loadu_si128(reinterpret_cast<__m128i *>(&m_scratchpad[physAddr]));
      }
@@ -5763,7 +6192,7 @@ index 37b6a4d..8c5f00b 100644
      if (physAddr < PS2_RAM_SIZE)
      {
          inRange(physAddr, sizeof(__m128i), PS2_RAM_SIZE, "read128 rdram", address);
-@@ -963,6 +990,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
+@@ -963,6 +994,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
          }
          else if (uint64_t *reg = gsRegPtr(gs_regs, address))
          {
@@ -5771,7 +6200,7 @@ index 37b6a4d..8c5f00b 100644
              uint64_t mask = 0xFFFFFFFFULL << (off * 8);
              uint64_t newVal = (*reg & ~mask) | ((uint64_t)value << (off * 8));
              *reg = newVal;
-@@ -1022,6 +1050,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
+@@ -1022,6 +1054,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
          }
          else if (uint64_t *reg = gsRegPtr(gs_regs, address))
          {
@@ -5779,7 +6208,7 @@ index 37b6a4d..8c5f00b 100644
              *reg = value;
          }
          return;
-@@ -1077,6 +1106,13 @@ void PS2Memory::write128(uint32_t address, __m128i value)
+@@ -1077,6 +1110,13 @@ void PS2Memory::write128(uint32_t address, __m128i value)
          processVIF0Data(fifoData, sizeof(fifoData));
          return;
      }
@@ -5793,7 +6222,7 @@ index 37b6a4d..8c5f00b 100644
      if (!scratch && physAddr == 0x10005000u) // VIF1_FIFO
      {
          alignas(16) uint8_t fifoData[16];
-@@ -1172,6 +1208,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1172,6 +1212,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
          }
          else if (uint64_t *reg = gsRegPtr(gs_regs, address))
          {
@@ -5801,7 +6230,7 @@ index 37b6a4d..8c5f00b 100644
              const uint64_t mask = 0xFFFFFFFFull << (off * 8u);
              *reg = (*reg & ~mask) | (static_cast<uint64_t>(value) << (off * 8u));
          }
-@@ -1179,22 +1216,15 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1179,22 +1220,15 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
          return true;
      }
  
@@ -5832,7 +6261,7 @@ index 37b6a4d..8c5f00b 100644
          return true;
      }
  
-@@ -1311,6 +1341,23 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1311,6 +1345,23 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                  return true;
              }
  
@@ -5856,7 +6285,15 @@ index 37b6a4d..8c5f00b 100644
              if ((channelBase == 0x1000A000u || channelBase == 0x10009000u || channelBase == 0x10008000u) && (m_gsVRAM || channelBase == 0x10008000u))
              {
                  auto enqueueTransfer = [&](uint32_t srcAddr, uint32_t qwCount)
-@@ -2317,26 +2364,25 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2306,6 +2357,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+         // path above; kept correct for direct callers.
+         const uint32_t off = address & 7u;
+         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
++        ps2GsAsyncFence();
+         if (regOff == kGsCsrRegOffset)
+         {
+             return static_cast<uint32_t>((gs_regs.csr.load() >> (off * 8u)) & 0xFFFFFFFFull);
+@@ -2317,26 +2369,25 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
          return 0u;
      }
  
@@ -6467,7 +6904,7 @@ index f872edd..08e187b 100644
              if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
              {
 diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
-index f19e281..90b5ecf 100644
+index f19e281..330f57f 100644
 --- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 +++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 @@ -1,4 +1,7 @@
@@ -6478,7 +6915,15 @@ index f19e281..90b5ecf 100644
  #include "runtime/gs/ps2_gif_arbiter.h"
  #include "runtime/gs/gs_frontend.h"
  #include "runtime/ps2_memory.h"
-@@ -73,7 +76,9 @@ void VU1Interpreter::resetScheduler()
+@@ -67,13 +70,17 @@ VU1Interpreter::VU1Interpreter(Unit unit)
+ void VU1Interpreter::resetScheduler()
+ {
+     m_flagPipeline = {};
++    m_flagHead = 0;
++    m_flagCount = 0;
+     m_fdiv = {};
+     m_efu = {};
+     m_storePipeline = {};
      m_vfWritePipeline = {};
      m_viWritePipeline = {};
      m_accWritePipeline = {};
@@ -6489,7 +6934,7 @@ index f19e281..90b5ecf 100644
      m_vfReady = {};
      m_viReady = {};
      m_accReady = {};
-@@ -106,23 +111,6 @@ float VU1Interpreter::broadcast(const float *vf, uint8_t bc)
+@@ -106,23 +113,6 @@ float VU1Interpreter::broadcast(const float *vf, uint8_t bc)
      return normalizeOperand(vf[bc & 3u]);
  }
  
@@ -6513,7 +6958,7 @@ index f19e281..90b5ecf 100644
  float VU1Interpreter::normalizeResult(float value, uint32_t &laneFlags) const
  {
      uint32_t bits = 0;
-@@ -203,6 +191,20 @@ void VU1Interpreter::normalizeFmacResult(float *result, uint8_t dest,
+@@ -203,6 +193,20 @@ void VU1Interpreter::normalizeFmacResult(float *result, uint8_t dest,
          if ((dest & laneForComponent(component)) == 0u)
              continue;
  
@@ -6534,7 +6979,7 @@ index f19e281..90b5ecf 100644
          long double exactResult = 0.0L;
          if (calculateFmacExactResult(component, exactResult))
          {
-@@ -478,6 +480,17 @@ uint32_t VU1Interpreter::calculateFmacProductSticky(uint8_t dest) const
+@@ -478,6 +482,17 @@ uint32_t VU1Interpreter::calculateFmacProductSticky(uint8_t dest) const
          }
  
          float product = left * right;
@@ -6552,7 +6997,24 @@ index f19e281..90b5ecf 100644
          const long double exactProduct = static_cast<long double>(left) * static_cast<long double>(right);
          const uint8_t productFlags = normalizeFmacExactResult(product, exactProduct);
          // Product-sum instructions report Z/S/U/O from the add/subtract result
-@@ -532,7 +545,7 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
+@@ -514,15 +529,7 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
+         status |= flags;
+     }
+ 
+-    FlagPipelineEntry *entry = nullptr;
+-    for (FlagPipelineEntry &candidate : m_flagPipeline)
+-    {
+-        if (!candidate.valid)
+-        {
+-            entry = &candidate;
+-            break;
+-        }
+-    }
++    FlagPipelineEntry *entry = allocFlagEntry();
+     if (!entry)
+     {
+         reportReservedInstruction(true, 0xFFFFFFFFu);
+@@ -532,7 +539,7 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
      *entry = {};
      entry->valid = true;
      entry->issueCycle = m_cycle;
@@ -6561,34 +7023,91 @@ index f19e281..90b5ecf 100644
      entry->mac = mac;
      entry->status = status;
      entry->extraSticky = extraSticky;
-@@ -571,7 +584,7 @@ void VU1Interpreter::queueFsset(uint16_t immediate)
-             entry = {};
-             entry.valid = true;
-             entry.issueCycle = m_cycle;
+@@ -564,18 +571,16 @@ void VU1Interpreter::queueFsset(uint16_t immediate)
+             entry.writesStatus = false;
+     }
+ 
+-    for (FlagPipelineEntry &entry : m_flagPipeline)
++    if (FlagPipelineEntry *slot = allocFlagEntry())
+     {
+-        if (!entry.valid)
+-        {
+-            entry = {};
+-            entry.valid = true;
+-            entry.issueCycle = m_cycle;
 -            entry.readyCycle = m_cycle + kFmacLatency;
-+            entry.readyCycle = m_cycle + kFmacLatency; noteQueued(QueueFlags, entry.readyCycle);
-             entry.status = static_cast<uint32_t>(immediate) & 0xFC0u;
-             entry.writesSticky = true;
-             return;
-@@ -590,7 +603,7 @@ void VU1Interpreter::queueClip(uint32_t clip)
-             entry = {};
-             entry.valid = true;
-             entry.issueCycle = m_cycle;
+-            entry.status = static_cast<uint32_t>(immediate) & 0xFC0u;
+-            entry.writesSticky = true;
+-            return;
+-        }
++        FlagPipelineEntry &entry = *slot;
++        entry = {};
++        entry.valid = true;
++        entry.issueCycle = m_cycle;
++        entry.readyCycle = m_cycle + kFmacLatency; noteQueued(QueueFlags, entry.readyCycle);
++        entry.status = static_cast<uint32_t>(immediate) & 0xFC0u;
++        entry.writesSticky = true;
++        return;
+     }
+     reportReservedInstruction(false, 0xFFFFFFFEu);
+ }
+@@ -583,18 +588,16 @@ void VU1Interpreter::queueFsset(uint16_t immediate)
+ void VU1Interpreter::queueClip(uint32_t clip)
+ {
+     m_workingClip = ((m_workingClip << 6) | (clip & 0x3Fu)) & 0xFFFFFFu;
+-    for (FlagPipelineEntry &entry : m_flagPipeline)
++    if (FlagPipelineEntry *slot = allocFlagEntry())
+     {
+-        if (!entry.valid)
+-        {
+-            entry = {};
+-            entry.valid = true;
+-            entry.issueCycle = m_cycle;
 -            entry.readyCycle = m_cycle + kFmacLatency;
-+            entry.readyCycle = m_cycle + kFmacLatency; noteQueued(QueueFlags, entry.readyCycle);
-             entry.clip = m_workingClip;
-             entry.writesClip = true;
-             return;
-@@ -614,7 +627,7 @@ void VU1Interpreter::queueFcset(uint32_t clip)
-             entry = {};
-             entry.valid = true;
-             entry.issueCycle = m_cycle;
+-            entry.clip = m_workingClip;
+-            entry.writesClip = true;
+-            return;
+-        }
++        FlagPipelineEntry &entry = *slot;
++        entry = {};
++        entry.valid = true;
++        entry.issueCycle = m_cycle;
++        entry.readyCycle = m_cycle + kFmacLatency; noteQueued(QueueFlags, entry.readyCycle);
++        entry.clip = m_workingClip;
++        entry.writesClip = true;
++        return;
+     }
+     reportReservedInstruction(true, 0xFFFFFFFDu);
+ }
+@@ -607,18 +610,16 @@ void VU1Interpreter::queueFcset(uint32_t clip)
+         if (entry.valid && entry.issueCycle == m_cycle)
+             entry.writesClip = false;
+     }
+-    for (FlagPipelineEntry &entry : m_flagPipeline)
++    if (FlagPipelineEntry *slot = allocFlagEntry())
+     {
+-        if (!entry.valid)
+-        {
+-            entry = {};
+-            entry.valid = true;
+-            entry.issueCycle = m_cycle;
 -            entry.readyCycle = m_cycle + kFmacLatency;
-+            entry.readyCycle = m_cycle + kFmacLatency; noteQueued(QueueFlags, entry.readyCycle);
-             entry.clip = m_workingClip;
-             entry.writesClip = true;
-             return;
-@@ -628,7 +641,7 @@ void VU1Interpreter::queueQ(float value, uint32_t latency, uint32_t statusDi)
+-            entry.clip = m_workingClip;
+-            entry.writesClip = true;
+-            return;
+-        }
++        FlagPipelineEntry &entry = *slot;
++        entry = {};
++        entry.valid = true;
++        entry.issueCycle = m_cycle;
++        entry.readyCycle = m_cycle + kFmacLatency; noteQueued(QueueFlags, entry.readyCycle);
++        entry.clip = m_workingClip;
++        entry.writesClip = true;
++        return;
+     }
+     reportReservedInstruction(false, 0xFFFFFFFAu);
+ }
+@@ -628,7 +629,7 @@ void VU1Interpreter::queueQ(float value, uint32_t latency, uint32_t statusDi)
      uint32_t ignoredFlags = 0u;
      value = normalizeResult(value, ignoredFlags);
      m_fdiv.valid = true;
@@ -6597,7 +7116,7 @@ index f19e281..90b5ecf 100644
      m_fdiv.value = value;
      m_fdiv.statusDi = statusDi & 0x30u;
  }
-@@ -642,7 +655,7 @@ void VU1Interpreter::queueP(float value, uint32_t latency)
+@@ -642,7 +643,7 @@ void VU1Interpreter::queueP(float value, uint32_t latency)
          if (!entry.valid)
          {
              entry.valid = true;
@@ -6606,7 +7125,7 @@ index f19e281..90b5ecf 100644
              entry.value = value;
              // EFU throughput is one cycle shorter than result visibility.
              m_efuResourceReady = m_cycle + (latency > 0u ? latency - 1u : 0u);
-@@ -659,7 +672,7 @@ void VU1Interpreter::queueStore(uint32_t address, const uint32_t words[4], uint8
+@@ -659,7 +660,7 @@ void VU1Interpreter::queueStore(uint32_t address, const uint32_t words[4], uint8
          if (!store.valid)
          {
              store.valid = true;
@@ -6615,7 +7134,7 @@ index f19e281..90b5ecf 100644
              store.address = address;
              store.laneMask = laneMask;
              std::copy(words, words + 4, store.words.begin());
-@@ -680,7 +693,7 @@ void VU1Interpreter::queueVfWrite(uint8_t reg, uint8_t laneMask,
+@@ -680,7 +681,7 @@ void VU1Interpreter::queueVfWrite(uint8_t reg, uint8_t laneMask,
          {
              write = {};
              write.valid = true;
@@ -6624,7 +7143,7 @@ index f19e281..90b5ecf 100644
              write.sequence = ++m_nextWriteSequence;
              write.reg = reg;
              write.laneMask = laneMask;
-@@ -706,7 +719,7 @@ void VU1Interpreter::queueViWrite(uint8_t reg, int32_t value, uint32_t latency)
+@@ -706,7 +707,7 @@ void VU1Interpreter::queueViWrite(uint8_t reg, int32_t value, uint32_t latency)
          {
              write = {};
              write.valid = true;
@@ -6633,7 +7152,7 @@ index f19e281..90b5ecf 100644
              write.sequence = ++m_nextWriteSequence;
              write.reg = reg;
              write.value = value;
-@@ -727,7 +740,7 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
+@@ -727,7 +728,7 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
          {
              write = {};
              write.valid = true;
@@ -6642,31 +7161,28 @@ index f19e281..90b5ecf 100644
              write.sequence = ++m_nextWriteSequence;
              write.laneMask = laneMask;
              std::copy(value, value + 4, write.value.begin());
-@@ -744,10 +757,22 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
+@@ -744,10 +745,17 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
  
  void VU1Interpreter::commitReadyPipelines()
  {
+-    for (FlagPipelineEntry &entry : m_flagPipeline)
 +    // Same commits, in the same order, as scanning every queue each cycle; queues with nothing due are skipped.
 +    if (m_cycle < m_nextCommitCycle)
 +        return;
 +    if (m_nextQueueCycle[QueueFlags] <= m_cycle)
-+    {
-+    // One pass: apply the due entries (array order, as before) and find the next due cycle.
-+    uint64_t nextFlag = UINT64_MAX;
-     for (FlagPipelineEntry &entry : m_flagPipeline)
      {
 -        if (!entry.valid || entry.readyCycle > m_cycle)
-+        if (!entry.valid)
-+            continue;
-+        if (entry.readyCycle > m_cycle)
-+        {
-+            nextFlag = entry.readyCycle < nextFlag ? entry.readyCycle : nextFlag;
-             continue;
-+        }
+-            continue;
++    // One pass: apply the due entries (array order, as before) and find the next due cycle.
++    while (m_flagCount != 0u && m_flagPipeline[m_flagHead].readyCycle <= m_cycle)
++    {
++        FlagPipelineEntry &entry = m_flagPipeline[m_flagHead];
++        m_flagHead = (m_flagHead + 1u) % kMaxFlagEntries;
++        --m_flagCount;
  
          if (entry.writesMac)
              m_state.mac = entry.mac;
-@@ -762,9 +787,12 @@ void VU1Interpreter::commitReadyPipelines()
+@@ -762,9 +770,12 @@ void VU1Interpreter::commitReadyPipelines()
          }
          if (entry.writesClip)
              m_state.clip = entry.clip;
@@ -6674,14 +7190,14 @@ index f19e281..90b5ecf 100644
 +        entry.valid = false;
      }
 -
-+        m_nextQueueCycle[QueueFlags] = nextFlag;
++        m_nextQueueCycle[QueueFlags] = m_flagCount != 0u ? m_flagPipeline[m_flagHead].readyCycle : UINT64_MAX;
 +    }
 +    if (m_nextQueueCycle[QueueScalar] <= m_cycle)
 +    {
      if (m_fdiv.valid && m_fdiv.readyCycle <= m_cycle)
      {
          m_state.q = m_fdiv.value;
-@@ -782,6 +810,14 @@ void VU1Interpreter::commitReadyPipelines()
+@@ -782,6 +793,14 @@ void VU1Interpreter::commitReadyPipelines()
          }
      }
  
@@ -6696,7 +7212,7 @@ index f19e281..90b5ecf 100644
      for (PendingStore &store : m_storePipeline)
      {
          if (!store.valid || store.readyCycle > m_cycle)
-@@ -800,6 +836,14 @@ void VU1Interpreter::commitReadyPipelines()
+@@ -800,6 +819,14 @@ void VU1Interpreter::commitReadyPipelines()
          store = {};
      }
  
@@ -6711,7 +7227,7 @@ index f19e281..90b5ecf 100644
      for (PendingVfWrite &write : m_vfWritePipeline)
      {
          if (!write.valid || write.readyCycle > m_cycle)
-@@ -815,6 +859,14 @@ void VU1Interpreter::commitReadyPipelines()
+@@ -815,6 +842,14 @@ void VU1Interpreter::commitReadyPipelines()
          write = {};
      }
  
@@ -6726,7 +7242,7 @@ index f19e281..90b5ecf 100644
      for (PendingViWrite &write : m_viWritePipeline)
      {
          if (!write.valid || write.readyCycle > m_cycle)
-@@ -824,6 +876,14 @@ void VU1Interpreter::commitReadyPipelines()
+@@ -824,6 +859,14 @@ void VU1Interpreter::commitReadyPipelines()
          write = {};
      }
  
@@ -6741,7 +7257,7 @@ index f19e281..90b5ecf 100644
      for (PendingAccWrite &write : m_accWritePipeline)
      {
          if (!write.valid || write.readyCycle > m_cycle)
-@@ -838,6 +898,16 @@ void VU1Interpreter::commitReadyPipelines()
+@@ -838,6 +881,16 @@ void VU1Interpreter::commitReadyPipelines()
          }
          write = {};
      }
@@ -6758,7 +7274,7 @@ index f19e281..90b5ecf 100644
  }
  
  void VU1Interpreter::progressXgkick()
-@@ -919,7 +989,9 @@ void VU1Interpreter::finishXgkick()
+@@ -919,7 +972,9 @@ void VU1Interpreter::finishXgkick()
      if (!m_xgkick.active)
          return;
  
@@ -6769,7 +7285,7 @@ index f19e281..90b5ecf 100644
          m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
      else if (m_activeGs)
          m_activeGs->processGIFPacket(m_xgkick.packet.data(), m_xgkick.totalBytes);
-@@ -932,7 +1004,39 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
+@@ -932,7 +987,39 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
          return;
  
      const uint32_t sourceAddress = (qwordAddress * 16u) % m_activeVuDataSize;
@@ -6810,7 +7326,7 @@ index f19e281..90b5ecf 100644
      m_xgkick.active = true;
      m_xgkick.sourceAddress = sourceAddress;
      m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.
-@@ -945,8 +1049,10 @@ void VU1Interpreter::advanceOneCycle()
+@@ -945,8 +1032,10 @@ void VU1Interpreter::advanceOneCycle()
      m_state.cycles = m_cycle;
      // LSU commits become visible at the cycle boundary before PATH1 consumes
      // its next qword from VU memory.
@@ -6823,7 +7339,7 @@ index f19e281..90b5ecf 100644
  }
  
  void VU1Interpreter::advanceTo(uint64_t targetCycle)
-@@ -989,33 +1095,24 @@ void VU1Interpreter::flushPipelines()
+@@ -989,33 +1078,24 @@ void VU1Interpreter::flushPipelines()
  uint64_t VU1Interpreter::calculatePairReadyCycle(const DecodedInstructionPair &decoded) const
  {
      uint64_t ready = m_cycle;
@@ -6873,7 +7389,7 @@ index f19e281..90b5ecf 100644
  
      if (decoded.lowerUsage.pipeline == PipelineFdiv && m_fdiv.valid)
          ready = std::max(ready, m_fdiv.readyCycle);
-@@ -1036,43 +1133,20 @@ uint64_t VU1Interpreter::calculatePairReadyCycle(const DecodedInstructionPair &d
+@@ -1036,43 +1116,20 @@ uint64_t VU1Interpreter::calculatePairReadyCycle(const DecodedInstructionPair &d
  
  void VU1Interpreter::markPairWrites(const DecodedInstructionPair &decoded)
  {
@@ -6925,7 +7441,7 @@ index f19e281..90b5ecf 100644
  }
  
  VU1Interpreter::InstructionUsage VU1Interpreter::decodeUpperUsage(uint32_t upper) const
-@@ -1528,6 +1602,54 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::decodeInstructionPair(con
+@@ -1528,6 +1585,54 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::decodeInstructionPair(con
          if (decoded.lowerUsage.vfWrite.reg == upperWriteReg)
              decoded.suppressedLowerVf = upperWriteReg;
      }
@@ -6980,7 +7496,7 @@ index f19e281..90b5ecf 100644
      return decoded;
  }
  
-@@ -1545,17 +1667,17 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
+@@ -1545,17 +1650,17 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
      m_decodedCodeCacheValid = true;
  }
  
@@ -7001,7 +7517,7 @@ index f19e281..90b5ecf 100644
  
      const uint64_t generation = m_unit == Unit::VU1 ? memory->getVU1CodeGeneration() : memory->getVU0CodeGeneration();
      if (!m_decodedCodeCacheValid ||
-@@ -1568,12 +1690,37 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::getDecodedInstructionPair
+@@ -1568,12 +1673,37 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::getDecodedInstructionPair
      }
      const uint32_t pairIndex = pc / 8u;
      if (pairIndex >= kMaxDecodedPairs)
@@ -7040,7 +7556,7 @@ index f19e281..90b5ecf 100644
      RUNTIME_ERROR(
          "[VU" << (m_unit == Unit::VU1 ? "1" : "0")
                << " reserved " << (upper ? "upper" : "lower")
-@@ -1639,7 +1786,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1639,7 +1769,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
          if (m_state.pc + 8u > codeSize)
              break;
  
@@ -7049,7 +7565,7 @@ index f19e281..90b5ecf 100644
          if (decoded.upperUsage.reserved || decoded.lowerUsage.reserved)
          {
              reportReservedInstruction(decoded.upperUsage.reserved, decoded.upperUsage.reserved ? decoded.upper : decoded.lower);
-@@ -1660,17 +1807,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1660,17 +1790,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
          if (m_cycle >= budgetEnd)
              break;
  
@@ -7069,7 +7585,7 @@ index f19e281..90b5ecf 100644
  
          const VfAccess upperWrite = decoded.upperUsage.vfWrite;
          const VfAccess lowerWrite = decoded.lowerUsage.vfWrite;
-@@ -1683,12 +1821,16 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1683,12 +1804,16 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
          float newLowerVf[4]{};
          float oldAcc[4]{};
          float newAcc[4]{};
@@ -7092,7 +7608,7 @@ index f19e281..90b5ecf 100644
  
          if (decoded.iBit)
          {
-@@ -1724,7 +1866,10 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1724,7 +1849,10 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
  
          m_viBranchBackupValid = false;
  
@@ -7104,7 +7620,7 @@ index f19e281..90b5ecf 100644
          {
              std::memcpy(newUpperVf, m_state.vf[upperWrite.reg], sizeof(newUpperVf));
              std::memcpy(m_state.vf[upperWrite.reg], oldUpperVf, sizeof(oldUpperVf));
-@@ -1734,7 +1879,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1734,7 +1862,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                      : decoded.upperUsage.latency;
              queueVfWrite(upperWrite.reg, upperWrite.lanes, newUpperVf, latency);
          }
@@ -7113,7 +7629,7 @@ index f19e281..90b5ecf 100644
          {
              std::memcpy(newLowerVf, m_state.vf[lowerWrite.reg], sizeof(newLowerVf));
              std::memcpy(m_state.vf[lowerWrite.reg], oldLowerVf, sizeof(oldLowerVf));
-@@ -1743,7 +1888,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1743,7 +1871,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                                           : decoded.lowerUsage.latency;
              queueVfWrite(lowerWrite.reg, lowerWrite.lanes, newLowerVf, latency);
          }
@@ -7122,7 +7638,22 @@ index f19e281..90b5ecf 100644
          {
              std::memcpy(newAcc, m_state.acc, sizeof(newAcc));
              std::memcpy(m_state.acc, oldAcc, sizeof(oldAcc));
-@@ -1763,6 +1908,21 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1752,7 +1880,13 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+             queueAccWrite(decoded.upperUsage.accWrite, newAcc,
+                           kAccForwardLatency);
+         }
+-        if (writtenVi != 0u)
++        if (writtenVi != 0u && !m_forceQueuedWrites)
++        {
++            // Like VF: readers of a VI interlock on m_viReady (branches use the recorded old value), so the new value
++            // can stay. Supersede any queued older write.
++            m_viLatestWrite[writtenVi] = ++m_nextWriteSequence;
++        }
++        else if (writtenVi != 0u)
+         {
+             const int32_t newVi = m_state.vi[writtenVi];
+             m_state.vi[writtenVi] = oldVi;
+@@ -1763,6 +1897,21 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
              queueViWrite(writtenVi, newVi, latency);
          }
  
@@ -7144,7 +7675,7 @@ index f19e281..90b5ecf 100644
          markPairWrites(decoded);
          if (writtenVi != 0u && decoded.lowerUsage.delaysNextBranchRead)
              recordViWriteForBranch(writtenVi, oldVi);
-@@ -1832,6 +1992,18 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1832,6 +1981,18 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
          m_pendingHaltD = false;
          m_pendingHaltT = false;
      }

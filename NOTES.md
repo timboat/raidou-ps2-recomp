@@ -229,6 +229,16 @@ which looks like a VIF parse desync.
   - `PS2X_SAMPLE=1` (new `RaidouSampler.cpp`): samples the EE thread every 1 ms and prints the top functions every
     10 s as `[sample]` lines (needs `-DPS2X_RELEASE_SYMBOLS=ON` for names).
 
+- **VU1 / GS speed, round 2:** ~23.6 -> ~35 vblanks/s in the opening scene.
+  - **GS thread:** GIF packets (PATH1/2/3), native image uploads and register writes are copied into a queue that a GS
+    thread drains (each entry keeps the producer's FP rounding mode: XGKICK packets ran under VU1's round-to-zero).
+    Every other GS entry point (presentation latch, StoreImage readback, VRAM reads, clears, debug panel) and every
+    GS CSR read/write first waits for the queued work, so FINISH/SIGNAL/readbacks see the same state.
+    `PS2X_GS_ASYNC=0` keeps the GS inline. 16 MB of queued work makes the EE wait.
+  - VU1 flag queue is a ring in issue order (all entries have the 4-cycle latency); VI writes are immediate like VF
+    (readers interlock, branches use the recorded old value). `PS2X_VU1_VERIFY=1` keeps the queued paths for the
+    reference run: 0 differences.
+
 ## What's missing to be playable (next steps)
 
 1. **Opening event: text and 3D now render** (fixed 2026-11-24; X advances the dialogue: "Elderly voice: As the
