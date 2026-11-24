@@ -133,7 +133,7 @@ runs one copy (minimised, or visible with PNG screenshots) and stops it by its o
    into their neighbours). `tools/find_entry_points.py` + a wider scan add every code address that appears as a data
    word or lui/addiu pair as an `entry_points` hint (3,483 entries, `codeptr_*` / `fnptr_*` in the config); they
    become resumable entries. `tools/sync_recompiled.py` re-links `recompiled/` into the runner after a recompile
-   (then re-run cmake's configure step).
+   (then re-run cmake's configure step, with `-DPS2X_ENABLE_AGRESSIVE_LOGS=OFF`: see Speed below).
 4. **Lost wake-ups (the render thread slept forever):** an interrupt handler runs as an invocation on the thread it
    interrupted. Raidou's render thread (entry 0x00357E10) kicks VIF1 DMA itself, so the DMA-end handlers
    (0x00357B10, 0x00358BD0) run on it and `iWakeupThread(itself)` was rejected as "illegal: self". Fix in
@@ -209,21 +209,22 @@ which looks like a VIF parse desync.
 
 1. **New game -> field/battle:** pick NEW GAME, check each screen renders (VU1 microprograms, textures) and fix
    the next stops. The memory card load screen needs a check too.
-2. **Speed (the whole game runs slow, not just movies).** Measured with the RAIDOU-DEBUG `[vblank-rate]`, `[prof]`
-   and `[ipu-prof]` lines (every 5 s / 2 s in the stderr log):
-   - Vblanks fire when the EE has executed 1/60 s of cycles *and* that real time has passed. The host only reaches
-     ~150 Mcycles/s of a real EE's 295, so the game got ~30 vblanks/s: the movie ran at 15 pictures/s instead of
-     30 and its audio stream ran dry.
-   - The EE thread was 100% busy: software GS drawing 45% (sprites 28, triangles 16; uploads <1), IPU 7%, VU1 0.4%,
-     the rest game code, mostly the main thread's lowest-priority wait loop at 0x1D3BD0 (spinning is how emulated
-     time passes under cycle pacing).
-   - Done: large sprites/triangles are split into row bands over a small worker pool (gs_cpu_backend.cpp,
-     `PS2X_GS_THREADS`, default 3, sleeping workers; texture-feeds-target draws stay single-threaded; per-thread
-     texture page caches). GS 45% -> 23%; ~42 vblanks/s and ~21 movie pictures/s (less when the PC is busy).
-   - Tried: real-time pacing (`PS2X_HOST_PACED=1`: deadlines fire on host time, EE cycles catch up). 60 vblanks/s,
-     but the movie fell to 10 pictures/s (60 redraws/s starve the decoder) and once the lowest-priority main thread
-     starved during boot. Off by default; revisit once drawing is cheap.
-   - Next: a faster rasterizer (per-primitive state decode instead of per pixel in WritePixel, CT32 fast paths), or
-     cheaper game-code execution; the target is 60 vblanks/s under cycle pacing.
+2. **Speed: now full speed in the title movie and menu** (60 vblanks/s, the movie at its 30 pictures/s, the EE idle
+   ~20%, movie audio gap-free). How it got there, measured with the RAIDOU-DEBUG `[vblank-rate]` / `[prof]` /
+   `[ipu-prof]` lines (stderr, every 5 s / 2 s; `PS2X_PROFILE=1` adds `[ee-threads]`, `[ee-entries]` and
+   `[gs-modes]`, which cost time):
+   - Vblanks fire when the EE has executed 1/60 s of cycles *and* that real time has passed, so the game ran at the
+     host's EE speed: ~30 vblanks/s, the movie at 15 pictures/s and its audio stream running dry.
+   - **The biggest cost was logging.** PS2Recomp's `PS2X_ENABLE_AGRESSIVE_LOGS` defaults to ON; every SIF DMA
+     (`sceSifSetDma`, ~100/s for movie audio) wrote two lines to unbuffered `std::cerr` in ~30 small writes, about
+     3 ms per call: 31% of wall time. **Configure with `-DPS2X_ENABLE_AGRESSIVE_LOGS=OFF`** (build/runtime has it).
+   - Software GS: large sprites/triangles are split into row bands over a small worker pool (`PS2X_GS_THREADS`,
+     default 3, sleeping workers; draws whose texture overlaps their target stay single-threaded), and a fast pixel
+     pipeline handles CT32/CT24 frames, Z32/Z24 depth and CT32/CT24/T8 textures with per-primitive state and
+     inline swizzled addressing (`PS2X_GS_FAST=0` turns it off). `PS2X_GS_VERIFY=1` draws every primitive both
+     ways and compares VRAM: 50,000 primitives through boot, movie and title menu, zero differences.
+   - Options kept: `PS2X_HOST_PACED=1` (timed events on host time; worse while drawing was slow, off by default) and
+     idle-loop skipping for lone lowest-priority threads (`PS2X_IDLE_SKIP=0` off; it rarely triggers here because
+     the main thread's wait loop blocks and changes other threads' priorities on every pass).
 3. **Performance:** software GS + VU1 interpreter; a GPU GS path later. Reverb for the SPU2 mix.
 4. **Clean-up:** the `RAIDOU-DEBUG` logging in the patch and override (rate-limited).
