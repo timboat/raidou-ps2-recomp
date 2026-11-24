@@ -7,6 +7,13 @@
 #include "game_overrides.h"
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
+#include "runtime/ee_scheduler.h"
+
+namespace ps2_syscalls // runtime/src/lib/Kernel/Syscalls/RPC.h (not on the runner's include path)
+{
+    uint32_t iopEeRpcNextRequest(uint8_t *rdram, uint32_t queueAddress);
+    void iopEeRpcExec(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t serverAddress, uint32_t resumePc);
+}
 
 #include <cstdio>
 #include <string>
@@ -166,6 +173,26 @@ namespace
         {0x0039C9D0u, "InitTLB"},
     };
 
+    // sceSifRpcLoop (0x003970A8): the game's EE RPC server threads loop GetNextRequest / ExecRequest / SleepThread.
+    // The runtime's stub returned at once; this serves IOP -> EE requests (SDFIOPFL reading sound files through the
+    // game's file server) and sleeps when there are none, coming back here (a0 still holds the queue) afterwards.
+    constexpr uint32_t kRpcLoopAddress = 0x003970A8u;
+    void raidouRpcLoop(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t queue = getRegU32(ctx, 4);
+        for (;;)
+        {
+            const uint32_t server = ps2_syscalls::iopEeRpcNextRequest(rdram, queue);
+            ctx->pc = kRpcLoopAddress;
+            if (server != 0u)
+            {
+                ps2_syscalls::iopEeRpcExec(rdram, ctx, runtime, server, kRpcLoopAddress); // does not return
+                continue;
+            }
+            runtime->eeScheduler().sleepCurrent(); // returns only when a wake-up was already pending
+        }
+    }
+
     void report(const char *what, bool ok)
     {
         std::fprintf(stderr, "[raidou] %s: %s\n", what, ok ? "bound" : "FAILED");
@@ -223,6 +250,7 @@ namespace
         std::fprintf(stderr, "[raidou] bound %d/%zu dropped library stubs\n", bound, sizeof(kDroppedStubs) / sizeof(kDroppedStubs[0]));
         g_dbgFileRead = runtime.lookupFunction(0x0036C330u);
         report("file-load trace", g_dbgFileRead && runtime.replaceFunction(0x0036C330u, &dbgFileReadHook));
+        report("sceSifRpcLoop@0x003970A8 (IOP -> EE RPC server loop)", runtime.replaceFunction(kRpcLoopAddress, &raidouRpcLoop));
     }
 }
 
