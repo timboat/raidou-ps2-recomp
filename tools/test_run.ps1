@@ -33,6 +33,8 @@ foreach ($k in ($Keys -split "[, ]+" | Where-Object { $_ -ne "" })) { $p2 = $k -
 function Send-GameKey($hwnd, $name) {
     $code = $vk[$name]; if (-not $code) { "unknown key $name"; return }
     $scan = [RaidouWin]::MapVirtualKey([uint32]$code, 0)
+    # Arrow keys are extended keys (lParam bit 24); without it GLFW reads their scancode as the numpad key.
+    if ($code -ge 0x25 -and $code -le 0x28) { $scan = $scan -bor 0x100 }
     $down = [IntPtr](1 -bor ($scan -shl 16)); $up = [IntPtr]([int64](1 -bor ($scan -shl 16) -bor (1 -shl 30) -bor (1 -shl 31)))
     [RaidouWin]::PostMessage($hwnd, 0x0100, [IntPtr]$code, $down) | Out-Null
     Start-Sleep -Milliseconds 150

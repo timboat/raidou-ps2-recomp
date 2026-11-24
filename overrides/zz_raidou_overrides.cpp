@@ -57,10 +57,15 @@ namespace
     }
     void dbgFileReadHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        static int count = 0;
-        if (count++ < 400)
-            std::fprintf(stderr, "[raidou] load %s -> 0x%08X (0x%X bytes)\n",
-                         dbgString(rdram, dbgWord(rdram, getRegU32(ctx, 16) + 0x10)).c_str(), getRegU32(ctx, 4), getRegU32(ctx, 5));
+        // Every new file is logged; repeated chunk reads of the same file only every 50th time.
+        static std::string s_last;
+        static int s_repeats = 0;
+        const std::string name = dbgString(rdram, dbgWord(rdram, getRegU32(ctx, 16) + 0x10));
+        s_repeats = name == s_last ? s_repeats + 1 : 0;
+        s_last = name;
+        if (s_repeats % 50 == 0)
+            std::fprintf(stderr, "[raidou] load %s -> 0x%08X (0x%X bytes)%s\n", name.c_str(), getRegU32(ctx, 4), getRegU32(ctx, 5),
+                         s_repeats ? " (repeat)" : "");
         g_dbgFileRead(rdram, ctx, runtime);
     }
 

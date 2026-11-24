@@ -205,10 +205,19 @@ which looks like a VIF parse desync.
   underruns); the streamer gets no data because the movie decodes at ~11-12 pictures/s (the file is 30 fps), so
   the EE demuxer's audio ring runs dry. This is the movie / IPU performance item below.
 
+- **NEW GAME (2026-11-24):** `test_run.ps1 -Keys "70:ENTER,80:ENTER,90:DOWN,94:X"` (arrow keys now carry the
+  extended-key flag; without it GLFW read DOWN as numpad 2). The game runs the opening event `e690` (script
+  `/event/e690/e690/scr/e690.bf`, `/cutin/caution.tmx`, backgrounds `/e_haikei/e690/*.tmx`, music `ayashii.at3`) and
+  X advances it. Seen: the night pier scene renders (~195 s); then mostly black with a dialogue box whose text is
+  garbled vertical strokes. LOAD GAME scans `BASLUS-21431-smn-0..9` (none) and polls the card (expected).
+- **3D is slow:** in the opening scene the VU1 interpreter (cycle-accurate: pipelines, exact FMAC results) takes ~88%
+  of the EE thread: ~12 vblanks/s.
+
 ## What's missing to be playable (next steps)
 
-1. **New game -> field/battle:** pick NEW GAME, check each screen renders (VU1 microprograms, textures) and fix
-   the next stops. The memory card load screen needs a check too.
+1. **Opening event rendering:** garbled dialogue text and black event backgrounds (likely a texture format the
+   title screens did not use, e.g. 4-bit CLUT fonts / TMX images); then on to the field.
+   **VU1 speed:** the 3D scene runs at ~12 vblanks/s (VU1 interpreter 88%).
 2. **Speed: now full speed in the title movie and menu** (60 vblanks/s, the movie at its 30 pictures/s, the EE idle
    ~20%, movie audio gap-free). How it got there, measured with the RAIDOU-DEBUG `[vblank-rate]` / `[prof]` /
    `[ipu-prof]` lines (stderr, every 5 s / 2 s; `PS2X_PROFILE=1` adds `[ee-threads]`, `[ee-entries]` and
