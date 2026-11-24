@@ -213,6 +213,22 @@ which looks like a VIF parse desync.
 - **3D is slow:** in the opening scene the VU1 interpreter (cycle-accurate: pipelines, exact FMAC results) takes ~88%
   of the EE thread: ~12 vblanks/s.
 
+- **VU1 / GS speed, round 1 (2026-11-24):** opening-scene 3D from ~12.4 to ~23.6 vblanks/s, results unchanged:
+  - VU1 pipelines: per-queue next-due cycles (flags, Q/P, stores, VF, VI, ACC) so commits only scan due queues;
+    the clock skips commit/XGKICK work when nothing is due; XGKICK reset no longer zeroes 64 KB.
+  - Decoded pairs precompute VF read/write lanes with latencies, VI read mask / written VI, ACC lanes; the hazard
+    check and write marking use those lists.
+  - VF/ACC writes are applied immediately when no shadowing is involved (the VU interlocks, so nobody reads them
+    early); old-value copies and queueing only on the shadow path.
+  - FMAC flags: a result with exponent 2..253 only sets its sign flag, no long-double recomputation; operand
+    normalisation in SSE.
+  - GS triangles: exact per-row span (double precision, padded by a pixel) instead of testing the bounding box.
+  - Checks: `PS2X_VU1_VERIFY=1` runs every VU1 program twice (the fast path and the exact queued/exact-flag path)
+    and compares XGKICK packets, VU memory and registers: 2.2 million programs, 0 differences. `PS2X_GS_VERIFY=1`:
+    140,000 primitives, 0 differences.
+  - `PS2X_SAMPLE=1` (new `RaidouSampler.cpp`): samples the EE thread every 1 ms and prints the top functions every
+    10 s as `[sample]` lines (needs `-DPS2X_RELEASE_SYMBOLS=ON` for names).
+
 ## What's missing to be playable (next steps)
 
 1. **Opening event: text and 3D now render** (fixed 2026-11-24; X advances the dialogue: "Elderly voice: As the

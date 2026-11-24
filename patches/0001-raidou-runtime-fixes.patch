@@ -2097,6 +2097,24 @@ index b498155..0f76673 100644
      void IopSubsystem::onSifTransfer(const SifTransfer &transfer)
      {
          for (auto &service : m_impl->coreServices)
+diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
+index 589d768..1634879 100644
+--- a/ps2xRuntime/CMakeLists.txt
++++ b/ps2xRuntime/CMakeLists.txt
+@@ -605,6 +605,13 @@ if(WIN32 AND PS2X_ENABLE_FFMPEG)
+     )
+ endif()
+ 
++# Profiling: debug symbols for the runtime library (not the recompiled game code) and the runner's PDB.
++option(PS2X_RELEASE_SYMBOLS "Emit runtime debug symbols in Release builds (for the PS2X_SAMPLE profiler)" OFF)
++if(MSVC AND PS2X_RELEASE_SYMBOLS)
++    target_compile_options(ps2_runtime PRIVATE $<$<CONFIG:Release>:/Zi>)
++    target_link_options(ps2EntryRunner PRIVATE $<$<CONFIG:Release>:/DEBUG:FULL /OPT:REF /OPT:ICF>)
++endif()
++
+ install(DIRECTORY include/
+     DESTINATION include
+ )
 diff --git a/ps2xRuntime/include/ps2_runtime.h b/ps2xRuntime/include/ps2_runtime.h
 index 4b9242c..1cd7c5b 100644
 --- a/ps2xRuntime/include/ps2_runtime.h
@@ -2326,8 +2344,135 @@ index ea86a9c..4785184 100644
  
      // Registers
      GSRegisters gs_regs;
+diff --git a/ps2xRuntime/include/runtime/ps2_vu1.h b/ps2xRuntime/include/runtime/ps2_vu1.h
+index 67c8184..8ae4d81 100644
+--- a/ps2xRuntime/include/runtime/ps2_vu1.h
++++ b/ps2xRuntime/include/runtime/ps2_vu1.h
+@@ -1,6 +1,8 @@
+ #ifndef PS2_VU1_H
+ #define PS2_VU1_H
+ 
++#include <vector>
++#include <cstring>
+ #include <array>
+ #include <cstdint>
+ 
+@@ -60,6 +62,14 @@ public:
+                 uint32_t top = 0, uint32_t itop = 0, uint32_t maxCycles = 65536);
+ 
+     VU1State &state() { return m_state; }
++    // RAIDOU-DEBUG verification (PS2X_VU1_VERIFY): run with the original queued VF/ACC writes, and/or collect XGKICK
++    // packets into `capture` instead of sending them to the GS.
++    void setVerifyMode(bool forceQueuedWrites, std::vector<uint8_t> *capture)
++    {
++        m_forceQueuedWrites = forceQueuedWrites;
++        m_forceExactFlags = forceQueuedWrites;
++        m_capturePackets = capture;
++    }
+     const VU1State &state() const { return m_state; }
+ 
+ private:
+@@ -115,6 +125,19 @@ private:
+         bool tBit = false;
+         uint8_t upperVfShadowReg = 0;
+         uint8_t suppressedLowerVf = 0;
++        // Flattened inputs of both halves for the stall check: (reg << 2) | component, then VI and ACC masks.
++        std::array<uint8_t, 16> vfReadSlots{};
++        uint8_t vfReadSlotCount = 0;
++        uint16_t viReadMask = 0;
++        uint8_t accReadComponents = 0; // bit c = ACC component c
++        // Precomputed writes for markPairWrites / run: VF lanes as (reg << 2) | component with their latency, the
++        // lowest VI register the lower half writes (0 = none) and its latency, ACC components.
++        std::array<uint8_t, 8> vfWriteSlots{};
++        std::array<uint8_t, 8> vfWriteLatency{};
++        uint8_t vfWriteSlotCount = 0;
++        uint8_t writtenVi = 0;
++        uint8_t viLatency = 0;
++        uint8_t accWriteComponents = 0;
+     };
+ 
+     struct FlagPipelineEntry
+@@ -225,6 +248,39 @@ private:
+     std::array<uint64_t, 4> m_accLatestWrite{};
+ 
+     uint64_t m_cycle = 0;
++    // Earliest readyCycle of anything queued in the pipelines; commitReadyPipelines() does nothing before it.
++    uint64_t m_nextCommitCycle = UINT64_MAX;
++    // Per-queue earliest readyCycle (flags, Q/P, stores, VF, VI, ACC): only due queues are scanned.
++    std::array<uint64_t, 6> m_nextQueueCycle{UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
++    enum QueueKind : uint8_t
++    {
++        QueueFlags = 0,
++        QueueScalar,
++        QueueStores,
++        QueueVf,
++        QueueVi,
++        QueueAcc
++    };
++    void noteQueued(QueueKind kind, uint64_t readyCycle)
++    {
++        if (readyCycle < m_nextQueueCycle[kind])
++            m_nextQueueCycle[kind] = readyCycle;
++        if (readyCycle < m_nextCommitCycle)
++            m_nextCommitCycle = readyCycle;
++    }
++    void resetXgkickState()
++    {
++        // Field by field: the 64 KB packet buffer does not need clearing.
++        m_xgkick.sourceAddress = 0;
++        m_xgkick.totalBytes = 0;
++        m_xgkick.copiedBytes = 0;
++        m_xgkick.currentTagEnd = 0;
++        m_xgkick.cycleCredit = 0;
++        m_xgkick.issueCycle = 0;
++        m_xgkick.active = false;
++        m_xgkick.currentTagEop = false;
++    }
++    DecodedInstructionPair m_uncachedDecoded{};
+     uint64_t m_nextWriteSequence = 0;
+     uint64_t m_efuResourceReady = 0;
+     uint32_t m_workingClip = 0;
+@@ -237,6 +293,9 @@ private:
+     GS *m_activeGs = nullptr;
+     PS2Memory *m_activeMemory = nullptr;
+     bool m_stopRequested = false;
++    bool m_forceQueuedWrites = false;
++    bool m_forceExactFlags = false; // the original exact flag computation for every lane
++    std::vector<uint8_t> *m_capturePackets = nullptr;
+     bool m_pendingHaltD = false;
+     bool m_pendingHaltT = false;
+ 
+@@ -250,7 +309,7 @@ private:
+     static void addVfWrite(InstructionUsage &usage, uint8_t reg, uint8_t lanes);
+     static uint8_t vfReadLanes(const InstructionUsage &usage, uint8_t reg);
+     DecodedInstructionPair decodeInstructionPair(const uint8_t *vuCode, uint32_t pc) const;
+-    DecodedInstructionPair getDecodedInstructionPairForPc(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t pc);
++    const DecodedInstructionPair &getDecodedInstructionPairForPc(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t pc);
+     void rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize, const PS2Memory *memory, uint64_t generation);
+ 
+     void execUpper(uint32_t instr);
+@@ -287,7 +346,18 @@ private:
+     void markPairWrites(const DecodedInstructionPair &decoded);
+     bool pipelinesPending() const;
+ 
+-    float normalizeOperand(float value) const;
++    float normalizeOperand(float value) const
++    {
++        uint32_t bits = 0;
++        std::memcpy(&bits, &value, sizeof(bits));
++        const uint32_t exponent = (bits >> 23) & 0xFFu;
++        if (exponent == 0u)
++            bits &= 0x80000000u;
++        else if (exponent == 0xFFu)
++            bits = (bits & 0x80000000u) | 0x7F7FFFFFu;
++        std::memcpy(&value, &bits, sizeof(value));
++        return value;
++    }
+     float normalizeResult(float value, uint32_t &laneFlags) const;
+     uint32_t microAddressMask() const;
+     int32_t readBranchVi(uint8_t reg) const;
 diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
-index c5e31c4..61f177b 100644
+index c5e31c4..c200090 100644
 --- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 @@ -3,6 +3,12 @@
@@ -2356,7 +2501,7 @@ index c5e31c4..61f177b 100644
  }
  
  EeScheduler::~EeScheduler()
-@@ -152,6 +164,25 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
+@@ -152,9 +164,31 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
      publishSnapshot();
  }
  
@@ -2379,10 +2524,16 @@ index c5e31c4..61f177b 100644
 +    }
 +}
 +
++void raidouStartSamplerForCurrentThread(); // RAIDOU-DEBUG (RaidouSampler.cpp, PS2X_SAMPLE=1)
++
  void EeScheduler::run()
  {
      assertExecutor();
-@@ -286,6 +317,12 @@ void EeScheduler::run()
++    raidouStartSamplerForCurrentThread();
+     m_running.store(true, std::memory_order_release);
+ 
+     while (!m_stopRequested.load(std::memory_order_acquire))
+@@ -286,6 +320,12 @@ void EeScheduler::run()
              continue;
          }
          PS2Runtime::RecompiledFunction function = m_runtime.lookupFunction(context.pc);
@@ -2395,7 +2546,7 @@ index c5e31c4..61f177b 100644
  
          if (checkpointDue(kGuestDispatchCycles))
          {
-@@ -296,6 +333,30 @@ void EeScheduler::run()
+@@ -296,6 +336,30 @@ void EeScheduler::run()
          {
              m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
              m_guestExecuting.store(true, std::memory_order_release);
@@ -2426,7 +2577,7 @@ index c5e31c4..61f177b 100644
              function(m_rdram, &context, &m_runtime);
              m_guestExecuting.store(false, std::memory_order_release);
              m_insideInterrupt = false;
-@@ -371,6 +432,17 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+@@ -371,6 +435,17 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
          return true;
      }
  
@@ -2444,7 +2595,7 @@ index c5e31c4..61f177b 100644
      if (m_eeCycle < m_sliceEndCycle)
      {
          return false;
-@@ -379,12 +451,26 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+@@ -379,12 +454,26 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
      const GuestThread *running = currentThread();
      if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
      {
@@ -2471,7 +2622,7 @@ index c5e31c4..61f177b 100644
      return false;
  }
  
-@@ -654,10 +740,25 @@ void EeScheduler::sleepCurrent()
+@@ -654,10 +743,25 @@ void EeScheduler::sleepCurrent()
  int EeScheduler::wakeupThread(int id, bool interruptSafe)
  {
      assertExecutor();
@@ -2498,7 +2649,7 @@ index c5e31c4..61f177b 100644
      GuestThread *target = thread(id);
      if (!target)
      {
-@@ -1207,6 +1308,7 @@ int EeScheduler::addIrqHandler(bool dmac,
+@@ -1207,6 +1311,7 @@ int EeScheduler::addIrqHandler(bool dmac,
                                    sp,
                                    true,
                                    append ? ++tail : --head});
@@ -2506,7 +2657,7 @@ index c5e31c4..61f177b 100644
      return id;
  }
  
-@@ -1239,7 +1341,8 @@ int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
+@@ -1239,7 +1344,8 @@ int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
      assertExecutor();
      if (cause < 32u)
      {
@@ -2516,7 +2667,7 @@ index c5e31c4..61f177b 100644
          if (enabled)
          {
              mask |= 1u << cause;
-@@ -1273,6 +1376,13 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
+@@ -1273,6 +1379,13 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
      }
      std::sort(matching.begin(), matching.end(), [](const EeIrqHandler &left, const EeIrqHandler &right)
                { return left.order < right.order; });
@@ -2530,7 +2681,7 @@ index c5e31c4..61f177b 100644
      for (const EeIrqHandler &handler : matching)
      {
          GuestInvocation invocation{};
-@@ -1775,6 +1885,29 @@ void EeScheduler::processPendingEvents()
+@@ -1775,6 +1888,29 @@ void EeScheduler::processPendingEvents()
  
  void EeScheduler::processDueDeadlines()
  {
@@ -2560,7 +2711,7 @@ index c5e31c4..61f177b 100644
      for (;;)
      {
          std::vector<ScheduledEvent> due;
-@@ -1868,6 +2001,53 @@ void EeScheduler::processEvent(const EeEvent &event)
+@@ -1868,6 +2004,53 @@ void EeScheduler::processEvent(const EeEvent &event)
          break;
      case EeEventType::VBlankStart:
          ++m_vsyncTick;
@@ -2614,7 +2765,7 @@ index c5e31c4..61f177b 100644
          m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
          if ((m_vsyncTick & 1u) != 0u)
          {
-@@ -2036,9 +2216,11 @@ void EeScheduler::waitForEvent()
+@@ -2036,9 +2219,11 @@ void EeScheduler::waitForEvent()
          }
      }
  
@@ -2626,7 +2777,7 @@ index c5e31c4..61f177b 100644
      if (!signaled)
      {
          const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;
-@@ -2071,8 +2253,15 @@ void EeScheduler::updateNextDeadline()
+@@ -2071,8 +2256,15 @@ void EeScheduler::updateNextDeadline()
      if (m_deadlines.empty())
      {
          m_nextDeadlineCycle.store(0u, std::memory_order_release);
@@ -2642,7 +2793,7 @@ index c5e31c4..61f177b 100644
      const auto it = std::min_element(m_deadlines.begin(), m_deadlines.end(),
                                       [](const ScheduledEvent &left, const ScheduledEvent &right)
                                       {
-@@ -2098,6 +2287,33 @@ bool EeScheduler::hasReadyAtOrAbovePriority(int priority) const
+@@ -2098,6 +2290,33 @@ bool EeScheduler::hasReadyAtOrAbovePriority(int priority) const
      return false;
  }
  
@@ -3629,6 +3780,104 @@ index 0000000..da2146e
 +                  reg(0x1000B420u), reg(0x1000B410u), reg(0x1000B000u), reg(0x1000B020u), m_out.size());
 +    return line;
 +}
+diff --git a/ps2xRuntime/src/lib/Kernel/RaidouSampler.cpp b/ps2xRuntime/src/lib/Kernel/RaidouSampler.cpp
+new file mode 100644
+index 0000000..f1b528c
+--- /dev/null
++++ b/ps2xRuntime/src/lib/Kernel/RaidouSampler.cpp
+@@ -0,0 +1,92 @@
++// RAIDOU-DEBUG: a minimal sampling profiler for the EE executor thread (Windows). PS2X_SAMPLE=1 starts it: every
++// millisecond the thread is suspended, its instruction pointer recorded, and every 10 s the hottest functions (via
++// DbgHelp and the PDB; build with -DPS2X_RELEASE_SYMBOLS=ON) are printed to stderr as "[sample]" lines.
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <dbghelp.h>
++
++#include <algorithm>
++#include <chrono>
++#include <string>
++#include <thread>
++#include <unordered_map>
++#include <vector>
++
++#pragma comment(lib, "dbghelp.lib")
++
++void raidouStartSamplerForCurrentThread()
++{
++    const char *setting = std::getenv("PS2X_SAMPLE");
++    if (!setting || setting[0] != '1')
++        return;
++    HANDLE target = nullptr;
++    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &target,
++                         THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0))
++        return;
++    std::thread([target]()
++                {
++        HANDLE process = GetCurrentProcess();
++        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
++        SymInitialize(process, nullptr, TRUE);
++        std::unordered_map<DWORD64, uint32_t> hits;
++        uint64_t total = 0;
++        auto windowStart = std::chrono::steady_clock::now();
++        for (;;)
++        {
++            Sleep(1);
++            if (SuspendThread(target) == static_cast<DWORD>(-1))
++                return;
++            CONTEXT context{};
++            context.ContextFlags = CONTEXT_CONTROL;
++            if (GetThreadContext(target, &context))
++            {
++                ++hits[context.Rip];
++                ++total;
++            }
++            ResumeThread(target);
++            const auto now = std::chrono::steady_clock::now();
++            if (std::chrono::duration<double>(now - windowStart).count() < 10.0)
++                continue;
++            windowStart = now;
++            std::unordered_map<std::string, uint32_t> byFunction;
++            alignas(SYMBOL_INFO) char buffer[sizeof(SYMBOL_INFO) + 512];
++            for (const auto &[address, count] : hits)
++            {
++                auto *symbol = reinterpret_cast<SYMBOL_INFO *>(buffer);
++                symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
++                symbol->MaxNameLen = 511;
++                DWORD64 displacement = 0;
++                std::string name;
++                if (SymFromAddr(process, address, &displacement, symbol))
++                    name = symbol->Name;
++                else
++                {
++                    char unknown[64];
++                    std::snprintf(unknown, sizeof(unknown), "?%llx", static_cast<unsigned long long>(address & ~0xFFFull));
++                    name = unknown;
++                }
++                byFunction[name] += count;
++            }
++            std::vector<std::pair<std::string, uint32_t>> sorted(byFunction.begin(), byFunction.end());
++            std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
++            std::fprintf(stderr, "[sample] %llu samples on the EE thread over 10 s; top functions:\n", static_cast<unsigned long long>(total));
++            for (size_t i = 0; i < sorted.size() && i < 45u; ++i)
++                std::fprintf(stderr, "[sample]   %5.1f%%  %s\n", 100.0 * sorted[i].second / std::max<uint64_t>(total, 1u), sorted[i].first.c_str());
++            hits.clear();
++            total = 0;
++        } })
++        .detach();
++}
++#else
++void raidouStartSamplerForCurrentThread() {}
++#endif
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
 index 56a978e..3da38e2 100644
 --- a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
@@ -4188,7 +4437,7 @@ index 9614016..6da59d1 100644
  
          if (heapSize != 0u && heapSize != 0xFFFFFFFFu)
 diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
-index f0ad507..ca2e799 100644
+index f0ad507..cad642d 100644
 --- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
 +++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
 @@ -1,4 +1,4 @@
@@ -4211,7 +4460,7 @@ index f0ad507..ca2e799 100644
  #include <algorithm>
  #include <cmath>
  #include <cstdio>
-@@ -14,9 +21,191 @@
+@@ -14,9 +21,204 @@
  #include <fstream>
  #include <iostream>
  #include <stdexcept>
@@ -4220,11 +4469,24 @@ index f0ad507..ca2e799 100644
 +extern std::atomic<long long> g_raidouProfNs[8]; // RAIDOU-DEBUG
 +namespace
 +{
-+    struct RaidouGsProf
++    struct RaidouGsProf // timing only with PS2X_PROFILE=1 (the clock reads cost a few % otherwise)
 +    {
 +        int bucket;
-+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-+        ~RaidouGsProf() { g_raidouProfNs[bucket] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count(); }
++        bool enabled = []
++        {
++            static const bool on = []
++            {
++                const char *setting = std::getenv("PS2X_PROFILE");
++                return setting && setting[0] == '1';
++            }();
++            return on;
++        }();
++        std::chrono::steady_clock::time_point start = enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++        ~RaidouGsProf()
++        {
++            if (enabled)
++                g_raidouProfNs[bucket] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
++        }
 +    };
 +}
  
@@ -4403,7 +4665,7 @@ index f0ad507..ca2e799 100644
  namespace
  {
      float fabsQ(float q)
-@@ -535,6 +724,7 @@ void GSCpuBackend::ResetUnlocked()
+@@ -535,6 +737,7 @@ void GSCpuBackend::ResetUnlocked()
      m_clut.fill(0u);
      m_clutCbp.fill(0u);
      m_texturePageCache.Invalidate();
@@ -4411,7 +4673,7 @@ index f0ad507..ca2e799 100644
      m_transfer = {};
      m_transfer.direction = 3u;
      m_transferState = {};
-@@ -557,6 +747,14 @@ void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+@@ -557,6 +760,14 @@ void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
      if (!m_vram || (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm)))
          return;
  
@@ -4426,7 +4688,7 @@ index f0ad507..ca2e799 100644
      switch (tex0.cld)
      {
      case 0u:
-@@ -645,6 +843,7 @@ void GSCpuBackend::TextureFlush()
+@@ -645,6 +856,7 @@ void GSCpuBackend::TextureFlush()
  {
      std::lock_guard<std::mutex> lock(m_mutex);
      m_texturePageCache.Invalidate();
@@ -4434,7 +4696,7 @@ index f0ad507..ca2e799 100644
  }
  
  void GSCpuBackend::Sync(GSSyncReason)
-@@ -670,7 +869,16 @@ uint32_t GSCpuBackend::ReadTextureVramUnlocked(uint32_t psm, uint32_t base, uint
+@@ -670,7 +882,16 @@ uint32_t GSCpuBackend::ReadTextureVramUnlocked(uint32_t psm, uint32_t base, uint
      if (!m_vram)
          return 0u;
  
@@ -4452,7 +4714,7 @@ index f0ad507..ca2e799 100644
  }
  
  void GSCpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
-@@ -818,6 +1026,214 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
+@@ -818,6 +1039,214 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
          }
      });
  
@@ -4667,7 +4929,7 @@ index f0ad507..ca2e799 100644
      switch (state.prim.type)
      {
      case GS_PRIM_SPRITE:
-@@ -846,6 +1262,354 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
+@@ -846,6 +1275,354 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
      }
  }
  
@@ -5022,7 +5284,7 @@ index f0ad507..ca2e799 100644
  void GSCpuBackend::WritePixel(const GSDrawState &state, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog)
  {
      const auto &ctx = state.context;
-@@ -1161,6 +1925,7 @@ uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t,
+@@ -1161,6 +1938,7 @@ uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t,
  
  void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
  {
@@ -5030,7 +5292,7 @@ index f0ad507..ca2e799 100644
      const GSDrawState &state = batch.state;
      const GSVertex &v0 = batch.vertices[0];
      const GSVertex &v1 = batch.vertices[1];
-@@ -1175,9 +1940,13 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1175,9 +1953,13 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
      int y1 = static_cast<int>(v1.y) - ofy;
      u32 z1 = static_cast<u32>(v1.z);
  
@@ -5046,7 +5308,7 @@ index f0ad507..ca2e799 100644
          std::swap(y0, y1);
  
      const int unclippedX0 = x0;
-@@ -1203,6 +1972,11 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1203,6 +1985,11 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
  
      uint8_t r = v1.r, g = v1.g, b = v1.b, a = v1.a;
  
@@ -5058,7 +5320,7 @@ index f0ad507..ca2e799 100644
      if (state.prim.tme)
      {
          const auto &tex = ctx.tex0;
-@@ -1227,6 +2001,11 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1227,6 +2014,11 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
              v1f = (v1.t / q1) * static_cast<float>(texH);
          }
  
@@ -5070,7 +5332,7 @@ index f0ad507..ca2e799 100644
          float spriteW = static_cast<float>(spanX);
          float spriteH = static_cast<float>(spanY);
          if (spriteW < 1.0f)
-@@ -1234,7 +2013,8 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1234,7 +2026,8 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
          if (spriteH < 1.0f)
              spriteH = 1.0f;
  
@@ -5080,7 +5342,7 @@ index f0ad507..ca2e799 100644
          {
              float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
              float texVf = v0f + (v1f - v0f) * ty;
-@@ -1250,11 +2030,14 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1250,11 +2043,14 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
                      const int fixedV = static_cast<int>((texVf * 16.0f) + 0.5f);
                      const uint16_t sampleU = static_cast<uint16_t>(clampInt(fixedU, 0, 0xFFFF));
                      const uint16_t sampleV = static_cast<uint16_t>(clampInt(fixedV, 0, 0xFFFF));
@@ -5097,7 +5359,7 @@ index f0ad507..ca2e799 100644
                  }
  
                  uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
-@@ -1263,20 +2046,32 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1263,20 +2059,32 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
                  uint8_t ta = static_cast<uint8_t>((texel >> 24) & 0xFF);
  
                  const TextureCombineResult color = combineTexture(tex, r, g, b, a, tr, tg, tb, ta);
@@ -5134,7 +5396,7 @@ index f0ad507..ca2e799 100644
      const GSDrawState &state = batch.state;
      const GSVertex &v0 = batch.vertices[0];
      const GSVertex &v1 = batch.vertices[1];
-@@ -1311,7 +2106,13 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+@@ -1311,10 +2119,48 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
      const float invAbsDenom = 1.0f / std::fabs(denom);
      constexpr float kEdgeEpsilon = 1.0e-4f;
  
@@ -5148,8 +5410,44 @@ index f0ad507..ca2e799 100644
 +    for (int y = rowFirst; y <= rowLast; ++y)
      {
          float py = static_cast<float>(y) + 0.5f;
-         for (int x = minX; x <= maxX; ++x)
-@@ -1367,7 +2168,7 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+-        for (int x = minX; x <= maxX; ++x)
++        // Row span: each barycentric weight is linear in x on this row, so the pixels that can pass all three edge
++        // tests lie in one interval. It is computed in double and padded by a pixel; the exact per-pixel test below
++        // still decides, so the output is unchanged while most pixels outside the triangle are skipped.
++        int spanX0 = minX, spanX1 = maxX;
++        if (!g_gsForceGeneric) // PS2X_GS_VERIFY's reference pass scans the whole bounding box
++        {
++            const double k = static_cast<double>(winding) * static_cast<double>(invAbsDenom);
++            const double a0 = (static_cast<double>(fy1) - fy2) * k;
++            const double b0 = ((static_cast<double>(fx2) - fx1) * (static_cast<double>(py) - fy2) - (static_cast<double>(fy1) - fy2) * fx2) * k;
++            const double a1 = (static_cast<double>(fy2) - fy0) * k;
++            const double b1 = ((static_cast<double>(fx0) - fx2) * (static_cast<double>(py) - fy2) - (static_cast<double>(fy2) - fy0) * fx2) * k;
++            const double a[3] = {a0, a1, -(a0 + a1)};
++            const double b[3] = {b0, b1, 1.0 - b0 - b1};
++            double lo = -1.0e30, hi = 1.0e30;
++            bool empty = false;
++            for (int e = 0; e < 3; ++e)
++            {
++                const double bound = (-static_cast<double>(kEdgeEpsilon) - b[e]);
++                if (a[e] > 1.0e-12)
++                    lo = std::max(lo, bound / a[e]);
++                else if (a[e] < -1.0e-12)
++                    hi = std::min(hi, bound / a[e]);
++                else if (b[e] < -1.0e-3)
++                    empty = true;
++            }
++            if (empty)
++                continue;
++            if (lo > -1.0e29)
++                spanX0 = std::max(minX, static_cast<int>(std::floor(lo - 0.5)) - 1);
++            if (hi < 1.0e29)
++                spanX1 = std::min(maxX, static_cast<int>(std::ceil(hi - 0.5)) + 1);
++        }
++        for (int x = spanX0; x <= spanX1; ++x)
+         {
+             float px = static_cast<float>(x) + 0.5f;
+ 
+@@ -1367,7 +2213,7 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
                      iv = 0;
                  }
  
@@ -5158,7 +5456,7 @@ index f0ad507..ca2e799 100644
  
                  uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
                  uint8_t tg = static_cast<uint8_t>((texel >> 8) & 0xFF);
-@@ -1388,9 +2189,13 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+@@ -1388,9 +2234,13 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
              }
  
              const uint8_t fog = clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
@@ -5173,7 +5471,7 @@ index f0ad507..ca2e799 100644
  }
  
  void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
-@@ -1463,6 +2268,17 @@ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
+@@ -1463,6 +2313,17 @@ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
  void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
  {
      std::lock_guard<std::mutex> lock(m_mutex);
@@ -5191,7 +5489,7 @@ index f0ad507..ca2e799 100644
      m_transfer = command;
      m_transferState.x = command.trxpos.dsax;
      m_transferState.y = command.trxpos.dsay;
-@@ -1479,6 +2295,27 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
+@@ -1479,6 +2340,27 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
  
  void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
  {
@@ -5220,29 +5518,43 @@ index f0ad507..ca2e799 100644
      if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
          return;
 diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
-index 9281d5f..6fc4bbd 100644
+index 9281d5f..bfc271f 100644
 --- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
 +++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
-@@ -9,6 +9,18 @@
+@@ -9,6 +9,32 @@
  #include <cstring>
  #include <iostream>
  #include <sstream>
 +#include <atomic>
 +#include <chrono>
++#include <cstdlib>
 +extern std::atomic<long long> g_raidouProfNs[8]; // RAIDOU-DEBUG
 +namespace
 +{
-+    struct RaidouGsProf
++    struct RaidouGsProf // timing only with PS2X_PROFILE=1 (the clock reads cost a few % otherwise)
 +    {
 +        int bucket;
-+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-+        ~RaidouGsProf() { g_raidouProfNs[bucket] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count(); }
++        bool enabled = []
++        {
++            static const bool on = []
++            {
++                const char *setting = std::getenv("PS2X_PROFILE");
++                return setting && setting[0] == '1';
++            }();
++            return on;
++        }();
++        std::chrono::steady_clock::time_point start = enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++        ~RaidouGsProf()
++        {
++            if (enabled)
++                g_raidouProfNs[bucket] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
++        }
 +    };
 +}
  
  namespace
  {
-@@ -640,7 +652,9 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
+@@ -640,7 +666,9 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
  
  void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
  {
@@ -5252,7 +5564,7 @@ index 9281d5f..6fc4bbd 100644
      if (!data || sizeBytes < 16 || !m_backend)
          return;
  
-@@ -1507,9 +1521,14 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1507,9 +1535,14 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
              m_privRegs->display1 = value;
          break;
      case 0x5b:
@@ -5267,7 +5579,7 @@ index 9281d5f..6fc4bbd 100644
      case 0x5c:
          if (m_privRegs)
              m_privRegs->display2 = value;
-@@ -1575,6 +1594,20 @@ void GS::vertexKick(bool drawing)
+@@ -1575,6 +1608,20 @@ void GS::vertexKick(bool drawing)
  
      if (drawing && m_backend)
      {
@@ -5582,7 +5894,7 @@ index 37b6a4d..8c5f00b 100644
  
      if (address == 0x10003020u) // GIF_STAT
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index 45cb9d2..27956b5 100644
+index 45cb9d2..c54769d 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -26,6 +26,9 @@
@@ -5610,7 +5922,7 @@ index 45cb9d2..27956b5 100644
  
      constexpr uint32_t COP0_CAUSE_EXCCODE_MASK = 0x0000007Cu;
      constexpr uint32_t COP0_CAUSE_BD = 0x80000000u;
-@@ -373,6 +382,155 @@ namespace
+@@ -373,6 +382,168 @@ namespace
      }
  }
  
@@ -5677,11 +5989,24 @@ index 45cb9d2..27956b5 100644
 +}
 +
 +extern std::atomic<long long> g_raidouProfNs[8]; // RAIDOU-DEBUG: 0 GS packets, 1 VU1, 2 EE idle wait, 3 spare
-+struct RaidouProfScope // RAIDOU-DEBUG
++struct RaidouProfScope // RAIDOU-DEBUG: timing only with PS2X_PROFILE=1 (the clock reads cost a few % otherwise)
 +{
 +    int bucket;
-+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-+    ~RaidouProfScope() { g_raidouProfNs[bucket] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count(); }
++    bool enabled = []
++    {
++        static const bool on = []
++        {
++            const char *setting = std::getenv("PS2X_PROFILE");
++            return setting && setting[0] == '1';
++        }();
++        return on;
++    }();
++    std::chrono::steady_clock::time_point start = enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++    ~RaidouProfScope()
++    {
++        if (enabled)
++            g_raidouProfNs[bucket] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
++    }
 +};
 +
 +std::atomic<int> g_raidouDumpVu1Runs{0}; // RAIDOU-DEBUG: VU1 runs left to capture (PS2X_PRIMDUMP)
@@ -5766,7 +6091,7 @@ index 45cb9d2..27956b5 100644
  static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
  {
      static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
-@@ -500,11 +658,12 @@ PS2Runtime::PS2Runtime()
+@@ -500,11 +671,12 @@ PS2Runtime::PS2Runtime()
      m_guestHeapBlocks.clear();
      m_guestHeapBase = kGuestHeapDefaultBase;
      m_guestHeapEnd = kGuestHeapDefaultBase;
@@ -5782,7 +6107,7 @@ index 45cb9d2..27956b5 100644
  }
  
  void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
-@@ -529,6 +688,7 @@ PS2Runtime::~PS2Runtime()
+@@ -529,6 +701,7 @@ PS2Runtime::~PS2Runtime()
      try
      {
          requestStop();
@@ -5790,7 +6115,7 @@ index 45cb9d2..27956b5 100644
          m_iopSubsystem.reset();
          m_iopHost.reset();
  #if defined(PLATFORM_VITA)
-@@ -605,8 +765,15 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
+@@ -605,8 +778,15 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
      m_iopSubsystem->onSifTransfer(transfer);
  }
  
@@ -5806,7 +6131,7 @@ index 45cb9d2..27956b5 100644
      m_iopSubsystem->runEeCycles(eeCycles);
  }
  
-@@ -666,7 +833,7 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -666,7 +846,7 @@ bool PS2Runtime::syncCoreSubsystems()
  
      m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
      m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
@@ -5815,7 +6140,7 @@ index 45cb9d2..27956b5 100644
      m_memory.setGifArbiter(&m_gifArbiter);
      m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                   {
-@@ -679,9 +846,29 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -679,9 +859,75 @@ bool PS2Runtime::syncCoreSubsystems()
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
@@ -5835,6 +6160,52 @@ index 45cb9d2..27956b5 100644
 +                                         }
 +                                         if (capture > 0)
 +                                             raidouDumpVu1("before", capture, m_memory.getVU1Code(), m_memory.getVU1Data(), m_vu1.state(), startPC, top, itop);
++                                         static const bool s_vu1Verify = []
++                                         {
++                                             const char *setting = std::getenv("PS2X_VU1_VERIFY");
++                                             return setting && setting[0] == '1';
++                                         }();
++                                         if (s_vu1Verify)
++                                         {
++                                             // RAIDOU-DEBUG: run the program with immediate VF/ACC writes and with the original
++                                             // queued writes from the same state; compare packets, VU memory and registers.
++                                             static std::vector<uint8_t> dataBefore, dataFast, packetsFast, packetsQueued;
++                                             static uint64_t s_runs = 0, s_mismatches = 0;
++                                             uint8_t *vuData = m_memory.getVU1Data();
++                                             dataBefore.assign(vuData, vuData + PS2_VU1_DATA_SIZE);
++                                             const VU1State stateBefore = m_vu1.state();
++                                             packetsFast.clear();
++                                             packetsQueued.clear();
++                                             m_vu1.setVerifyMode(false, &packetsFast);
++                                             m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE, vuData, PS2_VU1_DATA_SIZE, m_gs, &m_memory,
++                                                           startPC, top, itop, 65536);
++                                             dataFast.assign(vuData, vuData + PS2_VU1_DATA_SIZE);
++                                             const VU1State stateFast = m_vu1.state();
++                                             std::memcpy(vuData, dataBefore.data(), PS2_VU1_DATA_SIZE);
++                                             m_vu1.state() = stateBefore;
++                                             m_vu1.setVerifyMode(true, &packetsQueued);
++                                             m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE, vuData, PS2_VU1_DATA_SIZE, m_gs, &m_memory,
++                                                           startPC, top, itop, 65536);
++                                             m_vu1.setVerifyMode(false, nullptr);
++                                             const bool samePackets = packetsFast == packetsQueued;
++                                             const bool sameData = std::memcmp(dataFast.data(), vuData, PS2_VU1_DATA_SIZE) == 0;
++                                             const bool sameRegs = std::memcmp(stateFast.vf, m_vu1.state().vf, sizeof(stateFast.vf)) == 0 &&
++                                                                   std::memcmp(stateFast.vi, m_vu1.state().vi, sizeof(stateFast.vi)) == 0;
++                                             ++s_runs;
++                                             if (!samePackets || !sameData || !sameRegs)
++                                             {
++                                                 if (++s_mismatches <= 20)
++                                                     std::fprintf(stderr, "[vu1-verify] MISMATCH start=0x%04X itop=0x%X packets %s (%zu vs %zu bytes) data %s regs %s\n",
++                                                                  startPC, itop, samePackets ? "same" : "DIFFER", packetsFast.size(), packetsQueued.size(),
++                                                                  sameData ? "same" : "DIFFER", sameRegs ? "same" : "DIFFER");
++                                             }
++                                             if ((s_runs % 20000u) == 0u)
++                                                 std::fprintf(stderr, "[vu1-verify] %llu programs compared, %llu mismatched\n",
++                                                              static_cast<unsigned long long>(s_runs), static_cast<unsigned long long>(s_mismatches));
++                                             if (!packetsQueued.empty())
++                                                 m_memory.submitGifPacket(GifPathId::Path1, packetsQueued.data(), static_cast<uint32_t>(packetsQueued.size()));
++                                         }
++                                         else
 +                                         m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
 +                                                       m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
 +                                                       m_gs, &m_memory, startPC, top, itop, 65536);
@@ -5848,7 +6219,7 @@ index 45cb9d2..27956b5 100644
                                       cpuContext->vu0_vpu_stat =
                                           (cpuContext->vu0_vpu_stat & ~0x0600u) |
                                           (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-@@ -735,6 +922,7 @@ bool PS2Runtime::initialize(const char *title)
+@@ -735,6 +981,7 @@ bool PS2Runtime::initialize(const char *title)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
          InitAudioDevice();
          m_audioBackend.setAudioReady(IsAudioDeviceReady());
@@ -5856,7 +6227,7 @@ index 45cb9d2..27956b5 100644
  #endif
          SetTargetFPS(60);
          if (m_debugUiInitCallback)
-@@ -962,7 +1150,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -962,7 +1209,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
          std::lock_guard<std::mutex> lock(m_guestHeapMutex);
          if (!m_guestHeapConfigured)
          {
@@ -5865,7 +6236,7 @@ index 45cb9d2..27956b5 100644
              m_guestHeapSuggestedBase = std::min(suggestedHeapBase, hardLimit);
              m_guestHeapBase = m_guestHeapSuggestedBase;
              m_guestHeapEnd = m_guestHeapSuggestedBase;
-@@ -971,9 +1159,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -971,9 +1218,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
      }
      {
          std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
@@ -5877,7 +6248,7 @@ index 45cb9d2..27956b5 100644
      }
  
      LoadedModule module;
-@@ -1622,13 +1809,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
+@@ -1622,13 +1868,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
      {
          normalized &= PS2_RAM_MASK;
      }
@@ -5893,7 +6264,7 @@ index 45cb9d2..27956b5 100644
      if (guestLimit == 0u || guestLimit > hardLimit)
      {
          return hardLimit;
-@@ -1804,6 +1991,16 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
+@@ -1804,6 +2050,16 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
      coalesceGuestHeapLocked();
  }
  
@@ -5910,7 +6281,7 @@ index 45cb9d2..27956b5 100644
  void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
  {
      std::lock_guard<std::mutex> lock(m_guestHeapMutex);
-@@ -2410,6 +2607,10 @@ void PS2Runtime::run()
+@@ -2410,6 +2666,10 @@ void PS2Runtime::run()
                                                 << " gp=0x" << dbgGp
                                                 << " dispfb1=0x" << gs.dispfb1
                                                 << " display1=0x" << gs.display1
@@ -5921,7 +6292,7 @@ index 45cb9d2..27956b5 100644
                                                 << std::dec
                                                 << " activeThreads=" << eeSnapshot.threads.size()
                                                 << " dma=" << curDma
-@@ -2417,6 +2618,19 @@ void PS2Runtime::run()
+@@ -2417,6 +2677,19 @@ void PS2Runtime::run()
                                                 << " gsw=" << curGs
                                                 << " vif=" << curVif
                                                 << std::endl);
@@ -6096,13 +6467,313 @@ index f872edd..08e187b 100644
              if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
              {
 diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
-index f19e281..52574fb 100644
+index f19e281..90b5ecf 100644
 --- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 +++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
-@@ -932,6 +932,38 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
+@@ -1,4 +1,7 @@
+ #include "runtime/ps2_vu1.h"
++#if defined(_MSC_VER)
++#include <intrin.h>
++#endif
+ #include "runtime/gs/ps2_gif_arbiter.h"
+ #include "runtime/gs/gs_frontend.h"
+ #include "runtime/ps2_memory.h"
+@@ -73,7 +76,9 @@ void VU1Interpreter::resetScheduler()
+     m_vfWritePipeline = {};
+     m_viWritePipeline = {};
+     m_accWritePipeline = {};
+-    m_xgkick = {};
++    resetXgkickState();
++    m_nextCommitCycle = UINT64_MAX;
++    m_nextQueueCycle.fill(UINT64_MAX);
+     m_vfReady = {};
+     m_viReady = {};
+     m_accReady = {};
+@@ -106,23 +111,6 @@ float VU1Interpreter::broadcast(const float *vf, uint8_t bc)
+     return normalizeOperand(vf[bc & 3u]);
+ }
+ 
+-float VU1Interpreter::normalizeOperand(float value) const
+-{
+-    uint32_t bits = 0;
+-    std::memcpy(&bits, &value, sizeof(bits));
+-    const uint32_t exponent = (bits >> 23) & 0xFFu;
+-    if (exponent == 0u)
+-    {
+-        bits &= 0x80000000u;
+-    }
+-    else if (exponent == 0xFFu)
+-    {
+-        bits = (bits & 0x80000000u) | 0x7F7FFFFFu;
+-    }
+-    std::memcpy(&value, &bits, sizeof(value));
+-    return value;
+-}
+-
+ float VU1Interpreter::normalizeResult(float value, uint32_t &laneFlags) const
+ {
+     uint32_t bits = 0;
+@@ -203,6 +191,20 @@ void VU1Interpreter::normalizeFmacResult(float *result, uint8_t dest,
+         if ((dest & laneForComponent(component)) == 0u)
+             continue;
+ 
++        if (!m_forceExactFlags)
++        {
++            // A non-zero result well inside the float range needs no exact recomputation: the value stays and the
++            // only flag is its sign. Zero, tiny and huge results take the exact path below.
++            uint32_t bits = 0;
++            std::memcpy(&bits, &result[component], sizeof(bits));
++            const uint32_t exponent = (bits >> 23) & 0xFFu;
++            if (exponent >= 2u && exponent <= 253u)
++            {
++                laneFlags[component] = (bits & 0x80000000u) != 0u ? 0x2u : 0u;
++                continue;
++            }
++        }
++
+         long double exactResult = 0.0L;
+         if (calculateFmacExactResult(component, exactResult))
+         {
+@@ -478,6 +480,17 @@ uint32_t VU1Interpreter::calculateFmacProductSticky(uint8_t dest) const
+         }
+ 
+         float product = left * right;
++        if (!m_forceExactFlags)
++        {
++            uint32_t bits = 0;
++            std::memcpy(&bits, &product, sizeof(bits));
++            const uint32_t exponent = (bits >> 23) & 0xFFu;
++            if (exponent >= 2u && exponent <= 253u)
++            {
++                extraSticky |= (bits & 0x80000000u) != 0u ? 0x2u : 0u;
++                continue;
++            }
++        }
+         const long double exactProduct = static_cast<long double>(left) * static_cast<long double>(right);
+         const uint8_t productFlags = normalizeFmacExactResult(product, exactProduct);
+         // Product-sum instructions report Z/S/U/O from the add/subtract result
+@@ -532,7 +545,7 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
+     *entry = {};
+     entry->valid = true;
+     entry->issueCycle = m_cycle;
+-    entry->readyCycle = m_cycle + kFmacLatency;
++    entry->readyCycle = m_cycle + kFmacLatency; noteQueued(QueueFlags, entry->readyCycle);
+     entry->mac = mac;
+     entry->status = status;
+     entry->extraSticky = extraSticky;
+@@ -571,7 +584,7 @@ void VU1Interpreter::queueFsset(uint16_t immediate)
+             entry = {};
+             entry.valid = true;
+             entry.issueCycle = m_cycle;
+-            entry.readyCycle = m_cycle + kFmacLatency;
++            entry.readyCycle = m_cycle + kFmacLatency; noteQueued(QueueFlags, entry.readyCycle);
+             entry.status = static_cast<uint32_t>(immediate) & 0xFC0u;
+             entry.writesSticky = true;
+             return;
+@@ -590,7 +603,7 @@ void VU1Interpreter::queueClip(uint32_t clip)
+             entry = {};
+             entry.valid = true;
+             entry.issueCycle = m_cycle;
+-            entry.readyCycle = m_cycle + kFmacLatency;
++            entry.readyCycle = m_cycle + kFmacLatency; noteQueued(QueueFlags, entry.readyCycle);
+             entry.clip = m_workingClip;
+             entry.writesClip = true;
+             return;
+@@ -614,7 +627,7 @@ void VU1Interpreter::queueFcset(uint32_t clip)
+             entry = {};
+             entry.valid = true;
+             entry.issueCycle = m_cycle;
+-            entry.readyCycle = m_cycle + kFmacLatency;
++            entry.readyCycle = m_cycle + kFmacLatency; noteQueued(QueueFlags, entry.readyCycle);
+             entry.clip = m_workingClip;
+             entry.writesClip = true;
+             return;
+@@ -628,7 +641,7 @@ void VU1Interpreter::queueQ(float value, uint32_t latency, uint32_t statusDi)
+     uint32_t ignoredFlags = 0u;
+     value = normalizeResult(value, ignoredFlags);
+     m_fdiv.valid = true;
+-    m_fdiv.readyCycle = m_cycle + latency;
++    m_fdiv.readyCycle = m_cycle + latency; noteQueued(QueueScalar, m_fdiv.readyCycle);
+     m_fdiv.value = value;
+     m_fdiv.statusDi = statusDi & 0x30u;
+ }
+@@ -642,7 +655,7 @@ void VU1Interpreter::queueP(float value, uint32_t latency)
+         if (!entry.valid)
+         {
+             entry.valid = true;
+-            entry.readyCycle = m_cycle + latency;
++            entry.readyCycle = m_cycle + latency; noteQueued(QueueScalar, entry.readyCycle);
+             entry.value = value;
+             // EFU throughput is one cycle shorter than result visibility.
+             m_efuResourceReady = m_cycle + (latency > 0u ? latency - 1u : 0u);
+@@ -659,7 +672,7 @@ void VU1Interpreter::queueStore(uint32_t address, const uint32_t words[4], uint8
+         if (!store.valid)
+         {
+             store.valid = true;
+-            store.readyCycle = m_cycle + 1u;
++            store.readyCycle = m_cycle + 1u; noteQueued(QueueStores, store.readyCycle);
+             store.address = address;
+             store.laneMask = laneMask;
+             std::copy(words, words + 4, store.words.begin());
+@@ -680,7 +693,7 @@ void VU1Interpreter::queueVfWrite(uint8_t reg, uint8_t laneMask,
+         {
+             write = {};
+             write.valid = true;
+-            write.readyCycle = m_cycle + latency;
++            write.readyCycle = m_cycle + latency; noteQueued(QueueVf, write.readyCycle);
+             write.sequence = ++m_nextWriteSequence;
+             write.reg = reg;
+             write.laneMask = laneMask;
+@@ -706,7 +719,7 @@ void VU1Interpreter::queueViWrite(uint8_t reg, int32_t value, uint32_t latency)
+         {
+             write = {};
+             write.valid = true;
+-            write.readyCycle = m_cycle + latency;
++            write.readyCycle = m_cycle + latency; noteQueued(QueueVi, write.readyCycle);
+             write.sequence = ++m_nextWriteSequence;
+             write.reg = reg;
+             write.value = value;
+@@ -727,7 +740,7 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
+         {
+             write = {};
+             write.valid = true;
+-            write.readyCycle = m_cycle + latency;
++            write.readyCycle = m_cycle + latency; noteQueued(QueueAcc, write.readyCycle);
+             write.sequence = ++m_nextWriteSequence;
+             write.laneMask = laneMask;
+             std::copy(value, value + 4, write.value.begin());
+@@ -744,10 +757,22 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
+ 
+ void VU1Interpreter::commitReadyPipelines()
+ {
++    // Same commits, in the same order, as scanning every queue each cycle; queues with nothing due are skipped.
++    if (m_cycle < m_nextCommitCycle)
++        return;
++    if (m_nextQueueCycle[QueueFlags] <= m_cycle)
++    {
++    // One pass: apply the due entries (array order, as before) and find the next due cycle.
++    uint64_t nextFlag = UINT64_MAX;
+     for (FlagPipelineEntry &entry : m_flagPipeline)
+     {
+-        if (!entry.valid || entry.readyCycle > m_cycle)
++        if (!entry.valid)
++            continue;
++        if (entry.readyCycle > m_cycle)
++        {
++            nextFlag = entry.readyCycle < nextFlag ? entry.readyCycle : nextFlag;
+             continue;
++        }
+ 
+         if (entry.writesMac)
+             m_state.mac = entry.mac;
+@@ -762,9 +787,12 @@ void VU1Interpreter::commitReadyPipelines()
+         }
+         if (entry.writesClip)
+             m_state.clip = entry.clip;
+-        entry = {};
++        entry.valid = false;
+     }
+-
++        m_nextQueueCycle[QueueFlags] = nextFlag;
++    }
++    if (m_nextQueueCycle[QueueScalar] <= m_cycle)
++    {
+     if (m_fdiv.valid && m_fdiv.readyCycle <= m_cycle)
+     {
+         m_state.q = m_fdiv.value;
+@@ -782,6 +810,14 @@ void VU1Interpreter::commitReadyPipelines()
+         }
+     }
+ 
++        uint64_t next = m_fdiv.valid ? m_fdiv.readyCycle : UINT64_MAX;
++        for (const ScalarPipelineEntry &entry : m_efu)
++            if (entry.valid)
++                next = std::min(next, entry.readyCycle);
++        m_nextQueueCycle[QueueScalar] = next;
++    }
++    if (m_nextQueueCycle[QueueStores] <= m_cycle)
++    {
+     for (PendingStore &store : m_storePipeline)
+     {
+         if (!store.valid || store.readyCycle > m_cycle)
+@@ -800,6 +836,14 @@ void VU1Interpreter::commitReadyPipelines()
+         store = {};
+     }
+ 
++        uint64_t next = UINT64_MAX;
++        for (const PendingStore &store : m_storePipeline)
++            if (store.valid)
++                next = std::min(next, store.readyCycle);
++        m_nextQueueCycle[QueueStores] = next;
++    }
++    if (m_nextQueueCycle[QueueVf] <= m_cycle)
++    {
+     for (PendingVfWrite &write : m_vfWritePipeline)
+     {
+         if (!write.valid || write.readyCycle > m_cycle)
+@@ -815,6 +859,14 @@ void VU1Interpreter::commitReadyPipelines()
+         write = {};
+     }
+ 
++        uint64_t next = UINT64_MAX;
++        for (const PendingVfWrite &write : m_vfWritePipeline)
++            if (write.valid)
++                next = std::min(next, write.readyCycle);
++        m_nextQueueCycle[QueueVf] = next;
++    }
++    if (m_nextQueueCycle[QueueVi] <= m_cycle)
++    {
+     for (PendingViWrite &write : m_viWritePipeline)
+     {
+         if (!write.valid || write.readyCycle > m_cycle)
+@@ -824,6 +876,14 @@ void VU1Interpreter::commitReadyPipelines()
+         write = {};
+     }
+ 
++        uint64_t next = UINT64_MAX;
++        for (const PendingViWrite &write : m_viWritePipeline)
++            if (write.valid)
++                next = std::min(next, write.readyCycle);
++        m_nextQueueCycle[QueueVi] = next;
++    }
++    if (m_nextQueueCycle[QueueAcc] <= m_cycle)
++    {
+     for (PendingAccWrite &write : m_accWritePipeline)
+     {
+         if (!write.valid || write.readyCycle > m_cycle)
+@@ -838,6 +898,16 @@ void VU1Interpreter::commitReadyPipelines()
+         }
+         write = {};
+     }
++        uint64_t next = UINT64_MAX;
++        for (const PendingAccWrite &write : m_accWritePipeline)
++            if (write.valid)
++                next = std::min(next, write.readyCycle);
++        m_nextQueueCycle[QueueAcc] = next;
++    }
++    uint64_t next = m_nextQueueCycle[0];
++    for (uint32_t i = 1; i < m_nextQueueCycle.size(); ++i)
++        next = m_nextQueueCycle[i] < next ? m_nextQueueCycle[i] : next;
++    m_nextCommitCycle = next;
+ }
+ 
+ void VU1Interpreter::progressXgkick()
+@@ -919,7 +989,9 @@ void VU1Interpreter::finishXgkick()
+     if (!m_xgkick.active)
+         return;
+ 
+-    if (m_activeMemory)
++    if (m_capturePackets)
++        m_capturePackets->insert(m_capturePackets->end(), m_xgkick.packet.data(), m_xgkick.packet.data() + m_xgkick.totalBytes);
++    else if (m_activeMemory)
+         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
+     else if (m_activeGs)
+         m_activeGs->processGIFPacket(m_xgkick.packet.data(), m_xgkick.totalBytes);
+@@ -932,7 +1004,39 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
          return;
  
      const uint32_t sourceAddress = (qwordAddress * 16u) % m_activeVuDataSize;
+-    m_xgkick = {};
 +    {
 +        static int s_kickLog = 0; // RAIDOU-DEBUG: first XGKICK packets (tags)
 +        if (s_kickLog < 12)
@@ -6135,10 +6806,209 @@ index f19e281..52574fb 100644
 +            std::fprintf(stderr, "\n");
 +        }
 +    }
-     m_xgkick = {};
++    resetXgkickState();
      m_xgkick.active = true;
      m_xgkick.sourceAddress = sourceAddress;
-@@ -1574,6 +1606,31 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::getDecodedInstructionPair
+     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.
+@@ -945,8 +1049,10 @@ void VU1Interpreter::advanceOneCycle()
+     m_state.cycles = m_cycle;
+     // LSU commits become visible at the cycle boundary before PATH1 consumes
+     // its next qword from VU memory.
+-    commitReadyPipelines();
+-    progressXgkick();
++    if (m_cycle >= m_nextCommitCycle)
++        commitReadyPipelines();
++    if (m_xgkick.active)
++        progressXgkick();
+ }
+ 
+ void VU1Interpreter::advanceTo(uint64_t targetCycle)
+@@ -989,33 +1095,24 @@ void VU1Interpreter::flushPipelines()
+ uint64_t VU1Interpreter::calculatePairReadyCycle(const DecodedInstructionPair &decoded) const
+ {
+     uint64_t ready = m_cycle;
+-    const InstructionUsage *usages[2] = {
+-        &decoded.upperUsage,
+-        &decoded.lowerUsage};
+-    for (const InstructionUsage *usage : usages)
++    for (uint32_t i = 0; i < decoded.vfReadSlotCount; ++i)
+     {
+-        if (!usage)
+-            continue;
+-        for (uint32_t index = 0; index < usage->vfReadCount; ++index)
+-        {
+-            const VfAccess &access = usage->vfRead[index];
+-            for (uint32_t component = 0; component < 4u; ++component)
+-            {
+-                if ((access.lanes & laneForComponent(component)) != 0u)
+-                    ready = std::max(ready, m_vfReady[access.reg][component]);
+-            }
+-        }
+-        for (uint32_t reg = 1; reg < m_viReady.size(); ++reg)
+-        {
+-            if ((usage->viRead & (1u << reg)) != 0u)
+-                ready = std::max(ready, m_viReady[reg]);
+-        }
+-        for (uint32_t component = 0; component < 4u; ++component)
+-        {
+-            if ((usage->accRead & laneForComponent(component)) != 0u)
+-                ready = std::max(ready, m_accReady[component]);
+-        }
++        const uint8_t slot = decoded.vfReadSlots[i];
++        ready = std::max(ready, m_vfReady[slot >> 2][slot & 3u]);
++    }
++    for (uint32_t mask = decoded.viReadMask; mask != 0u; mask &= mask - 1u)
++    {
++        unsigned long reg = 0;
++#if defined(_MSC_VER)
++        _BitScanForward(&reg, mask);
++#else
++        reg = static_cast<unsigned long>(__builtin_ctz(mask));
++#endif
++        ready = std::max(ready, m_viReady[reg]);
+     }
++    for (uint32_t component = 0; component < 4u; ++component)
++        if ((decoded.accReadComponents & (1u << component)) != 0u)
++            ready = std::max(ready, m_accReady[component]);
+ 
+     if (decoded.lowerUsage.pipeline == PipelineFdiv && m_fdiv.valid)
+         ready = std::max(ready, m_fdiv.readyCycle);
+@@ -1036,43 +1133,20 @@ uint64_t VU1Interpreter::calculatePairReadyCycle(const DecodedInstructionPair &d
+ 
+ void VU1Interpreter::markPairWrites(const DecodedInstructionPair &decoded)
+ {
+-    const VfAccess lowerWrite = decoded.lowerUsage.vfWrite;
+-    if (lowerWrite.reg != 0u &&
+-        decoded.suppressedLowerVf != lowerWrite.reg)
++    for (uint32_t i = 0; i < decoded.vfWriteSlotCount; ++i)
+     {
+-        const uint32_t latency = decoded.lowerUsage.vfLatency != 0u
+-                                     ? decoded.lowerUsage.vfLatency
+-                                     : decoded.lowerUsage.latency;
+-        for (uint32_t component = 0; component < 4u; ++component)
+-        {
+-            if ((lowerWrite.lanes & laneForComponent(component)) != 0u)
+-                m_vfReady[lowerWrite.reg][component] = m_cycle + latency;
+-        }
++        const uint8_t slot = decoded.vfWriteSlots[i];
++        m_vfReady[slot >> 2][slot & 3u] = m_cycle + decoded.vfWriteLatency[i];
+     }
+-
+-    const VfAccess upperWrite = decoded.upperUsage.vfWrite;
+-    if (upperWrite.reg != 0u)
++    if (decoded.lowerUsage.viWrite & 0xFFFEu)
+     {
+-        const uint32_t latency = decoded.upperUsage.vfLatency != 0u
+-                                     ? decoded.upperUsage.vfLatency
+-                                     : decoded.upperUsage.latency;
+-        for (uint32_t component = 0; component < 4u; ++component)
+-        {
+-            if ((upperWrite.lanes & laneForComponent(component)) != 0u)
+-                m_vfReady[upperWrite.reg][component] = m_cycle + latency;
+-        }
+-    }
+-
+-    for (uint32_t reg = 1; reg < m_viReady.size(); ++reg)
+-    {
+-        if ((decoded.lowerUsage.viWrite & (1u << reg)) != 0u)
+-            m_viReady[reg] = m_cycle + (decoded.lowerUsage.viLatency != 0u ? decoded.lowerUsage.viLatency : decoded.lowerUsage.latency);
++        for (uint32_t reg = 1; reg < m_viReady.size(); ++reg)
++            if ((decoded.lowerUsage.viWrite & (1u << reg)) != 0u)
++                m_viReady[reg] = m_cycle + decoded.viLatency;
+     }
+     for (uint32_t component = 0; component < 4u; ++component)
+-    {
+-        if ((decoded.upperUsage.accWrite & laneForComponent(component)) != 0u)
++        if ((decoded.accWriteComponents & (1u << component)) != 0u)
+             m_accReady[component] = m_cycle + kAccForwardLatency;
+-    }
+ }
+ 
+ VU1Interpreter::InstructionUsage VU1Interpreter::decodeUpperUsage(uint32_t upper) const
+@@ -1528,6 +1602,54 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::decodeInstructionPair(con
+         if (decoded.lowerUsage.vfWrite.reg == upperWriteReg)
+             decoded.suppressedLowerVf = upperWriteReg;
+     }
++
++    for (const InstructionUsage *usage : {&decoded.upperUsage, &decoded.lowerUsage})
++    {
++        for (uint32_t index = 0; index < usage->vfReadCount; ++index)
++        {
++            const VfAccess &access = usage->vfRead[index];
++            for (uint32_t component = 0; component < 4u; ++component)
++            {
++                if ((access.lanes & laneForComponent(component)) != 0u && decoded.vfReadSlotCount < decoded.vfReadSlots.size())
++                    decoded.vfReadSlots[decoded.vfReadSlotCount++] = static_cast<uint8_t>((access.reg << 2) | component);
++            }
++        }
++        decoded.viReadMask = static_cast<uint16_t>(decoded.viReadMask | (usage->viRead & 0xFFFEu));
++        for (uint32_t component = 0; component < 4u; ++component)
++            if ((usage->accRead & laneForComponent(component)) != 0u)
++                decoded.accReadComponents = static_cast<uint8_t>(decoded.accReadComponents | (1u << component));
++    }
++
++    // Same order as markPairWrites: lower VF write (unless suppressed), then upper VF write.
++    auto addWrites = [&](const InstructionUsage &usage)
++    {
++        const uint8_t latency = usage.vfLatency != 0u ? usage.vfLatency : usage.latency;
++        for (uint32_t component = 0; component < 4u; ++component)
++        {
++            if ((usage.vfWrite.lanes & laneForComponent(component)) != 0u && decoded.vfWriteSlotCount < decoded.vfWriteSlots.size())
++            {
++                decoded.vfWriteSlots[decoded.vfWriteSlotCount] = static_cast<uint8_t>((usage.vfWrite.reg << 2) | component);
++                decoded.vfWriteLatency[decoded.vfWriteSlotCount] = latency;
++                ++decoded.vfWriteSlotCount;
++            }
++        }
++    };
++    if (decoded.lowerUsage.vfWrite.reg != 0u && decoded.suppressedLowerVf != decoded.lowerUsage.vfWrite.reg)
++        addWrites(decoded.lowerUsage);
++    if (decoded.upperUsage.vfWrite.reg != 0u)
++        addWrites(decoded.upperUsage);
++    for (uint32_t reg = 1; reg < 16u; ++reg)
++    {
++        if ((decoded.lowerUsage.viWrite & (1u << reg)) != 0u)
++        {
++            decoded.writtenVi = static_cast<uint8_t>(reg);
++            break;
++        }
++    }
++    decoded.viLatency = decoded.lowerUsage.viLatency != 0u ? decoded.lowerUsage.viLatency : decoded.lowerUsage.latency;
++    for (uint32_t component = 0; component < 4u; ++component)
++        if ((decoded.upperUsage.accWrite & laneForComponent(component)) != 0u)
++            decoded.accWriteComponents = static_cast<uint8_t>(decoded.accWriteComponents | (1u << component));
+     return decoded;
+ }
+ 
+@@ -1545,17 +1667,17 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
+     m_decodedCodeCacheValid = true;
+ }
+ 
+-VU1Interpreter::DecodedInstructionPair VU1Interpreter::getDecodedInstructionPairForPc(
++const VU1Interpreter::DecodedInstructionPair &VU1Interpreter::getDecodedInstructionPairForPc(
+     const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t pc)
+ {
+     if ((pc & 7u) != 0u)
+-        return decodeInstructionPair(vuCode, pc);
++        return m_uncachedDecoded = decodeInstructionPair(vuCode, pc);
+ 
+     const bool trackedVu1Code = memory != nullptr &&
+                                 ((m_unit == Unit::VU1 && vuCode == memory->getVU1Code()) ||
+                                  (m_unit == Unit::VU0 && vuCode == memory->getVU0Code()));
+     if (!trackedVu1Code)
+-        return decodeInstructionPair(vuCode, pc);
++        return m_uncachedDecoded = decodeInstructionPair(vuCode, pc);
+ 
+     const uint64_t generation = m_unit == Unit::VU1 ? memory->getVU1CodeGeneration() : memory->getVU0CodeGeneration();
+     if (!m_decodedCodeCacheValid ||
+@@ -1568,12 +1690,37 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::getDecodedInstructionPair
+     }
+     const uint32_t pairIndex = pc / 8u;
+     if (pairIndex >= kMaxDecodedPairs)
+-        return decodeInstructionPair(vuCode, pc);
++        return m_uncachedDecoded = decodeInstructionPair(vuCode, pc);
+     return m_decodedCodeCache[pairIndex];
+ }
  
  void VU1Interpreter::reportReservedInstruction(bool upper, uint32_t instruction)
  {
@@ -6170,7 +7040,111 @@ index f19e281..52574fb 100644
      RUNTIME_ERROR(
          "[VU" << (m_unit == Unit::VU1 ? "1" : "0")
                << " reserved " << (upper ? "upper" : "lower")
-@@ -1832,6 +1889,18 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1639,7 +1786,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+         if (m_state.pc + 8u > codeSize)
+             break;
+ 
+-        const DecodedInstructionPair decoded = getDecodedInstructionPairForPc(vuCode, codeSize, memory, m_state.pc);
++        const DecodedInstructionPair &decoded = getDecodedInstructionPairForPc(vuCode, codeSize, memory, m_state.pc);
+         if (decoded.upperUsage.reserved || decoded.lowerUsage.reserved)
+         {
+             reportReservedInstruction(decoded.upperUsage.reserved, decoded.upperUsage.reserved ? decoded.upper : decoded.lower);
+@@ -1660,17 +1807,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+         if (m_cycle >= budgetEnd)
+             break;
+ 
+-        uint8_t writtenVi = 0u;
+-        int32_t oldVi = 0;
+-        for (uint32_t reg = 1; reg < 16u; ++reg)
+-        {
+-            if ((decoded.lowerUsage.viWrite & (1u << reg)) != 0u)
+-            {
+-                writtenVi = static_cast<uint8_t>(reg);
+-                oldVi = m_state.vi[reg];
+-                break;
+-            }
+-        }
++        const uint8_t writtenVi = decoded.writtenVi;
++        const int32_t oldVi = writtenVi != 0u ? m_state.vi[writtenVi] : 0;
+ 
+         const VfAccess upperWrite = decoded.upperUsage.vfWrite;
+         const VfAccess lowerWrite = decoded.lowerUsage.vfWrite;
+@@ -1683,12 +1821,16 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+         float newLowerVf[4]{};
+         float oldAcc[4]{};
+         float newAcc[4]{};
+-        if (hasUpperWrite)
+-            std::memcpy(oldUpperVf, m_state.vf[upperWrite.reg], sizeof(oldUpperVf));
+-        if (hasDistinctLowerWrite)
+-            std::memcpy(oldLowerVf, m_state.vf[lowerWrite.reg], sizeof(oldLowerVf));
+-        if (decoded.upperUsage.accWrite != 0u)
+-            std::memcpy(oldAcc, m_state.acc, sizeof(oldAcc));
++        const bool immediateWrites = !m_forceQueuedWrites && decoded.suppressedLowerVf == 0u && decoded.upperVfShadowReg == 0u;
++        if (!immediateWrites)
++        {
++            if (hasUpperWrite)
++                std::memcpy(oldUpperVf, m_state.vf[upperWrite.reg], sizeof(oldUpperVf));
++            if (hasDistinctLowerWrite)
++                std::memcpy(oldLowerVf, m_state.vf[lowerWrite.reg], sizeof(oldLowerVf));
++            if (decoded.upperUsage.accWrite != 0u)
++                std::memcpy(oldAcc, m_state.acc, sizeof(oldAcc));
++        }
+ 
+         if (decoded.iBit)
+         {
+@@ -1724,7 +1866,10 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+ 
+         m_viBranchBackupValid = false;
+ 
+-        if (hasUpperWrite)
++        // The VU interlocks: every reader of a VF / ACC lane stalls (calculatePairReadyCycle) until that lane's last
++        // write is ready, so writing results now gives the same values as queueing them, without the per-cycle
++        // commit scan. Pairs where both halves write one register keep the queued path (the upper result wins).
++        if (hasUpperWrite && !immediateWrites)
+         {
+             std::memcpy(newUpperVf, m_state.vf[upperWrite.reg], sizeof(newUpperVf));
+             std::memcpy(m_state.vf[upperWrite.reg], oldUpperVf, sizeof(oldUpperVf));
+@@ -1734,7 +1879,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+                     : decoded.upperUsage.latency;
+             queueVfWrite(upperWrite.reg, upperWrite.lanes, newUpperVf, latency);
+         }
+-        if (hasDistinctLowerWrite)
++        if (hasDistinctLowerWrite && !immediateWrites)
+         {
+             std::memcpy(newLowerVf, m_state.vf[lowerWrite.reg], sizeof(newLowerVf));
+             std::memcpy(m_state.vf[lowerWrite.reg], oldLowerVf, sizeof(oldLowerVf));
+@@ -1743,7 +1888,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+                                          : decoded.lowerUsage.latency;
+             queueVfWrite(lowerWrite.reg, lowerWrite.lanes, newLowerVf, latency);
+         }
+-        if (decoded.upperUsage.accWrite != 0u)
++        if (decoded.upperUsage.accWrite != 0u && !immediateWrites)
+         {
+             std::memcpy(newAcc, m_state.acc, sizeof(newAcc));
+             std::memcpy(m_state.acc, oldAcc, sizeof(oldAcc));
+@@ -1763,6 +1908,21 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+             queueViWrite(writtenVi, newVi, latency);
+         }
+ 
++        if (immediateWrites)
++        {
++            // Supersede any older queued write to the same lanes (from a fallback pair) so it cannot land later.
++            for (uint32_t component = 0; component < 4u; ++component)
++            {
++                const uint8_t lane = laneForComponent(component);
++                if (hasUpperWrite && (upperWrite.lanes & lane) != 0u)
++                    m_vfLatestWrite[upperWrite.reg][component] = ++m_nextWriteSequence;
++                if (hasDistinctLowerWrite && (lowerWrite.lanes & lane) != 0u)
++                    m_vfLatestWrite[lowerWrite.reg][component] = ++m_nextWriteSequence;
++                if ((decoded.upperUsage.accWrite & lane) != 0u)
++                    m_accLatestWrite[component] = ++m_nextWriteSequence;
++            }
++        }
++
+         markPairWrites(decoded);
+         if (writtenVi != 0u && decoded.lowerUsage.delaysNextBranchRead)
+             recordViWriteForBranch(writtenVi, oldVi);
+@@ -1832,6 +1992,18 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
          m_pendingHaltD = false;
          m_pendingHaltT = false;
      }
@@ -6211,3 +7185,51 @@ index 94be789..ac674cc 100644
          if (it != 0)
              m_state.vi[it] = (int32_t)((m_state.pc + 16) / 8);
          m_state.branchPending = true;
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+index 6974254..261b212 100644
+--- a/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp
+@@ -2,11 +2,27 @@
+ #include "ps2_vu1_detail.h"
+ 
+ #include <cmath>
++#include <emmintrin.h>
+ #include <cstring>
+ #include <limits>
+ 
+ namespace
+ {
++    // normalizeOperand on four lanes at once (bit-identical): zero exponent -> signed zero, max exponent -> signed max.
++    inline void normalizeOperand4(const float *in, float *out)
++    {
++        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(in));
++        const __m128i expMask = _mm_set1_epi32(0x7F800000);
++        const __m128i exponent = _mm_and_si128(v, expMask);
++        const __m128i zeroExp = _mm_cmpeq_epi32(exponent, _mm_setzero_si128());
++        const __m128i maxExp = _mm_cmpeq_epi32(exponent, expMask);
++        const __m128i sign = _mm_and_si128(v, _mm_set1_epi32(static_cast<int>(0x80000000u)));
++        __m128i r = _mm_andnot_si128(_mm_or_si128(zeroExp, maxExp), v);
++        r = _mm_or_si128(r, _mm_and_si128(zeroExp, sign));
++        r = _mm_or_si128(r, _mm_and_si128(maxExp, _mm_or_si128(sign, _mm_set1_epi32(0x7F7FFFFF))));
++        _mm_storeu_si128(reinterpret_cast<__m128i *>(out), r);
++    }
++
+     int32_t vuFloatToInt(float value, float scale)
+     {
+         const double scaled = static_cast<double>(value) * static_cast<double>(scale);
+@@ -34,12 +50,9 @@ void VU1Interpreter::execUpper(uint32_t instr)
+     float normalizedVs[4];
+     float normalizedVt[4];
+     float normalizedAcc[4];
+-    for (uint32_t component = 0; component < 4u; ++component)
+-    {
+-        normalizedVs[component] = normalizeOperand(m_state.vf[fs][component]);
+-        normalizedVt[component] = normalizeOperand(m_state.vf[ft][component]);
+-        normalizedAcc[component] = normalizeOperand(m_state.acc[component]);
+-    }
++    normalizeOperand4(m_state.vf[fs], normalizedVs);
++    normalizeOperand4(m_state.vf[ft], normalizedVt);
++    normalizeOperand4(m_state.acc, normalizedAcc);
+     const float *vs = normalizedVs;
+     const float *vt = normalizedVt;
+     const float *acc = normalizedAcc;
