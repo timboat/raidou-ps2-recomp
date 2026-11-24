@@ -1,0 +1,46 @@
+# Boot test: runs ONE copy of the recompiled game for N seconds, then stops it by its own process id.
+# Logs go to logs\run<Name>_out.txt / _err.txt. The runtime caps itself at 60 fps (raylib SetTargetFPS).
+#   powershell -File tools\test_run.ps1 -Name 8 -Seconds 90                  (minimised, logs only)
+#   powershell -File tools\test_run.ps1 -Name 9 -Seconds 60 -Shots 20,40,58  (visible window, PNG screenshots
+#                                                                              logs\run9_shot_<t>.png at those seconds)
+param([string]$Name = "x", [int]$Seconds = 90, [string]$Shots = "")
+$r = Split-Path -Parent $PSScriptRoot
+if (Get-Process ps2EntryRunner -ErrorAction SilentlyContinue) { "a copy is already running; not starting another"; exit 1 }
+$exe = "$r\build\runtime\ps2xRuntime\Release\ps2EntryRunner.exe"
+New-Item -ItemType Directory -Force "$r\run", "$r\logs" | Out-Null
+
+Add-Type -AssemblyName System.Drawing
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class RaidouWin {
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
+}
+"@
+
+$shotList = @($Shots -split "[,; ]+" | Where-Object { $_ -ne "" } | ForEach-Object { [int]$_ })
+$style = if ($shotList.Count -gt 0) { "Normal" } else { "Minimized" }
+$p = Start-Process -FilePath $exe -ArgumentList "`"$r\game\SLUS_214.31`"" -WorkingDirectory "$r\run" -WindowStyle $style `
+    -RedirectStandardOutput "$r\logs\run${Name}_out.txt" -RedirectStandardError "$r\logs\run${Name}_err.txt" -PassThru
+$start = Get-Date
+$pending = [System.Collections.Generic.List[int]]::new(); $shotList | Sort-Object | ForEach-Object { $pending.Add($_) }
+while (((Get-Date) - $start).TotalSeconds -lt $Seconds -and -not $p.HasExited) {
+    Start-Sleep -Milliseconds 250
+    $elapsed = ((Get-Date) - $start).TotalSeconds
+    if ($pending.Count -gt 0 -and $elapsed -ge $pending[0]) {
+        $t = $pending[0]; $pending.RemoveAt(0)
+        $p.Refresh(); $h = $p.MainWindowHandle
+        $rect = New-Object RaidouWin+RECT
+        if ($h -ne [IntPtr]::Zero -and [RaidouWin]::GetClientRect($h, [ref]$rect) -and $rect.Right -gt 0) {
+            $bmp = New-Object System.Drawing.Bitmap $rect.Right, $rect.Bottom
+            $g = [System.Drawing.Graphics]::FromImage($bmp); $hdc = $g.GetHdc()
+            [RaidouWin]::PrintWindow($h, $hdc, 3) | Out-Null   # PW_CLIENTONLY | PW_RENDERFULLCONTENT
+            $g.ReleaseHdc($hdc); $g.Dispose()
+            $bmp.Save("$r\logs\run${Name}_shot_$t.png", [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+            "shot at $t s"
+        } else { "no window for shot at $t s" }
+    }
+}
+if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; "stopped $($p.Id) after $Seconds s" } else { "exited by itself, code $($p.ExitCode)" }

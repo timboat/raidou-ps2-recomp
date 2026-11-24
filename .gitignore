@@ -15,3 +15,4 @@
 /logs/
 *.log
 /run/
+/recompiled_prev/

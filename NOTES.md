@@ -69,8 +69,8 @@ jobs / workers, one game copy at a time with vsync or a frame cap, no stress tes
 
 ## 4. The MSIFRPC handshake and multi-thread RPC (2026-11-23)
 
-The PS2Recomp changes are in `patches/0001-sif-mrpc-mailboxes-main-stack.patch`, a diff against upstream `e563698`.
-Apply it with `git -C deps/PS2Recomp apply ../../patches/0001-sif-mrpc-mailboxes-main-stack.patch`.
+All PS2Recomp changes are in `patches/0001-raidou-runtime-fixes.patch`, one diff against upstream `e563698`
+(sections 4 and 5). Apply it with `git -C deps/PS2Recomp apply ../../patches/0001-raidou-runtime-fixes.patch`.
 
 - **How the handshake works:** it is symmetric. The game's `sceSifMInitRpc` (0x0037C348) and MSIFRPC's IOP copy
   (export 4, called by SDFIOP) each send SIF system command SET_SREG (0x80000001) {reg 1, value 1} to the other side,
@@ -114,16 +114,58 @@ Apply it with `git -C deps/PS2Recomp apply ../../patches/0001-sif-mrpc-mailboxes
   - Then: an indirect call to a garbage address 0x39E2D41B from 0x0035BF64 (a0 0x9240CE15). The main thread idles at
     0x36D4F0.
 
-## What's missing to boot (next steps)
+## 5. From the handshake to a running frame loop (2026-11-23)
 
-1. **IOP `ioman` open / read / close (imports 4 / 8 / 5)** so SDFIOP can load `SOUNDIRX\*.IRX` through
-   `sdfLoadStartModule`. Then find out where 0x0035BF64's function pointer comes from. It may be a sound-driver reply
-   that never arrived, or streamed data read wrong.
-2. **The data archive:** `DDS3.IMG` is opened through sceCdSearchFile and read with `sceCdRead` (runtime handler
-   bound by the analyzer). Check that the reads return the right sectors once boot gets there.
-3. **Sound:** `SDFIOP.IRX` is the game's own sound driver on the IOP. Expect gaps in the SPU2 emulation.
-4. **Graphics:** VIF1 DMA has started. The software GS and the VU1 interpreter will be slow ("performance is very
-   bad for VU and GS" upstream). A GPU GS renderer is the long-term fix, like Demon's Souls' D3D12 work.
-5. **Better function boundaries:** an Emotion Engine language add-on for Ghidra 12.1.3, then
-   `ExportPS2Functions.java`, would replace the analyzer's heuristics (992 unresolved computed jumps today).
-6. **Movies:** FFmpeg is off (stub frames). Building FFmpeg ourselves, or a vetted prebuilt, would turn it on.
+Each item below was a hard stop; they are in boot order. `tools/test_run.ps1 -Name N -Seconds S [-Shots "a,b"]`
+runs one copy (minimised, or visible with PNG screenshots) and stops it by its own PID.
+
+1. **IOP `ioman` and `modload`:** ps2xIOP had only AddDrv/DelDrv. Added open/close/read/write/lseek on host files
+   (through the runtime's guest-path mapping), `LoadModuleBuffer` (modload 10, from IOP RAM, not started) and
+   `StartModule` (modload 8). SDFIOP now loads SDRDRV ("SDR driver version 4.0.1"), MODHSYN/MODMIDI/MODMSIN,
+   SDFIOPFL and SDFSDMAN. The IOP `printf` now formats its arguments.
+2. **Heap too small (the garbage JALR at 0x0035BF64):** the game asks `malloc` for a 24 MB heap (0x1800000) that it
+   carves itself. The runtime capped the guest heap at 0x01F00000 and kept the top 1 MB for its own pools and
+   callback stacks, so malloc returned NULL; the game's allocator then handed out addresses counted from 0 and loaded
+   `/font/*.fnt` over its own `.data` (the frame-task table at 0x0043EA08). Fix: the runtime's pools (RPC
+   packets/servers, TLS, boot mode) and callback stacks moved to 0x00080000-0x00100000 (the kernel's half of low RAM,
+   unused by games); the heap may now run up to the main stack's bottom (`setGuestHeapCeiling`, set by SetupThread).
+3. **Code pointers the analyzer missed:** indirect calls to 0x00222AD0 and 0x00237498 failed (leaf functions folded
+   into their neighbours). `tools/find_entry_points.py` + a wider scan add every code address that appears as a data
+   word or lui/addiu pair as an `entry_points` hint (3,483 entries, `codeptr_*` / `fnptr_*` in the config); they
+   become resumable entries. `tools/sync_recompiled.py` re-links `recompiled/` into the runner after a recompile
+   (then re-run cmake's configure step).
+4. **Lost wake-ups (the render thread slept forever):** an interrupt handler runs as an invocation on the thread it
+   interrupted. Raidou's render thread (entry 0x00357E10) kicks VIF1 DMA itself, so the DMA-end handlers
+   (0x00357B10, 0x00358BD0) run on it and `iWakeupThread(itself)` was rejected as "illegal: self". Fix in
+   `EeScheduler::wakeupThread`: from an interrupt this counts a wake-up, as on the real kernel.
+5. **63 dropped library stubs:** the analyzer bound 213 library functions, but 63 of them (sceGsPutDispEnv, the
+   CD stream controls, pad, memory card, SIF/DMA calls...) were not function starts for the recompiler, so the
+   bindings vanished; a tail `j` to sceGsPutDispEnv then had no target. The override binds them by address through a
+   trampoline that sets `pc = ra` first (a raw handler in the table loops forever when reached by `j`).
+6. **PMODE 0 (magenta screen):** the runtime's sceGsSetDefDispEnv only filled DISPFB/DISPLAY, so the game's
+   per-frame sceGsPutDispEnv switched both read circuits off. It now fills PMODE 0x66 and SMODE2 like libgraph.
+   (sceGsResetGraph's HLE also writes PMODE/SMODE2 through pseudo-register ids 0x41/0x42, which are real GS
+   registers, SCISSOR_2 and ALPHA_1; not fixed yet.)
+
+**Where it is now (run 33-37):** boots in ~15 s through the camp/menu/map data to the title files
+(`/title/title001.spr`, `title002.spr`), 13 EE threads, the render loop runs every frame (VIF1 DMA + VU1
+microprograms at 0x0000 and 0x00A0, double-buffered DISPFB2 0x1038/0x1070, 512x224 interlaced frame mode), PMODE
+0x66. The window shows black: VU1's kick program (0x00A0, XGKICK at VU PC 0x24F0) sends GIF packets from
+0x1D40/0x2360 that the main microprogram (0x0000) should have built; at 0x1D40 there is no valid GIF tag
+(NLOOP 27489, FLG 3), the runtime aborts the 64 KB packet ("VU1 reserved lower ... 0xFFFFFFFB" is that abort, not
+an instruction), and nothing is drawn. Inputs to VU1 look right (UNPACKs to 0x0000/0x0C00 by TOPS, parameters at
+0x3800-0x3FF0). Early in boot a large VIF1 stream also uploads "microcode" to 0x2D60 and MSCALs 0x10000/0x2AAA8,
+which looks like a VIF parse desync.
+
+## What's missing to be playable (next steps)
+
+1. **VU1 rendering:** find why the main microprogram (MSCAL 0x0000) does not build its GIF packet at 0x1D40 (dump VU1
+   data/code at the kick; check the VU1 interpreter's integer/branch/SQ semantics against the program) and why the
+   early VIF1 stream desyncs (MPG at 0x2D60). Then check the 2D title sprites draw.
+2. **Sound files over IOP->EE RPC:** SDFIOPFL (IOP) calls `sceSifBindRpc`/`sceSifCallRpc` (sifcmd 15/16) on the
+   game's EE server (sid 0x54524E53) to read `/sound/*.SMG` etc.; ps2xIOP treats both as no-ops ("sdfSndDrv : (...)
+   open error!"). Needs a blocking IOP->EE call that runs the EE server function and copies the result back.
+3. **Pad input and the title menu**, then in-game.
+4. **Graphics speed:** the software GS and VU1 interpreter are slow; a GPU GS renderer is the long-term fix.
+5. **Movies:** FFmpeg is off (stub frames).
+6. **Clean-up:** the `RAIDOU-DEBUG` logging in the patch and override (rate-limited) comes out once rendering works.
