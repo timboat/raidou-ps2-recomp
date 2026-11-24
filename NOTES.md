@@ -192,13 +192,24 @@ which looks like a VIF parse desync.
   bit early and the movie froze there.
 - **Shown so far:** S-Force splash, the full title movie (t_loop01.IPS, 1000+ pictures), the title screen
   ("PRESS X BUTTON"), the title menu (LOAD GAME / NEW GAME / VIBRATION) and the load screen behind LOAD GAME
-  (`test_run.ps1 -Keys "60:ENTER,80:ENTER,95:X"`). No sound output yet.
+  (`test_run.ps1 -Keys "60:ENTER,80:ENTER,95:X"`).
+- **Audio output:** the SPU2 model now decodes each voice's PS-ADPCM (filters, shift, loop flags), runs the ADSR
+  envelope (ENVX), applies voice / AutoDMA-input / master volumes and VMIX routing (reverb-only voices at half level;
+  no reverb, noise, pitch modulation or volume sweeps), and mixes 48 kHz stereo into a ring. The runtime plays it
+  through a raylib audio stream (`PS2X_AUDIO=0` off, `PS2X_AUDIO_MUTE=1` silent, `PS2X_AUDIO_DUMP=x.wav` records).
+  The SPU2 is clocked from real time (48000 samples per real second; `PS2X_SPU2_CLOCK=iop` uses IOP cycles,
+  which run at ~40-60% of real time here), with an ~85 ms jitter buffer. Checked against the disc: the title movie's
+  APCM track decoded offline from T_LOOP01.IPS and our output match in level (RMS ~5400 vs ~5300) and character.
+  `test_run.ps1` runs are muted and record `logs\run<N>_audio.wav`; `-Sound` plays through the speakers.
+- **Known audio gap:** during movies 10-25% of the output is short silences. The IOP and output are fine (no
+  underruns); the streamer gets no data because the movie decodes at ~11-12 pictures/s (the file is 30 fps), so
+  the EE demuxer's audio ring runs dry. This is the movie / IPU performance item below.
 
 ## What's missing to be playable (next steps)
 
 1. **New game -> field/battle:** pick NEW GAME, check each screen renders (VU1 microprograms, textures) and fix
    the next stops. The memory card load screen needs a check too.
-2. **Audio output:** decode the SPU2 voices' ADPCM (envelopes, volumes) and the core inputs, mix, and play through
-   raylib. The SPU2 model already tracks addresses and timing.
-3. **Performance:** software GS + VU1 interpreter; a GPU GS path later.
+2. **Movie speed:** profile the IPS path (IDEC, fromIPU, the player's CSC/upload, GS) to reach 30 pictures/s; that
+   also removes the movie audio gaps.
+3. **Performance:** software GS + VU1 interpreter; a GPU GS path later. Reverb for the SPU2 mix.
 4. **Clean-up:** the `RAIDOU-DEBUG` logging in the patch and override (rate-limited).

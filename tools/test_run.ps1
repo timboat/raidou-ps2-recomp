@@ -3,8 +3,12 @@
 #   powershell -File tools\test_run.ps1 -Name 8 -Seconds 90                  (minimised, logs only)
 #   powershell -File tools\test_run.ps1 -Name 9 -Seconds 60 -Shots 20,40,58  (visible window, PNG screenshots
 #                                                                              logs\run9_shot_<t>.png at those seconds)
-param([string]$Name = "x", [int]$Seconds = 90, [string]$Shots = "", [string]$Keys = "")
+#   Test runs are silent: SPU2 audio is muted (PS2X_AUDIO_MUTE=1) and written to logs\run<Name>_audio.wav instead.
+#   -Sound plays it through the speakers.
+param([string]$Name = "x", [int]$Seconds = 90, [string]$Shots = "", [string]$Keys = "", [switch]$Sound)
 $r = Split-Path -Parent $PSScriptRoot
+if (-not $Sound) { $env:PS2X_AUDIO_MUTE = "1" } else { Remove-Item Env:PS2X_AUDIO_MUTE -ErrorAction SilentlyContinue }
+$env:PS2X_AUDIO_DUMP = "$r\logs\run${Name}_audio.wav"
 if (Get-Process ps2EntryRunner -ErrorAction SilentlyContinue) { "a copy is already running; not starting another"; exit 1 }
 $exe = "$r\build\runtime\ps2xRuntime\Release\ps2EntryRunner.exe"
 New-Item -ItemType Directory -Force "$r\run", "$r\logs" | Out-Null
