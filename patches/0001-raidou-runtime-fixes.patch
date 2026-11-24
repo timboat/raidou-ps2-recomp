@@ -4151,9 +4151,15 @@ index 9614016..6da59d1 100644
  
          if (heapSize != 0u && heapSize != 0xFFFFFFFFu)
 diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
-index f0ad507..6921e68 100644
+index f0ad507..1b25517 100644
 --- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
 +++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -1,4 +1,4 @@
+-#include "runtime/gs/gs_cpu_backend.h"
++﻿#include "runtime/gs/gs_cpu_backend.h"
+ #include "runtime/gs/ps2_gs_common.h"
+ #include "runtime/gs/ps2_gs_psmct16.h"
+ #include "runtime/gs/ps2_gs_psmct32.h"
 @@ -7,6 +7,13 @@
  #include "runtime/gs/ps2_gs_memory.h"
  #include "ps2_log.h"
@@ -4394,7 +4400,7 @@ index f0ad507..6921e68 100644
  }
  
  void GSCpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
-@@ -818,6 +1018,105 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
+@@ -818,6 +1018,160 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
          }
      });
  
@@ -4454,6 +4460,61 @@ index f0ad507..6921e68 100644
 +        }
 +    } modeScope{raidouProfiling(), modeKey, modeStart, batch};
 +
++    {
++        // RAIDOU-DEBUG: PS2X_PRIMDUMP=1 dumps the first textured primitives of each (type, texture format) pair, with the
++        // number of VRAM bytes the primitive changed.
++        static const bool s_primDump = []
++        {
++            const char *setting = std::getenv("PS2X_PRIMDUMP");
++            return setting && setting[0] == '1';
++        }();
++        static std::map<uint32_t, int> s_dumped;
++        static uint64_t s_primIndex = 0;
++        ++s_primIndex;
++        if (s_primDump && state.prim.tme && m_vram && s_primIndex > 5000000u)
++        {
++            const uint32_t dumpKey = (static_cast<uint32_t>(state.prim.type) << 8) | (ctx.tex0.psm & 0x3Fu);
++            int &dumpedCount = s_dumped[dumpKey];
++            if (dumpedCount < 12)
++            {
++                ++dumpedCount;
++                static std::vector<uint8_t> before;
++                before.assign(m_vram, m_vram + m_vramSize);
++                switch (state.prim.type)
++                {
++                case GS_PRIM_SPRITE:
++                    DrawSprite(batch);
++                    break;
++                case GS_PRIM_TRIANGLE:
++                case GS_PRIM_TRISTRIP:
++                case GS_PRIM_TRIFAN:
++                    DrawTriangle(batch);
++                    break;
++                default:
++                    break;
++                }
++                size_t changed = 0;
++                for (size_t i = 0; i < m_vramSize; ++i)
++                    changed += m_vram[i] != before[i];
++                std::fprintf(stderr, "[primdump] type=%u tpsm=0x%X tbp=0x%X tbw=%u tw=%u th=%u cbp=0x%X cpsm=0x%X csm=%u csa=%u tfx=%u tcc=%u fst=%u fge=%u abe=%u "
++                             "frame fbp=0x%X fbw=%u psm=0x%X zbp=0x%X zpsm=0x%X zmsk=%u test=0x%llX alpha=0x%llX clamp=0x%llX scissor=(%d,%d)-(%d,%d) ofs=(%d,%d) changed=%zu bytes\n",
++                             static_cast<unsigned>(state.prim.type), ctx.tex0.psm, ctx.tex0.tbp0, ctx.tex0.tbw, ctx.tex0.tw, ctx.tex0.th,
++                             ctx.tex0.cbp, ctx.tex0.cpsm, ctx.tex0.csm, ctx.tex0.csa, ctx.tex0.tfx, ctx.tex0.tcc, state.prim.fst ? 1u : 0u,
++                             state.prim.fge ? 1u : 0u, state.prim.abe ? 1u : 0u, ctx.frame.fbp, ctx.frame.fbw, ctx.frame.psm, ctx.zbuf.zbp,
++                             ctx.zbuf.psm, ctx.zbuf.zmask ? 1u : 0u, static_cast<unsigned long long>(ctx.test),
++                             static_cast<unsigned long long>(ctx.alpha), static_cast<unsigned long long>(ctx.clamp), ctx.scissor.x0,
++                             ctx.scissor.y0, ctx.scissor.x1, ctx.scissor.y1, ctx.xyoffset.ofx >> 4, ctx.xyoffset.ofy >> 4, changed);
++                for (int v = 0; v < 3; ++v)
++                {
++                    const GSVertex &vx = batch.vertices[v];
++                    std::fprintf(stderr, "[primdump]   v%d xy=(%.2f,%.2f) z=%.1f rgba=%u,%u,%u,%u uv=(%u,%u)/16 stq=(%.4f,%.4f,%.4f) fog=%u\n", v,
++                                 vx.x, vx.y, vx.z, vx.r, vx.g, vx.b, vx.a, vx.u, vx.v, vx.s, vx.t, vx.q, vx.fog);
++                }
++                return;
++            }
++        }
++    }
++
 +    if (gsVerifyEnabled() && m_vram && (state.prim.type == GS_PRIM_SPRITE || state.prim.type == GS_PRIM_TRIANGLE ||
 +                                         state.prim.type == GS_PRIM_TRISTRIP || state.prim.type == GS_PRIM_TRIFAN))
 +    {
@@ -4500,7 +4561,7 @@ index f0ad507..6921e68 100644
      switch (state.prim.type)
      {
      case GS_PRIM_SPRITE:
-@@ -846,6 +1145,354 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
+@@ -846,6 +1200,354 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
      }
  }
  
@@ -4855,7 +4916,7 @@ index f0ad507..6921e68 100644
  void GSCpuBackend::WritePixel(const GSDrawState &state, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog)
  {
      const auto &ctx = state.context;
-@@ -1161,6 +1808,7 @@ uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t,
+@@ -1161,6 +1863,7 @@ uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t,
  
  void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
  {
@@ -4863,7 +4924,7 @@ index f0ad507..6921e68 100644
      const GSDrawState &state = batch.state;
      const GSVertex &v0 = batch.vertices[0];
      const GSVertex &v1 = batch.vertices[1];
-@@ -1203,6 +1851,11 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1203,6 +1906,11 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
  
      uint8_t r = v1.r, g = v1.g, b = v1.b, a = v1.a;
  
@@ -4875,7 +4936,7 @@ index f0ad507..6921e68 100644
      if (state.prim.tme)
      {
          const auto &tex = ctx.tex0;
-@@ -1234,7 +1887,8 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1234,7 +1942,8 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
          if (spriteH < 1.0f)
              spriteH = 1.0f;
  
@@ -4885,7 +4946,7 @@ index f0ad507..6921e68 100644
          {
              float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
              float texVf = v0f + (v1f - v0f) * ty;
-@@ -1250,11 +1904,14 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1250,11 +1959,14 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
                      const int fixedV = static_cast<int>((texVf * 16.0f) + 0.5f);
                      const uint16_t sampleU = static_cast<uint16_t>(clampInt(fixedU, 0, 0xFFFF));
                      const uint16_t sampleV = static_cast<uint16_t>(clampInt(fixedV, 0, 0xFFFF));
@@ -4902,7 +4963,7 @@ index f0ad507..6921e68 100644
                  }
  
                  uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
-@@ -1263,20 +1920,32 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1263,20 +1975,32 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
                  uint8_t ta = static_cast<uint8_t>((texel >> 24) & 0xFF);
  
                  const TextureCombineResult color = combineTexture(tex, r, g, b, a, tr, tg, tb, ta);
@@ -4939,7 +5000,7 @@ index f0ad507..6921e68 100644
      const GSDrawState &state = batch.state;
      const GSVertex &v0 = batch.vertices[0];
      const GSVertex &v1 = batch.vertices[1];
-@@ -1311,7 +1980,13 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+@@ -1311,7 +2035,13 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
      const float invAbsDenom = 1.0f / std::fabs(denom);
      constexpr float kEdgeEpsilon = 1.0e-4f;
  
@@ -4954,7 +5015,7 @@ index f0ad507..6921e68 100644
      {
          float py = static_cast<float>(y) + 0.5f;
          for (int x = minX; x <= maxX; ++x)
-@@ -1367,7 +2042,7 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+@@ -1367,7 +2097,7 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
                      iv = 0;
                  }
  
@@ -4963,7 +5024,7 @@ index f0ad507..6921e68 100644
  
                  uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
                  uint8_t tg = static_cast<uint8_t>((texel >> 8) & 0xFF);
-@@ -1388,9 +2063,13 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+@@ -1388,9 +2118,13 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
              }
  
              const uint8_t fog = clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
@@ -4978,7 +5039,7 @@ index f0ad507..6921e68 100644
  }
  
  void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
-@@ -1479,6 +2158,7 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
+@@ -1479,6 +2213,7 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
  
  void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
  {
