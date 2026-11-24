@@ -157,15 +157,40 @@ an instruction), and nothing is drawn. Inputs to VU1 look right (UNPACKs to 0x00
 0x3800-0x3FF0). Early in boot a large VIF1 stream also uploads "microcode" to 0x2D60 and MSCALs 0x10000/0x2AAA8,
 which looks like a VIF parse desync.
 
+## 6. First pictures: VIF/VU fixes, IOP -> EE RPC, an IPU (2026-11-23)
+
+- **VIF1 DIRECT desync:** a GIF IMAGE transfer that outlives its DIRECT continues in the *next DIRECT's* payload.
+  The runtime treated the raw stream after the DIRECT as pixels, swallowed the next DIRECT command and misparsed
+  everything after it (bogus MPG/UNPACKs that overwrote VU1 memory).
+- **VU1 jumps:** JR/JALR read the *current* VI. The runtime applied the conditional-branch hazard ("branch reads the
+  VI value before the previous integer op") to jumps too; Raidou's microcode dispatches `XITOP vi1; IADDIU vi1,
+  vi1, 0x1E; JR vi1`, which then looped forever (ITOP 0) or ran the wrong routine, whose garbage loop count filled
+  all of VU1 memory with one qword. `tools/vudis.py` disassembles the microcode (ELF VIF stream at 0x3A9494).
+- **IOP -> EE RPC:** SDFIOPFL (IOP) reads sound files through the game's EE file server (sid 0x66504F49) with
+  sceSifBindRpc/sceSifCallRpc. ps2xIOP now parks the IOP thread, the runtime queues the request and wakes the EE
+  server thread, ExecRequest runs the server function, and the reply goes back to IOP RAM. The override serves the
+  queue in sceSifRpcLoop (0x3970A8). sceSifRegisterRpc reads cfunc/cbuf/queue from t0-t2.
+- **IPU (new device, `include/runtime/ps2_ipu.h`, `src/lib/Kernel/IpuDevice.cpp`):** Raidou's movies are raw IPU
+  streams (`.IPS`: IPU video + APCM audio) decoded by the game's own libipu player (BCLR, FDEC for headers, IDEC per
+  picture, toIPU chain DMA ring of 8 x 8 KB, fromIPU 0xA000 qwords per frame). Implemented: lazy toIPU (D4) input so
+  IPU_BP/IFC stay consistent for sceIpuStopDMA/RestartDMA, MPEG-2 intra IDEC (tables B.1/B.12-B.15, intra
+  dequantisation + mismatch control, 8x8 IDCT, BT.601 CSC -> RGB32/RGB16, field DCT), FDEC, VDEC (MBAI, I type),
+  SETIQ/SETVQ/SETTH, fromIPU (D3) output. sceIpuInit/Sync/StopDMA/RestartDMA are no longer stubs (the runtime's
+  sceIpuInit HLE was hard-wired to another game's addresses). Result: the title movie decodes correctly
+  (`logs/title_movie_ipu.png`, 640 macroblocks per picture).
+- **Shown so far:** the S-Force splash, then the title movie's first frames.
+- **Where it stops:** the movie freezes after ~6 frames. The IPS demuxer stops reading (11 x 16 KB) because the audio
+  side never drains: the APCM audio goes to the IOP sound driver (SDFSDMAN / LIBSD / SDRDRV, real IRX code), which
+  waits for SPU2 voice playback / IRQs that ps2xIOP does not emulate (it only completes SPU2 DMA). Pad input works
+  (scePadRead sees START/Cross from `test_run.ps1 -Keys`), but the title does not react while the movie is frozen.
+
 ## What's missing to be playable (next steps)
 
-1. **VU1 rendering:** find why the main microprogram (MSCAL 0x0000) does not build its GIF packet at 0x1D40 (dump VU1
-   data/code at the kick; check the VU1 interpreter's integer/branch/SQ semantics against the program) and why the
-   early VIF1 stream desyncs (MPG at 0x2D60). Then check the 2D title sprites draw.
-2. **Sound files over IOP->EE RPC:** SDFIOPFL (IOP) calls `sceSifBindRpc`/`sceSifCallRpc` (sifcmd 15/16) on the
-   game's EE server (sid 0x54524E53) to read `/sound/*.SMG` etc.; ps2xIOP treats both as no-ops ("sdfSndDrv : (...)
-   open error!"). Needs a blocking IOP->EE call that runs the EE server function and copies the result back.
-3. **Pad input and the title menu**, then in-game.
-4. **Graphics speed:** the software GS and VU1 interpreter are slow; a GPU GS renderer is the long-term fix.
-5. **Movies:** FFmpeg is off (stub frames).
-6. **Clean-up:** the `RAIDOU-DEBUG` logging in the patch and override (rate-limited) comes out once rendering works.
+1. **SPU2 progress (movies + sound):** emulate SPU2 voice playback addresses (NAX), the IRQ address interrupt and
+   AutoDMA pacing in ps2xIOP so the sound driver drains its stream buffers; then the movie demuxer keeps reading and
+   the title movie / cutscenes play. Mixing real audio output on top of that is the follow-up.
+   (Shortcut if needed: find the demuxer's audio-queue check and let video run without audio.)
+2. **Title menu -> new game -> field/battle:** check each screen renders (VU1 microprograms, textures) and fix the
+   next stops.
+3. **Performance:** software GS + VU1 interpreter; a GPU GS path later.
+4. **Clean-up:** the `RAIDOU-DEBUG` logging in the patch and override (rate-limited).

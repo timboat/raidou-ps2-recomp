@@ -193,6 +193,23 @@ namespace
         }
     }
 
+    // DEBUG: pad reads (scePadRead 0x00379B10, a stub): count calls and log button changes.
+    PS2Runtime::RecompiledFunction g_dbgPadRead = nullptr;
+    void dbgPadReadHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t buffer = getRegU32(ctx, 6);
+        g_dbgPadRead(rdram, ctx, runtime);
+        static uint32_t s_calls = 0u, s_last = 0xFFFFFFFFu;
+        ++s_calls;
+        const uint32_t word = dbgWord(rdram, buffer);
+        if (word != s_last || (s_calls % 600u) == 1u)
+        {
+            s_last = word;
+            std::fprintf(stderr, "[raidou-pad] read #%u port=%u buf=0x%08X data=%08X %08X\n", s_calls, getRegU32(ctx, 4), buffer, word,
+                         dbgWord(rdram, buffer + 4));
+        }
+    }
+
     void report(const char *what, bool ok)
     {
         std::fprintf(stderr, "[raidou] %s: %s\n", what, ok ? "bound" : "FAILED");
@@ -251,6 +268,8 @@ namespace
         g_dbgFileRead = runtime.lookupFunction(0x0036C330u);
         report("file-load trace", g_dbgFileRead && runtime.replaceFunction(0x0036C330u, &dbgFileReadHook));
         report("sceSifRpcLoop@0x003970A8 (IOP -> EE RPC server loop)", runtime.replaceFunction(kRpcLoopAddress, &raidouRpcLoop));
+        g_dbgPadRead = runtime.lookupFunction(0x00379B10u);
+        report("DEBUG pad read hook", g_dbgPadRead && runtime.replaceFunction(0x00379B10u, &dbgPadReadHook));
     }
 }
 

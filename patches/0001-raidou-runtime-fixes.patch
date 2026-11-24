@@ -1059,6 +1059,143 @@ index 4b9242c..15be6fd 100644
  
      std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::ContinueToTarget)};
      std::atomic<bool> m_missingFunctionReported{false};
+diff --git a/ps2xRuntime/include/runtime/ps2_ipu.h b/ps2xRuntime/include/runtime/ps2_ipu.h
+new file mode 100644
+index 0000000..e758348
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/ps2_ipu.h
+@@ -0,0 +1,98 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <deque>
++#include <vector>
++
++class PS2Memory;
++
++// PS2 IPU (Image Processing Unit) for games that drive it directly through libipu (sceIpuInit / IDEC / FDEC ...),
++// e.g. raw ".ipu" / ".IPS" movie streams. Commands run when IPU_CMD is written. Input is pulled lazily from the
++// toIPU DMA channel (D4, normal or chain mode) or IPU_in_FIFO writes, as the decoder consumes bits, so IPU_BP / IFC
++// stay consistent for sceIpuStopDMA / sceIpuRestartDMA. Output leaves through the fromIPU channel (D3) or
++// IPU_out_FIFO reads. A command that runs out of input stays BUSY and resumes when more arrives.
++//
++// Implemented: BCLR, IDEC (MPEG-2 intra macroblocks -> RGB32 / RGB16, frame or field DCT), FDEC, VDEC (macroblock
++// address increment, I-picture macroblock type), SETIQ, SETVQ, SETTH. BDEC / CSC / PACK complete without output and
++// are reported once.
++class Ps2Ipu
++{
++public:
++    explicit Ps2Ipu(PS2Memory &memory);
++
++    void reset();
++
++    void writeCommand(uint32_t value);
++    void writeControl(uint32_t value);
++    void writeBitPointer(uint32_t value);
++    uint32_t readCommandData() const { return m_cmdData; }
++    uint32_t readCommandHigh() const { return m_busy ? 0x80000000u : 0u; }
++    uint32_t readControl() const;
++    uint32_t readBitPointer() const;
++    uint32_t readTopData();
++    uint32_t readTopHigh() const { return m_busy ? 0x80000000u : 0u; }
++
++    void writeInputFifo(const uint8_t *qword);
++    bool readOutputFifo(uint8_t *qword);
++
++    // DMA channel CHCR written with STR set.
++    void startToIpu();   // D4 (0x1000B400)
++    void startFromIpu(); // D3 (0x1000B000)
++
++private:
++    struct NeedInput
++    {
++    };
++
++    // Input bit reader over buffered qwords (MSB first).
++    bool pullQword();
++    void ensureBits(uint32_t count);
++    uint32_t peekBits(uint32_t count);
++    uint32_t getBits(uint32_t count);
++    void skipBits(uint32_t count) { ensureBits(count); m_bit += count; }
++    void compactInput();
++    uint32_t availableBits() const { return static_cast<uint32_t>(m_in.size() * 8u - std::min<uint64_t>(m_in.size() * 8u, m_bit)); }
++
++    // Commands.
++    void execute();
++    void runIdec();
++    bool decodeMacroblock(); // one macroblock (type, blocks, output); false at the end of the picture
++    void decodeIntraBlock(int component, int16_t coefficients[64]);
++    int decodeMbai();        // -1: start code / end of slice data
++    void outputMacroblock(const uint8_t y[256], const uint8_t cb[64], const uint8_t cr[64]);
++    void drainOutput();
++
++    // DMA helpers (D3 / D4 registers live in PS2Memory's I/O map).
++    uint32_t reg(uint32_t address) const;
++    void setReg(uint32_t address, uint32_t value);
++    bool readGuestQword(uint32_t address, uint8_t *out) const;
++    bool writeGuestQword(uint32_t address, const uint8_t *in);
++    void finishDma(uint32_t channelBase, uint32_t cause);
++
++    PS2Memory &m_memory;
++
++    std::vector<uint8_t> m_in;
++    uint64_t m_bit = 0u;
++    bool m_d4ChainEnd = false;
++    std::deque<uint8_t> m_out;
++
++    uint32_t m_cmd = 0u;
++    uint32_t m_cmdData = 0u;
++    uint32_t m_ctrl = 0u;
++    bool m_busy = false;
++    bool m_fbSkipped = false;
++
++    // IDEC state between macroblocks.
++    bool m_idecActive = false;
++    int m_dcPred[3] = {0, 0, 0};
++    int m_quantScale = 0;
++    uint32_t m_macroblocks = 0u;
++
++    std::array<uint8_t, 64> m_intraQ{};    // raster order
++    std::array<uint8_t, 64> m_nonIntraQ{}; // raster order
++    std::array<uint16_t, 16> m_vqClut{};
++    uint32_t m_th0 = 0u;
++    uint32_t m_th1 = 0u;
++};
+diff --git a/ps2xRuntime/include/runtime/ps2_memory.h b/ps2xRuntime/include/runtime/ps2_memory.h
+index ea86a9c..4785184 100644
+--- a/ps2xRuntime/include/runtime/ps2_memory.h
++++ b/ps2xRuntime/include/runtime/ps2_memory.h
+@@ -9,9 +9,11 @@
+ #include <unordered_map>
+ #include <atomic>
+ #include <iostream>
++#include <memory>
+ #include <mutex>
+ 
+ #include "gs/ps2_gif_arbiter.h"
++#include "runtime/ps2_ipu.h"
+ #if defined(_MSC_VER)
+ #include <intrin.h>
+ #elif defined(USE_SSE2NEON)
+@@ -276,6 +278,7 @@ public:
+     uint8_t *getRDRAM() { return m_rdram; }
+     uint8_t *getScratchpad() { return m_scratchpad; }
+     uint8_t *getIOPRAM() { return iop_ram; }
++    Ps2Ipu &ipu() { return *m_ipu; }
+     uint64_t dmaStartCount() const { return m_dmaStartCount.load(std::memory_order_relaxed); }
+     uint64_t gifCopyCount() const { return m_gifCopyCount.load(std::memory_order_relaxed); }
+     uint64_t gsWriteCount() const { return m_gsWriteCount.load(std::memory_order_relaxed); }
+@@ -378,6 +381,8 @@ public:
+     std::atomic<uint64_t> m_vu1CodeGeneration{0};
+     // I/O registers
+     std::unordered_map<uint32_t, uint32_t> m_ioRegisters;
++    std::unique_ptr<Ps2Ipu> m_ipu;
++    friend class Ps2Ipu;
+ 
+     // Registers
+     GSRegisters gs_regs;
 diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 index c5e31c4..d419f5a 100644
 --- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
@@ -1143,6 +1280,875 @@ index c5e31c4..d419f5a 100644
      for (const EeIrqHandler &handler : matching)
      {
          GuestInvocation invocation{};
+diff --git a/ps2xRuntime/src/lib/Kernel/IpuDevice.cpp b/ps2xRuntime/src/lib/Kernel/IpuDevice.cpp
+new file mode 100644
+index 0000000..45b3284
+--- /dev/null
++++ b/ps2xRuntime/src/lib/Kernel/IpuDevice.cpp
+@@ -0,0 +1,863 @@
++// PS2 IPU device: see include/runtime/ps2_ipu.h. MPEG-2 intra decoding follows ISO/IEC 13818-2 (VLC tables B.1,
++// B.12-B.15, intra dequantisation with mismatch control, 8x8 IDCT) and the IPU command set from Sony's EE manual.
++
++#include "runtime/ps2_ipu.h"
++#include "runtime/ps2_memory.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <string>
++
++namespace
++{
++    constexpr uint32_t kD3 = 0x1000B000u; // fromIPU
++    constexpr uint32_t kD4 = 0x1000B400u; // toIPU
++
++    const uint8_t kZigzag[64] = {0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
++                                 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
++                                 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
++                                 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
++    const uint8_t kAlternate[64] = {0, 8, 16, 24, 1, 9, 2, 10, 17, 25, 32, 40, 48, 56, 57, 49,
++                                    41, 33, 26, 18, 3, 11, 4, 12, 19, 27, 34, 42, 50, 58, 35, 43,
++                                    51, 59, 20, 28, 5, 13, 6, 14, 21, 29, 36, 44, 52, 60, 37, 45,
++                                    53, 61, 22, 30, 7, 15, 23, 31, 38, 46, 54, 62, 39, 47, 55, 63};
++    const uint8_t kDefaultIntraQ[64] = {8, 16, 19, 22, 26, 27, 29, 34, 16, 16, 22, 24, 27, 29, 34, 37,
++                                        19, 22, 26, 27, 29, 34, 34, 38, 22, 22, 26, 27, 29, 34, 37, 40,
++                                        22, 26, 27, 29, 32, 35, 40, 48, 26, 27, 29, 32, 35, 40, 48, 58,
++                                        26, 27, 29, 34, 38, 46, 56, 69, 27, 29, 35, 38, 46, 56, 69, 83};
++    const uint8_t kNonLinearQ[32] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22,
++                                     24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 104, 112};
++
++    // VLC lookup tables keyed by the next N bits.
++    struct VlcEntry
++    {
++        uint8_t length = 0; // 0: invalid
++        int16_t value = 0;
++        int16_t run = 0;    // DCT tables: run; -1 EOB, -2 escape
++    };
++
++    struct VlcTable
++    {
++        uint32_t bits = 0;
++        std::vector<VlcEntry> entries;
++
++        void init(uint32_t lookupBits)
++        {
++            bits = lookupBits;
++            entries.assign(static_cast<size_t>(1u) << lookupBits, VlcEntry{});
++        }
++        void add(const char *code, int value, int run = 0)
++        {
++            const uint32_t len = static_cast<uint32_t>(std::strlen(code));
++            uint32_t prefix = 0u;
++            for (uint32_t i = 0; i < len; ++i)
++                prefix = (prefix << 1) | static_cast<uint32_t>(code[i] == '1');
++            const uint32_t free = bits - len;
++            for (uint32_t suffix = 0; suffix < (1u << free); ++suffix)
++            {
++                VlcEntry &e = entries[(prefix << free) | suffix];
++                e.length = static_cast<uint8_t>(len);
++                e.value = static_cast<int16_t>(value);
++                e.run = static_cast<int16_t>(run);
++            }
++        }
++    };
++
++    struct DctCode
++    {
++        const char *code; // without the sign bit
++        int run;
++        int level;
++    };
++
++    // Table B.14 (DCT coefficients table zero). "10" EOB is added separately; the "1s" first-coefficient form is
++    // only for non-intra blocks and is not used by IDEC.
++    const DctCode kTableZero[] = {
++        {"11", 0, 1}, {"011", 1, 1}, {"0100", 0, 2}, {"0101", 2, 1}, {"00101", 0, 3}, {"00111", 3, 1},
++        {"00110", 4, 1}, {"000110", 1, 2}, {"000111", 5, 1}, {"000101", 6, 1}, {"000100", 7, 1},
++        {"0000110", 0, 4}, {"0000100", 2, 2}, {"0000111", 8, 1}, {"0000101", 9, 1}, {"00100110", 0, 5},
++        {"00100001", 0, 6}, {"00100101", 1, 3}, {"00100100", 3, 2}, {"00100111", 10, 1}, {"00100011", 11, 1},
++        {"00100010", 12, 1}, {"00100000", 13, 1}, {"0000001010", 0, 7}, {"0000001100", 1, 4},
++        {"0000001011", 2, 3}, {"0000001111", 4, 2}, {"0000001001", 5, 2}, {"0000001110", 14, 1},
++        {"0000001101", 15, 1}, {"0000001000", 16, 1},
++        {"000000011101", 0, 8}, {"000000011000", 0, 9}, {"000000010011", 0, 10}, {"000000010000", 0, 11},
++        {"000000011011", 1, 5}, {"000000010100", 2, 4}, {"000000011100", 3, 3}, {"000000010010", 4, 3},
++        {"000000011110", 6, 2}, {"000000010101", 7, 2}, {"000000010001", 8, 2}, {"000000011111", 17, 1},
++        {"000000011010", 18, 1}, {"000000011001", 19, 1}, {"000000010111", 20, 1}, {"000000010110", 21, 1},
++        {"0000000011010", 0, 12}, {"0000000011001", 0, 13}, {"0000000011000", 0, 14}, {"0000000010111", 0, 15},
++        {"0000000010110", 1, 6}, {"0000000010101", 1, 7}, {"0000000010100", 2, 5}, {"0000000010011", 3, 4},
++        {"0000000010010", 5, 3}, {"0000000010001", 9, 2}, {"0000000010000", 10, 2}, {"0000000011111", 22, 1},
++        {"0000000011110", 23, 1}, {"0000000011101", 24, 1}, {"0000000011100", 25, 1}, {"0000000011011", 26, 1},
++    };
++    // Codes of 14-16 bits, shared by tables B.14 and B.15.
++    const DctCode kLongCodes[] = {
++        {"00000000011111", 0, 16}, {"00000000011110", 0, 17}, {"00000000011101", 0, 18}, {"00000000011100", 0, 19},
++        {"00000000011011", 0, 20}, {"00000000011010", 0, 21}, {"00000000011001", 0, 22}, {"00000000011000", 0, 23},
++        {"00000000010111", 0, 24}, {"00000000010110", 0, 25}, {"00000000010101", 0, 26}, {"00000000010100", 0, 27},
++        {"00000000010011", 0, 28}, {"00000000010010", 0, 29}, {"00000000010001", 0, 30}, {"00000000010000", 0, 31},
++        {"000000000011000", 0, 32}, {"000000000010111", 0, 33}, {"000000000010110", 0, 34},
++        {"000000000010101", 0, 35}, {"000000000010100", 0, 36}, {"000000000010011", 0, 37},
++        {"000000000010010", 0, 38}, {"000000000010001", 0, 39}, {"000000000010000", 0, 40},
++        {"000000000011111", 1, 8}, {"000000000011110", 1, 9}, {"000000000011101", 1, 10},
++        {"000000000011100", 1, 11}, {"000000000011011", 1, 12}, {"000000000011010", 1, 13},
++        {"000000000011001", 1, 14}, {"0000000000010011", 1, 15}, {"0000000000010010", 1, 16},
++        {"0000000000010001", 1, 17}, {"0000000000010000", 1, 18}, {"0000000000010100", 6, 3},
++        {"0000000000011010", 11, 2}, {"0000000000011001", 12, 2}, {"0000000000011000", 13, 2},
++        {"0000000000010111", 14, 2}, {"0000000000010110", 15, 2}, {"0000000000010101", 16, 2},
++        {"0000000000011111", 27, 1}, {"0000000000011110", 28, 1}, {"0000000000011101", 29, 1},
++        {"0000000000011100", 30, 1}, {"0000000000011011", 31, 1},
++    };
++    // Table B.15 (DCT coefficients table one, intra_vlc_format = 1); EOB "0110" added separately.
++    const DctCode kTableOne[] = {
++        {"10", 0, 1}, {"010", 1, 1}, {"110", 0, 2}, {"00101", 2, 1}, {"0111", 0, 3}, {"00111", 3, 1},
++        {"000110", 4, 1}, {"00110", 1, 2}, {"000111", 5, 1}, {"0000110", 6, 1}, {"0000100", 7, 1},
++        {"11100", 0, 4}, {"0000111", 2, 2}, {"0000101", 8, 1}, {"1111000", 9, 1}, {"11101", 0, 5},
++        {"000101", 0, 6}, {"1111001", 1, 3}, {"00100110", 3, 2}, {"1111010", 10, 1}, {"00100001", 11, 1},
++        {"00100101", 12, 1}, {"00100100", 13, 1}, {"000100", 0, 7}, {"00100111", 1, 4}, {"11111100", 2, 3},
++        {"11111101", 4, 2}, {"000000100", 5, 2}, {"000000101", 14, 1}, {"000000111", 15, 1},
++        {"0000001101", 16, 1}, {"1111011", 0, 8}, {"1111100", 0, 9}, {"00100011", 0, 10}, {"00100010", 0, 11},
++        {"00100000", 1, 5}, {"0000001100", 2, 4}, {"000000011100", 3, 3}, {"000000010010", 4, 3},
++        {"000000011110", 6, 2}, {"000000010101", 7, 2}, {"000000010001", 8, 2}, {"000000011111", 17, 1},
++        {"000000011010", 18, 1}, {"000000011001", 19, 1}, {"000000010111", 20, 1}, {"000000010110", 21, 1},
++        {"11111010", 0, 12}, {"11111011", 0, 13}, {"11111110", 0, 14}, {"11111111", 0, 15},
++        {"0000000010110", 1, 6}, {"0000000010101", 1, 7}, {"0000000010100", 2, 5}, {"0000000010011", 3, 4},
++        {"0000000010010", 5, 3}, {"0000000010001", 9, 2}, {"0000000010000", 10, 2}, {"0000000011111", 22, 1},
++        {"0000000011110", 23, 1}, {"0000000011101", 24, 1}, {"0000000011100", 25, 1}, {"0000000011011", 26, 1},
++    };
++
++    struct Tables
++    {
++        VlcTable dctZero;   // 16-bit lookup (sign handled separately)
++        VlcTable dctOne;
++        VlcTable dcLuma;    // 9-bit lookup
++        VlcTable dcChroma;  // 10-bit lookup
++        VlcTable mbai;      // 11-bit lookup; value 34 = escape, 35 = stuffing
++        double idctCos[8][8];
++
++        Tables()
++        {
++            dctZero.init(16);
++            dctOne.init(16);
++            dctZero.add("10", 0, -1);
++            dctOne.add("0110", 0, -1);
++            dctZero.add("000001", 0, -2);
++            dctOne.add("000001", 0, -2);
++            for (const DctCode &c : kTableZero)
++                dctZero.add(c.code, c.level, c.run);
++            for (const DctCode &c : kTableOne)
++                dctOne.add(c.code, c.level, c.run);
++            for (const DctCode &c : kLongCodes)
++            {
++                dctZero.add(c.code, c.level, c.run);
++                dctOne.add(c.code, c.level, c.run);
++            }
++
++            dcLuma.init(9);
++            const char *luma[12] = {"100", "00", "01", "101", "110", "1110", "11110", "111110", "1111110",
++                                    "11111110", "111111110", "111111111"};
++            for (int i = 0; i < 12; ++i)
++                dcLuma.add(luma[i], i);
++            dcChroma.init(10);
++            const char *chroma[12] = {"00", "01", "10", "110", "1110", "11110", "111110", "1111110", "11111110",
++                                      "111111110", "1111111110", "1111111111"};
++            for (int i = 0; i < 12; ++i)
++                dcChroma.add(chroma[i], i);
++
++            mbai.init(11);
++            const char *inc[33] = {"1", "011", "010", "0011", "0010", "00011", "00010", "0000111", "0000110",
++                                   "00001011", "00001010", "00001001", "00001000", "00000111", "00000110",
++                                   "0000010111", "0000010110", "0000010101", "0000010100", "0000010011",
++                                   "0000010010", "00000100011", "00000100010", "00000100001", "00000100000",
++                                   "00000011111", "00000011110", "00000011101", "00000011100", "00000011011",
++                                   "00000011010", "00000011001", "00000011000"};
++            for (int i = 0; i < 33; ++i)
++                mbai.add(inc[i], i + 1);
++            mbai.add("00000001000", 34); // escape: +33
++            mbai.add("00000001111", 35); // stuffing
++
++            for (int u = 0; u < 8; ++u)
++                for (int x = 0; x < 8; ++x)
++                    idctCos[u][x] = (u == 0 ? std::sqrt(0.125) : 0.5) * std::cos((2.0 * x + 1.0) * u * 3.14159265358979323846 / 16.0);
++        }
++    };
++
++    const Tables &tables()
++    {
++        static const Tables t;
++        return t;
++    }
++
++    void idct8x8(const int16_t in[64], int out[64])
++    {
++        const auto &c = tables().idctCos;
++        double tmp[64];
++        for (int v = 0; v < 8; ++v) // horizontal pass per row of frequencies
++            for (int x = 0; x < 8; ++x)
++            {
++                double s = 0.0;
++                for (int u = 0; u < 8; ++u)
++                    s += c[u][x] * in[v * 8 + u];
++                tmp[v * 8 + x] = s;
++            }
++        for (int x = 0; x < 8; ++x)
++            for (int y = 0; y < 8; ++y)
++            {
++                double s = 0.0;
++                for (int v = 0; v < 8; ++v)
++                    s += c[v][y] * tmp[v * 8 + x];
++                out[y * 8 + x] = static_cast<int>(std::floor(s + 0.5));
++            }
++    }
++
++    uint8_t clamp8(int v) { return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v)); }
++}
++
++Ps2Ipu::Ps2Ipu(PS2Memory &memory) : m_memory(memory)
++{
++    std::memcpy(m_intraQ.data(), kDefaultIntraQ, 64);
++    m_nonIntraQ.fill(16);
++    reset();
++}
++
++void Ps2Ipu::reset()
++{
++    m_in.clear();
++    m_bit = 0u;
++    m_out.clear();
++    m_cmd = 0u;
++    m_cmdData = 0u;
++    m_ctrl &= ~(0xFFu | (3u << 14));
++    m_busy = false;
++    m_fbSkipped = false;
++    m_idecActive = false;
++    m_d4ChainEnd = false;
++}
++
++// ---------------------------------------------------------------------------------------------- registers / FIFOs
++
++void Ps2Ipu::writeControl(uint32_t value)
++{
++    if ((value & (1u << 30)) != 0u)
++    {
++        reset();
++        m_ctrl = 0u;
++        return;
++    }
++    // Writable: IDP (16-17), AS (20), IVF (21), QST (22), MP1 (23), PCT (24-26).
++    m_ctrl = (m_ctrl & ~0x07F30000u) | (value & 0x07F30000u);
++}
++
++void Ps2Ipu::writeBitPointer(uint32_t value)
++{
++    (void)value; // read-only in practice
++}
++
++uint32_t Ps2Ipu::readControl() const
++{
++    uint32_t value = m_ctrl & ~(0xFFu | (1u << 31));
++    const uint32_t inputQw = static_cast<uint32_t>(std::min<size_t>(8u, (m_in.size() - std::min<size_t>(m_in.size(), (m_bit / 128u) * 16u)) / 16u));
++    const uint32_t outputQw = static_cast<uint32_t>(std::min<size_t>(8u, m_out.size() / 16u));
++    value |= inputQw | (outputQw << 4);
++    if (m_busy)
++        value |= 1u << 31;
++    return value;
++}
++
++uint32_t Ps2Ipu::readBitPointer() const
++{
++    const uint32_t bp = static_cast<uint32_t>(m_bit % 128u);
++    const size_t consumedQw = static_cast<size_t>(m_bit / 128u);
++    const size_t totalQw = m_in.size() / 16u;
++    const uint32_t ifc = static_cast<uint32_t>(totalQw > consumedQw ? std::min<size_t>(8u, totalQw - consumedQw) : 0u);
++    return bp | (ifc << 8);
++}
++
++uint32_t Ps2Ipu::readTopData()
++{
++    try
++    {
++        return peekBits(32);
++    }
++    catch (const NeedInput &)
++    {
++        return 0u;
++    }
++}
++
++void Ps2Ipu::writeInputFifo(const uint8_t *qword)
++{
++    m_in.insert(m_in.end(), qword, qword + 16);
++    if (m_busy)
++        execute();
++}
++
++bool Ps2Ipu::readOutputFifo(uint8_t *qword)
++{
++    if (m_out.size() < 16u)
++        return false;
++    for (int i = 0; i < 16; ++i)
++    {
++        qword[i] = m_out.front();
++        m_out.pop_front();
++    }
++    return true;
++}
++
++// ---------------------------------------------------------------------------------------------- DMA
++
++uint32_t Ps2Ipu::reg(uint32_t address) const
++{
++    const auto it = m_memory.m_ioRegisters.find(address);
++    return it != m_memory.m_ioRegisters.end() ? it->second : 0u;
++}
++
++void Ps2Ipu::setReg(uint32_t address, uint32_t value)
++{
++    m_memory.m_ioRegisters[address] = value;
++}
++
++bool Ps2Ipu::readGuestQword(uint32_t address, uint8_t *out) const
++{
++    if ((address & 0x80000000u) != 0u && m_memory.m_scratchpad) // scratchpad (SPR bit)
++    {
++        const uint32_t offset = address & (PS2_SCRATCHPAD_SIZE - 16u);
++        std::memcpy(out, m_memory.m_scratchpad + offset, 16);
++        return true;
++    }
++    const uint32_t offset = address & PS2_RAM_MASK & ~15u;
++    if (!m_memory.m_rdram || offset + 16u > PS2_RAM_SIZE)
++        return false;
++    std::memcpy(out, m_memory.m_rdram + offset, 16);
++    return true;
++}
++
++bool Ps2Ipu::writeGuestQword(uint32_t address, const uint8_t *in)
++{
++    if ((address & 0x80000000u) != 0u && m_memory.m_scratchpad)
++    {
++        const uint32_t offset = address & (PS2_SCRATCHPAD_SIZE - 16u);
++        std::memcpy(m_memory.m_scratchpad + offset, in, 16);
++        return true;
++    }
++    const uint32_t offset = address & PS2_RAM_MASK & ~15u;
++    if (!m_memory.m_rdram || offset + 16u > PS2_RAM_SIZE)
++        return false;
++    std::memcpy(m_memory.m_rdram + offset, in, 16);
++    return true;
++}
++
++void Ps2Ipu::finishDma(uint32_t channelBase, uint32_t cause)
++{
++    m_memory.completeDmacChannel(channelBase, cause);
++}
++
++void Ps2Ipu::startToIpu()
++{
++    m_d4ChainEnd = false;
++    if (m_busy)
++        execute();
++}
++
++void Ps2Ipu::startFromIpu()
++{
++    drainOutput();
++}
++
++bool Ps2Ipu::pullQword()
++{
++    for (int guard = 0; guard < 4096; ++guard)
++    {
++        uint32_t chcr = reg(kD4);
++        if ((chcr & 0x100u) == 0u)
++            return false;
++        uint32_t qwc = reg(kD4 + 0x20u) & 0xFFFFu;
++        if (qwc != 0u)
++        {
++            uint8_t qword[16];
++            const uint32_t madr = reg(kD4 + 0x10u);
++            if (!readGuestQword(madr, qword))
++            {
++                finishDma(kD4, 4u);
++                return false;
++            }
++            m_in.insert(m_in.end(), qword, qword + 16);
++            setReg(kD4 + 0x10u, madr + 16u);
++            setReg(kD4 + 0x20u, --qwc);
++            const bool chain = ((chcr >> 2) & 3u) == 1u;
++            if (qwc == 0u && (!chain || m_d4ChainEnd))
++                finishDma(kD4, 4u);
++            return true;
++        }
++
++        const bool chain = ((chcr >> 2) & 3u) == 1u;
++        if (!chain || m_d4ChainEnd)
++        {
++            finishDma(kD4, 4u);
++            return false;
++        }
++
++        // Source chain: fetch the next DMAtag.
++        uint8_t tag[16];
++        const uint32_t tadr = reg(kD4 + 0x30u);
++        if (!readGuestQword(tadr, tag))
++        {
++            finishDma(kD4, 4u);
++            return false;
++        }
++        uint64_t tagLo = 0u;
++        std::memcpy(&tagLo, tag, 8);
++        const uint32_t tagQwc = static_cast<uint32_t>(tagLo & 0xFFFFu);
++        const uint32_t id = static_cast<uint32_t>((tagLo >> 28) & 7u);
++        const bool irq = ((tagLo >> 31) & 1u) != 0u;
++        const uint32_t addr = static_cast<uint32_t>((tagLo >> 32) & 0x7FFFFFFFu) | static_cast<uint32_t>(tagLo >> 32 & 0x80000000u);
++        chcr = (chcr & 0x0000FFFFu) | (static_cast<uint32_t>(tagLo >> 16) & 0xFFFF0000u);
++        setReg(kD4, chcr);
++        switch (id)
++        {
++        case 0: // refe
++            setReg(kD4 + 0x10u, addr);
++            setReg(kD4 + 0x30u, tadr + 16u);
++            m_d4ChainEnd = true;
++            break;
++        case 1: // cnt
++            setReg(kD4 + 0x10u, tadr + 16u);
++            setReg(kD4 + 0x30u, tadr + 16u + tagQwc * 16u);
++            break;
++        case 2: // next
++            setReg(kD4 + 0x10u, tadr + 16u);
++            setReg(kD4 + 0x30u, addr);
++            break;
++        case 3: // ref
++        case 4: // refs
++            setReg(kD4 + 0x10u, addr);
++            setReg(kD4 + 0x30u, tadr + 16u);
++            break;
++        case 7: // end
++            setReg(kD4 + 0x10u, tadr + 16u);
++            m_d4ChainEnd = true;
++            break;
++        default: // call / ret are not used by toIPU streams
++            setReg(kD4 + 0x10u, tadr + 16u);
++            m_d4ChainEnd = true;
++            break;
++        }
++        if (irq && (chcr & 0x80u) != 0u)
++            m_d4ChainEnd = true;
++        setReg(kD4 + 0x20u, tagQwc);
++    }
++    return false;
++}
++
++void Ps2Ipu::drainOutput()
++{
++    const uint32_t chcr = reg(kD3);
++    if ((chcr & 0x100u) == 0u)
++        return;
++    uint32_t qwc = reg(kD3 + 0x20u) & 0xFFFFu;
++    uint32_t madr = reg(kD3 + 0x10u);
++    while (qwc != 0u && m_out.size() >= 16u)
++    {
++        uint8_t qword[16];
++        for (int i = 0; i < 16; ++i)
++        {
++            qword[i] = m_out.front();
++            m_out.pop_front();
++        }
++        (void)writeGuestQword(madr, qword);
++        madr += 16u;
++        --qwc;
++    }
++    setReg(kD3 + 0x10u, madr);
++    setReg(kD3 + 0x20u, qwc);
++    if (qwc == 0u)
++        finishDma(kD3, 3u);
++}
++
++// ---------------------------------------------------------------------------------------------- bit reader
++
++void Ps2Ipu::ensureBits(uint32_t count)
++{
++    while (m_bit + count > static_cast<uint64_t>(m_in.size()) * 8u)
++    {
++        if (!pullQword())
++            throw NeedInput{};
++    }
++}
++
++uint32_t Ps2Ipu::peekBits(uint32_t count)
++{
++    if (count == 0u)
++        return 0u;
++    ensureBits(count);
++    uint32_t value = 0u;
++    uint64_t bit = m_bit;
++    for (uint32_t i = 0; i < count; ++i, ++bit)
++        value = (value << 1) | ((m_in[static_cast<size_t>(bit >> 3)] >> (7u - (bit & 7u))) & 1u);
++    return value;
++}
++
++uint32_t Ps2Ipu::getBits(uint32_t count)
++{
++    const uint32_t value = peekBits(count);
++    m_bit += count;
++    return value;
++}
++
++void Ps2Ipu::compactInput()
++{
++    const size_t dropQw = static_cast<size_t>(m_bit / 128u);
++    if (dropQw == 0u)
++        return;
++    const size_t dropBytes = std::min(m_in.size(), dropQw * 16u);
++    m_in.erase(m_in.begin(), m_in.begin() + static_cast<std::ptrdiff_t>(dropBytes));
++    m_bit -= static_cast<uint64_t>(dropBytes) * 8u;
++}
++
++// ---------------------------------------------------------------------------------------------- commands
++
++void Ps2Ipu::writeCommand(uint32_t value)
++{
++    m_cmd = value;
++    m_busy = true;
++    m_fbSkipped = false;
++    m_idecActive = false;
++    m_ctrl &= ~(3u << 14); // ECD / SCD
++    execute();
++}
++
++void Ps2Ipu::execute()
++{
++    if (!m_busy)
++        return;
++    const uint32_t command = m_cmd >> 28;
++    const uint32_t fb = m_cmd & 0x3Fu;
++    const uint64_t start = m_bit;
++    try
++    {
++        if (command != 0u && command != 1u && !m_fbSkipped)
++        {
++            skipBits(fb);
++            m_fbSkipped = true;
++        }
++        switch (command)
++        {
++        case 0x0: // BCLR: clear the input FIFO; BP = bit offset into the next data
++            m_in.clear();
++            m_bit = m_cmd & 0x7Fu;
++            break;
++        case 0x1: // IDEC
++            runIdec();
++            break;
++        case 0x3: // VDEC
++        {
++            const uint32_t table = (m_cmd >> 26) & 3u;
++            const uint64_t before = m_bit;
++            int value = 0;
++            if (table == 0u)
++                value = decodeMbai();
++            else if (table == 1u) // I-picture macroblock type: 1 = intra, 01 = intra + quant
++                value = getBits(1) ? 0x01 : (getBits(1) ? 0x11 : 0);
++            else
++                value = 0;
++            const uint32_t length = static_cast<uint32_t>(m_bit - before);
++            m_cmdData = (static_cast<uint32_t>(value) & 0xFFFFu) | (length << 16);
++            break;
++        }
++        case 0x4: // FDEC: after FB, the next 32 bits (not consumed)
++            m_cmdData = peekBits(32);
++            break;
++        case 0x5: // SETIQ: 64 bytes in zigzag order
++        {
++            const bool nonIntra = ((m_cmd >> 27) & 1u) != 0u;
++            ensureBits(64u * 8u);
++            for (int i = 0; i < 64; ++i)
++            {
++                const uint8_t q = static_cast<uint8_t>(getBits(8));
++                (nonIntra ? m_nonIntraQ : m_intraQ)[kZigzag[i]] = q;
++            }
++            break;
++        }
++        case 0x6: // SETVQ: 16 x 16-bit CLUT
++            ensureBits(32u * 8u);
++            for (int i = 0; i < 16; ++i)
++            {
++                const uint32_t lo = getBits(8);
++                const uint32_t hi = getBits(8);
++                m_vqClut[i] = static_cast<uint16_t>(lo | (hi << 8));
++            }
++            break;
++        case 0x9: // SETTH
++            m_th0 = m_cmd & 0x1FFu;
++            m_th1 = (m_cmd >> 16) & 0x1FFu;
++            break;
++        default:
++        {
++            static int s_unsupported = 0;
++            if (s_unsupported++ < 8)
++                std::fprintf(stderr, "[ipu] unsupported command 0x%08X\n", m_cmd);
++            break;
++        }
++        }
++        m_busy = false;
++        compactInput();
++    }
++    catch (const NeedInput &)
++    {
++        if (command != 0x1u) // IDEC keeps its own macroblock checkpoints
++        {
++            m_bit = start;
++            m_fbSkipped = false;
++        }
++        static int s_stallLog = 0; // RAIDOU-DEBUG
++        if (s_stallLog++ < 40)
++            std::fprintf(stderr, "[ipu] stall cmd=0x%08X mb=%u inBits=%u d4chcr=0x%X d4qwc=0x%X d4madr=0x%08X d3chcr=0x%X d3qwc=0x%X out=%zu\n",
++                         m_cmd, m_macroblocks, availableBits(), reg(kD4), reg(kD4 + 0x20u), reg(kD4 + 0x10u), reg(kD3),
++                         reg(kD3 + 0x20u), m_out.size());
++    }
++}
++
++void Ps2Ipu::runIdec()
++{
++    if (!m_idecActive)
++    {
++        // First entry: FB skip, initial quantiser scale and DC predictors.
++        skipBits(m_cmd & 0x3Fu);
++        const int idp = static_cast<int>((m_ctrl >> 16) & 3u);
++        for (int &p : m_dcPred)
++            p = 128 << idp;
++        const uint32_t qsc = (m_cmd >> 16) & 0x1Fu;
++        m_quantScale = ((m_ctrl >> 22) & 1u) ? kNonLinearQ[qsc] : static_cast<int>(qsc * 2u);
++        m_macroblocks = 0u;
++        m_idecActive = true;
++        compactInput();
++    }
++    for (;;)
++    {
++        const uint64_t mbStart = m_bit;
++        int savedPred[3] = {m_dcPred[0], m_dcPred[1], m_dcPred[2]};
++        const int savedScale = m_quantScale;
++        const size_t savedOut = m_out.size();
++        try
++        {
++            if (!decodeMacroblock())
++                break;
++        }
++        catch (const NeedInput &)
++        {
++            m_bit = mbStart;
++            m_dcPred[0] = savedPred[0];
++            m_dcPred[1] = savedPred[1];
++            m_dcPred[2] = savedPred[2];
++            m_quantScale = savedScale;
++            m_out.resize(savedOut);
++            throw;
++        }
++        ++m_macroblocks;
++        compactInput();
++        drainOutput();
++    }
++    m_idecActive = false;
++    drainOutput();
++    static int s_idecLog = 0;
++    ++s_idecLog;
++    if (s_idecLog <= 6 || (s_idecLog % 20) == 0)
++        std::fprintf(stderr, "[ipu] IDEC done: %u macroblocks, ctrl=0x%08X\n", m_macroblocks, readControl());
++}
++
++int Ps2Ipu::decodeMbai()
++{
++    int total = 0;
++    for (;;)
++    {
++        // A start code (23+ zero bits) ends the slice data.
++        if (peekBits(23) == 0u)
++            return -1;
++        const VlcEntry &e = tables().mbai.entries[peekBits(11)];
++        if (e.length == 0u)
++            return -1;
++        skipBits(e.length);
++        if (e.value == 34)
++        {
++            total += 33;
++            continue;
++        }
++        if (e.value == 35)
++            continue;
++        return total + e.value;
++    }
++}
++
++bool Ps2Ipu::decodeMacroblock()
++{
++    if (m_macroblocks != 0u)
++    {
++        const int increment = decodeMbai();
++        if (increment < 0)
++        {
++            m_ctrl |= 1u << 15; // SCD: start code reached
++            return false;
++        }
++        if (increment > 1)
++        {
++            const int idp = static_cast<int>((m_ctrl >> 16) & 3u);
++            for (int &p : m_dcPred)
++                p = 128 << idp;
++        }
++    }
++
++    // macroblock_type (I picture): "1" intra, "01" intra + quant.
++    bool quant = false;
++    if (getBits(1) == 0u)
++    {
++        if (getBits(1) == 0u)
++        {
++            m_ctrl |= 1u << 14; // ECD: not an intra macroblock
++            return false;
++        }
++        quant = true;
++    }
++    bool fieldDct = false;
++    if (((m_cmd >> 24) & 1u) != 0u) // DTD: dct_type present
++        fieldDct = getBits(1) != 0u;
++    if (quant)
++    {
++        const uint32_t qsc = getBits(5);
++        m_quantScale = ((m_ctrl >> 22) & 1u) ? kNonLinearQ[qsc] : static_cast<int>(qsc * 2u);
++    }
++
++    uint8_t y[256];
++    uint8_t cb[64];
++    uint8_t cr[64];
++    for (int block = 0; block < 6; ++block)
++    {
++        int16_t coefficients[64];
++        decodeIntraBlock(block < 4 ? 0 : block - 3, coefficients);
++        int pixels[64];
++        idct8x8(coefficients, pixels);
++        if (block < 4)
++        {
++            const int bx = (block & 1) * 8;
++            for (int row = 0; row < 8; ++row)
++            {
++                const int dstRow = fieldDct ? (row * 2 + (block >> 1)) : (row + (block >> 1) * 8);
++                for (int col = 0; col < 8; ++col)
++                    y[dstRow * 16 + bx + col] = clamp8(pixels[row * 8 + col]);
++            }
++        }
++        else
++        {
++            uint8_t *dst = block == 4 ? cb : cr;
++            for (int i = 0; i < 64; ++i)
++                dst[i] = clamp8(pixels[i]);
++        }
++    }
++    outputMacroblock(y, cb, cr);
++    return true;
++}
++
++void Ps2Ipu::decodeIntraBlock(int component, int16_t coefficients[64])
++{
++    std::memset(coefficients, 0, 64 * sizeof(int16_t));
++    const Tables &t = tables();
++    const int idp = static_cast<int>((m_ctrl >> 16) & 3u);
++
++    // DC
++    const VlcTable &dcTable = component == 0 ? t.dcLuma : t.dcChroma;
++    const VlcEntry &dc = dcTable.entries[peekBits(dcTable.bits)];
++    if (dc.length == 0u)
++        throw NeedInput{}; // malformed; treated as needing data (rolled back)
++    skipBits(dc.length);
++    const int size = dc.value;
++    int diff = 0;
++    if (size != 0)
++    {
++        const int bits = static_cast<int>(getBits(static_cast<uint32_t>(size)));
++        diff = (bits < (1 << (size - 1))) ? bits - (1 << size) + 1 : bits;
++    }
++    m_dcPred[component] += diff;
++    int sum = m_dcPred[component] * (8 >> idp);
++    coefficients[0] = static_cast<int16_t>(sum);
++
++    // AC
++    const bool alternate = ((m_ctrl >> 20) & 1u) != 0u;
++    const bool tableOne = ((m_ctrl >> 21) & 1u) != 0u;
++    const VlcTable &acTable = tableOne ? t.dctOne : t.dctZero;
++    const uint8_t *scan = alternate ? kAlternate : kZigzag;
++    int index = 0;
++    for (;;)
++    {
++        const VlcEntry &e = acTable.entries[peekBits(16)];
++        if (e.length == 0u)
++            break; // malformed
++        skipBits(e.length);
++        int run = 0;
++        int level = 0;
++        if (e.run == -1) // EOB
++            break;
++        if (e.run == -2) // escape: 6-bit run, 12-bit signed level
++        {
++            run = static_cast<int>(getBits(6));
++            level = static_cast<int>(getBits(12));
++            if (level >= 2048)
++                level -= 4096;
++        }
++        else
++        {
++            run = e.run;
++            level = e.value;
++            if (getBits(1) != 0u)
++                level = -level;
++        }
++        index += run + 1;
++        if (index > 63)
++            break;
++        const int pos = scan[index];
++        int value = (level * m_quantScale * static_cast<int>(m_intraQ[pos]) * 2) / 32;
++        if (value > 2047)
++            value = 2047;
++        if (value < -2048)
++            value = -2048;
++        coefficients[pos] = static_cast<int16_t>(value);
++        sum += value;
++    }
++    if ((sum & 1) == 0) // mismatch control
++        coefficients[63] = static_cast<int16_t>(coefficients[63] ^ 1);
++}
++
++void Ps2Ipu::outputMacroblock(const uint8_t y[256], const uint8_t cb[64], const uint8_t cr[64])
++{
++    const bool rgb16 = ((m_cmd >> 27) & 1u) != 0u;
++    for (int row = 0; row < 16; ++row)
++    {
++        for (int col = 0; col < 16; ++col)
++        {
++            const int lum = y[row * 16 + col];
++            const int u = cb[(row >> 1) * 8 + (col >> 1)] - 128;
++            const int v = cr[(row >> 1) * 8 + (col >> 1)] - 128;
++            const double yy = 1.164 * (lum - 16);
++            const int r = static_cast<int>(std::lround(yy + 1.596 * v));
++            const int g = static_cast<int>(std::lround(yy - 0.391 * u - 0.813 * v));
++            const int b = static_cast<int>(std::lround(yy + 2.018 * u));
++            const uint8_t R = clamp8(r), G = clamp8(g), B = clamp8(b);
++            uint8_t A = 0x80u;
++            if (R < m_th0 && G < m_th0 && B < m_th0)
++                A = 0x00u;
++            else if (R < m_th1 && G < m_th1 && B < m_th1)
++                A = 0x40u;
++            if (rgb16)
++            {
++                const uint16_t p = static_cast<uint16_t>((R >> 3) | ((G >> 3) << 5) | ((B >> 3) << 10) | (A ? 0x8000u : 0u));
++                m_out.push_back(static_cast<uint8_t>(p & 0xFFu));
++                m_out.push_back(static_cast<uint8_t>(p >> 8));
++            }
++            else
++            {
++                m_out.push_back(R);
++                m_out.push_back(G);
++                m_out.push_back(B);
++                m_out.push_back(A);
++            }
++        }
++    }
++}
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
 index 56a978e..3da38e2 100644
 --- a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
@@ -1726,7 +2732,7 @@ index 89d8576..73a571c 100644
      void log(ps2x::iop::LogLevel level, std::string_view message) override;
  
 diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
-index 37b6a4d..4f5a9cc 100644
+index 37b6a4d..8c5f00b 100644
 --- a/ps2xRuntime/src/lib/ps2_memory.cpp
 +++ b/ps2xRuntime/src/lib/ps2_memory.cpp
 @@ -2,6 +2,7 @@
@@ -1753,7 +2759,15 @@ index 37b6a4d..4f5a9cc 100644
      // Atomically apply a 32-bit write to one half (off=0 low dword, off=4 high
      // dword) of the GS CSR register. Bits 0..1 of the low dword (SIGNAL/FINISH) are
      // write-one-to-clear; everything else is a plain merge. Uses compare_exchange
-@@ -529,7 +539,15 @@ bool PS2Memory::isScratchpad(uint32_t address) const
+@@ -242,6 +252,7 @@ PS2Memory::PS2Memory()
+     : m_rdram(nullptr), m_scratchpad(nullptr), iop_ram(nullptr), m_seenGifCopy(false), m_gsVRAM(nullptr)
+ {
+     ps2SetScratchpadHostPtr(nullptr);
++    m_ipu = std::make_unique<Ps2Ipu>(*this);
+ }
+ 
+ PS2Memory::~PS2Memory()
+@@ -529,7 +540,15 @@ bool PS2Memory::isScratchpad(uint32_t address) const
  
  uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit)
  {
@@ -1770,7 +2784,29 @@ index 37b6a4d..4f5a9cc 100644
  }
  
  const uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit) const
-@@ -963,6 +981,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
+@@ -821,6 +840,8 @@ uint64_t PS2Memory::read64(uint32_t address)
+ 
+     // 64-bit IO read: compose from the two adjacent 32-bit IO register slots
+     // to avoid any side-effects from read32 handlers.
++    if (address >= 0x10002000u && address < 0x10002040u)
++        return static_cast<uint64_t>(readIORegister(address)) | (static_cast<uint64_t>(readIORegister(address + 4u)) << 32);
+     if (isIoRegister(address))
+     {
+         uint32_t lo = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
+@@ -845,6 +866,12 @@ __m128i PS2Memory::read128(uint32_t address)
+         inRange(physAddr, sizeof(__m128i), PS2_SCRATCHPAD_SIZE, "read128 scratchpad", address);
+         return _mm_loadu_si128(reinterpret_cast<__m128i *>(&m_scratchpad[physAddr]));
+     }
++    if (physAddr == 0x10007000u) // IPU_out_FIFO
++    {
++        alignas(16) uint8_t fifoData[16] = {};
++        (void)m_ipu->readOutputFifo(fifoData);
++        return _mm_loadu_si128(reinterpret_cast<const __m128i *>(fifoData));
++    }
+     if (physAddr < PS2_RAM_SIZE)
+     {
+         inRange(physAddr, sizeof(__m128i), PS2_RAM_SIZE, "read128 rdram", address);
+@@ -963,6 +990,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
          }
          else if (uint64_t *reg = gsRegPtr(gs_regs, address))
          {
@@ -1778,7 +2814,7 @@ index 37b6a4d..4f5a9cc 100644
              uint64_t mask = 0xFFFFFFFFULL << (off * 8);
              uint64_t newVal = (*reg & ~mask) | ((uint64_t)value << (off * 8));
              *reg = newVal;
-@@ -1022,6 +1041,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
+@@ -1022,6 +1050,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
          }
          else if (uint64_t *reg = gsRegPtr(gs_regs, address))
          {
@@ -1786,7 +2822,21 @@ index 37b6a4d..4f5a9cc 100644
              *reg = value;
          }
          return;
-@@ -1172,6 +1192,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1077,6 +1106,13 @@ void PS2Memory::write128(uint32_t address, __m128i value)
+         processVIF0Data(fifoData, sizeof(fifoData));
+         return;
+     }
++    if (!scratch && physAddr == 0x10007010u) // IPU_in_FIFO
++    {
++        alignas(16) uint8_t fifoData[16];
++        _mm_storeu_si128(reinterpret_cast<__m128i *>(fifoData), value);
++        m_ipu->writeInputFifo(fifoData);
++        return;
++    }
+     if (!scratch && physAddr == 0x10005000u) // VIF1_FIFO
+     {
+         alignas(16) uint8_t fifoData[16];
+@@ -1172,6 +1208,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
          }
          else if (uint64_t *reg = gsRegPtr(gs_regs, address))
          {
@@ -1794,6 +2844,98 @@ index 37b6a4d..4f5a9cc 100644
              const uint64_t mask = 0xFFFFFFFFull << (off * 8u);
              *reg = (*reg & ~mask) | (static_cast<uint64_t>(value) << (off * 8u));
          }
+@@ -1179,22 +1216,15 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+         return true;
+     }
+ 
+-    if (address >= 0x10002000 && address <= 0x10002030)
++    if (address >= 0x10002000 && address < 0x10002040)
+     {
+-        if (address == 0x10002010)
+-        {
+-            m_ioRegisters[address] = value & ~(1u << 31);
+-            if (value & (1u << 30))
+-            {
+-                m_ioRegisters[0x10002000] = 0;
+-                m_ioRegisters[0x10002020] = 0;
+-                m_ioRegisters[0x10002030] = 0;
+-            }
+-        }
+-        else
+-        {
+-            m_ioRegisters[address] = value;
+-        }
++        // IPU registers (runtime/ps2_ipu.h): IPU_CMD starts a command, IPU_CTRL (RST, decode parameters).
++        if (address == 0x10002000)
++            m_ipu->writeCommand(value);
++        else if (address == 0x10002010)
++            m_ipu->writeControl(value);
++        else if (address == 0x10002020)
++            m_ipu->writeBitPointer(value);
+         return true;
+     }
+ 
+@@ -1311,6 +1341,23 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                 return true;
+             }
+ 
++            // IPU DMA: toIPU (ch4) feeds the IPU input lazily as it decodes; fromIPU (ch3) drains its output.
++            if (channelBase == 0x1000B000u || channelBase == 0x1000B400u)
++            {
++                {
++                    static int s_ipuDmaLog = 0; // RAIDOU-DEBUG
++                    if (s_ipuDmaLog++ < 8)
++                        std::fprintf(stderr, "[ipu-dma] %s madr=0x%08X qwc=0x%X chcr=0x%08X tadr=0x%08X\n",
++                                     channelBase == 0x1000B000u ? "fromIPU" : "toIPU", madr, qwc, value,
++                                     m_ioRegisters[channelBase + 0x30]);
++                }
++                if (channelBase == 0x1000B000u)
++                    m_ipu->startFromIpu();
++                else
++                    m_ipu->startToIpu();
++                return true;
++            }
++
+             if ((channelBase == 0x1000A000u || channelBase == 0x10009000u || channelBase == 0x10008000u) && (m_gsVRAM || channelBase == 0x10008000u))
+             {
+                 auto enqueueTransfer = [&](uint32_t srcAddr, uint32_t qwCount)
+@@ -2317,26 +2364,25 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+         return 0u;
+     }
+ 
+-    if (address >= 0x10002000 && address <= 0x10002030)
++    if (address >= 0x10002000 && address < 0x10002040)
+     {
+-        uint32_t val = 0;
+         switch (address)
+         {
+         case 0x10002000:
+-            val = m_ioRegisters[address];
+-            break;
++            return m_ipu->readCommandData();
++        case 0x10002004:
++            return m_ipu->readCommandHigh();
+         case 0x10002010:
+-            val = m_ioRegisters[address] & ~(1u << 31);
+-            break;
++            return m_ipu->readControl();
+         case 0x10002020:
++            return m_ipu->readBitPointer();
+         case 0x10002030:
+-            val = m_ioRegisters[address];
+-            break;
++            return m_ipu->readTopData();
++        case 0x10002034:
++            return m_ipu->readTopHigh();
+         default:
+-            val = 0;
+-            break;
++            return 0u;
+         }
+-        return val;
+     }
+ 
+     if (address == 0x10003020u) // GIF_STAT
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
 index 45cb9d2..1128003 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
