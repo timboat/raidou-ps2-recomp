@@ -215,14 +215,22 @@ which looks like a VIF parse desync.
 
 ## What's missing to be playable (next steps)
 
-1. **Opening event rendering:** garbled dialogue text and black event backgrounds (likely a texture format the
-   title screens did not use, e.g. 4-bit CLUT fonts / TMX images); then on to the field.
-   Diagnosed with `PS2X_PRIMDUMP=1` (dumps the first textured primitives of each type/format after 5M primitives,
-   with the VRAM bytes each changed): the text glyphs (trifans, PSMT4) and 3D triangles (PSMT8, fog) all arrive
-   with the three vertices at the screen centre (GS 2048,2048 with offset 1792,1936) and STQ near FLT_MAX, so they
-   draw nothing; sprites (the event background image) are fine. The vertex data VU1 builds is wrong: check the
-   VU1 program for these packets (VIF unpack inputs, then the maths) next.
-   **VU1 speed:** the 3D scene runs at ~12 vblanks/s (VU1 interpreter 88%).
+1. **Opening event: text and 3D now render** (fixed 2026-11-24; X advances the dialogue: "Elderly voice: As the
+   sun shines above, it casts shadows ..."). Three bugs:
+   - **VF0 per thread:** `R5900Context()` zeroed VU0 VF0, and only the main context set it to (0,0,0,1). Game
+     threads (the camera code runs on EE thread 9) computed `vmulax.w ACC, vf0, ...` / `vrsqrt Q, vf0w, ...` with
+     0, so the look-at (0x364D88) and every view matrix (0x3B2E60...) came out zero, collapsing every 3D vertex and
+     text glyph to the screen centre with STQ = FLT_MAX. VF0 is now set in the constructor.
+   - **sceGsExecLoadImage DBP units:** the HLE scaled libgraph's DBP (already in 256-byte blocks) by 8, so the font
+     sheet (0x3D52) and its palettes (0x3F52...) went elsewhere; the font palette read back as zeros. Also for
+     sceGsExecStoreImage's SBP.
+   - **Reversed sprites:** glyph sprites come with the first vertex bottom-right. DrawSprite normalised the
+     rectangle but not the texture coordinates, so every glyph was flipped; U/V now swap with X/Y.
+   How it was found: `PS2X_PRIMDUMP=1` (primitive dumps, palette/texture images `primtex_*.ppm`, and capture of the
+   next VU1 runs `vu1cap_*` with VU memory before/after when a collapsed triangle appears), `[vif1] MSCAL` entry /
+   ITOP counts, `[gs-xfer]` / `[gs-clut]` / `[gs-watch]` / `[gs-loadimage]` logs, and an EE RAM dump.
+   **Still to look at:** a garbled strip along the bottom of the dialogue box; the 3D scenes run at ~12 vblanks/s
+   (VU1 interpreter ~90%).
 2. **Speed: now full speed in the title movie and menu** (60 vblanks/s, the movie at its 30 pictures/s, the EE idle
    ~20%, movie audio gap-free). How it got there, measured with the RAIDOU-DEBUG `[vblank-rate]` / `[prof]` /
    `[ipu-prof]` lines (stderr, every 5 s / 2 s; `PS2X_PROFILE=1` adds `[ee-threads]`, `[ee-entries]` and
