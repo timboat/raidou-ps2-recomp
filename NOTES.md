@@ -209,7 +209,21 @@ which looks like a VIF parse desync.
 
 1. **New game -> field/battle:** pick NEW GAME, check each screen renders (VU1 microprograms, textures) and fix
    the next stops. The memory card load screen needs a check too.
-2. **Movie speed:** profile the IPS path (IDEC, fromIPU, the player's CSC/upload, GS) to reach 30 pictures/s; that
-   also removes the movie audio gaps.
+2. **Speed (the whole game runs slow, not just movies).** Measured with the RAIDOU-DEBUG `[vblank-rate]`, `[prof]`
+   and `[ipu-prof]` lines (every 5 s / 2 s in the stderr log):
+   - Vblanks fire when the EE has executed 1/60 s of cycles *and* that real time has passed. The host only reaches
+     ~150 Mcycles/s of a real EE's 295, so the game got ~30 vblanks/s: the movie ran at 15 pictures/s instead of
+     30 and its audio stream ran dry.
+   - The EE thread was 100% busy: software GS drawing 45% (sprites 28, triangles 16; uploads <1), IPU 7%, VU1 0.4%,
+     the rest game code, mostly the main thread's lowest-priority wait loop at 0x1D3BD0 (spinning is how emulated
+     time passes under cycle pacing).
+   - Done: large sprites/triangles are split into row bands over a small worker pool (gs_cpu_backend.cpp,
+     `PS2X_GS_THREADS`, default 3, sleeping workers; texture-feeds-target draws stay single-threaded; per-thread
+     texture page caches). GS 45% -> 23%; ~42 vblanks/s and ~21 movie pictures/s (less when the PC is busy).
+   - Tried: real-time pacing (`PS2X_HOST_PACED=1`: deadlines fire on host time, EE cycles catch up). 60 vblanks/s,
+     but the movie fell to 10 pictures/s (60 redraws/s starve the decoder) and once the lowest-priority main thread
+     starved during boot. Off by default; revisit once drawing is cheap.
+   - Next: a faster rasterizer (per-primitive state decode instead of per pixel in WritePixel, CT32 fast paths), or
+     cheaper game-code execution; the target is 60 vblanks/s under cycle pacing.
 3. **Performance:** software GS + VU1 interpreter; a GPU GS path later. Reverb for the SPU2 mix.
 4. **Clean-up:** the `RAIDOU-DEBUG` logging in the patch and override (rate-limited).

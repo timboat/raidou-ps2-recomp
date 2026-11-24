@@ -2134,6 +2134,22 @@ index 4b9242c..15be6fd 100644
  
      std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::ContinueToTarget)};
      std::atomic<bool> m_missingFunctionReported{false};
+diff --git a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
+index f247ff9..3cadcce 100644
+--- a/ps2xRuntime/include/runtime/ee_scheduler.h
++++ b/ps2xRuntime/include/runtime/ee_scheduler.h
+@@ -449,6 +449,11 @@ private:
+     uint32_t m_gsVSyncCallbackSp = 0;
+     std::unordered_map<uint64_t, uint32_t> m_invocationStackTops;
+     std::atomic<uint64_t> m_nextDeadlineCycle{0};
++    // Real-time pacing: timed events (vblank, ...) fire when their host deadline passes even if the EE has not
++    // executed that many cycles yet; the EE clock then catches up. Opt-in with PS2X_HOST_PACED=1.
++    std::atomic<int64_t> m_nextHostDeadlineNs{0};
++    bool m_hostPaced = false;
++    uint32_t m_hostCheckCounter = 0u;
+ 
+     mutable std::mutex m_snapshotMutex;
+     EeKernelSnapshot m_snapshot;
 diff --git a/ps2xRuntime/include/runtime/ps2_ipu.h b/ps2xRuntime/include/runtime/ps2_ipu.h
 new file mode 100644
 index 0000000..883b8d8
@@ -2277,18 +2293,33 @@ index ea86a9c..4785184 100644
      // Registers
      GSRegisters gs_regs;
 diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
-index c5e31c4..d419f5a 100644
+index c5e31c4..fbf69d2 100644
 --- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
-@@ -3,6 +3,7 @@
+@@ -3,6 +3,11 @@
  #include "ps2_log.h"
  #include "ps2_runtime_macros.h"
  
++#include <cstdlib>
++#include <atomic>
++#include <chrono>
++extern std::atomic<long long> g_raidouProfNs[8]; // RAIDOU-DEBUG: 0 GS packets, 1 VU1, 2 EE idle wait, 3 spare
 +#include <cstdio>
  #include <algorithm>
  #include <cassert>
  #include <cstring>
-@@ -286,6 +287,12 @@ void EeScheduler::run()
+@@ -75,6 +80,10 @@ namespace
+ EeScheduler::EeScheduler(PS2Runtime &runtime)
+     : m_runtime(runtime)
+ {
++    // Off by default: Raidou's movie runs at 21 pictures/s cycle-paced but 10 host-paced (60 redraws/s starve the
++    // decoder on the software GS), and host pacing starved the lowest-priority main thread once during boot.
++    const char *hostPaced = std::getenv("PS2X_HOST_PACED");
++    m_hostPaced = hostPaced && hostPaced[0] == '1';
+ }
+ 
+ EeScheduler::~EeScheduler()
+@@ -286,6 +295,12 @@ void EeScheduler::run()
              continue;
          }
          PS2Runtime::RecompiledFunction function = m_runtime.lookupFunction(context.pc);
@@ -2301,7 +2332,25 @@ index c5e31c4..d419f5a 100644
  
          if (checkpointDue(kGuestDispatchCycles))
          {
-@@ -654,10 +661,25 @@ void EeScheduler::sleepCurrent()
+@@ -371,6 +386,17 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+         return true;
+     }
+ 
++    if (m_hostPaced && (++m_hostCheckCounter & 63u) == 0u)
++    {
++        const int64_t hostDeadline = m_nextHostDeadlineNs.load(std::memory_order_acquire);
++        if (hostDeadline != 0 &&
++            std::chrono::steady_clock::now().time_since_epoch().count() >= hostDeadline)
++        {
++            m_checkpointPending.store(true, std::memory_order_release);
++            return true;
++        }
++    }
++
+     if (m_eeCycle < m_sliceEndCycle)
+     {
+         return false;
+@@ -654,10 +680,25 @@ void EeScheduler::sleepCurrent()
  int EeScheduler::wakeupThread(int id, bool interruptSafe)
  {
      assertExecutor();
@@ -2328,7 +2377,7 @@ index c5e31c4..d419f5a 100644
      GuestThread *target = thread(id);
      if (!target)
      {
-@@ -1207,6 +1229,7 @@ int EeScheduler::addIrqHandler(bool dmac,
+@@ -1207,6 +1248,7 @@ int EeScheduler::addIrqHandler(bool dmac,
                                    sp,
                                    true,
                                    append ? ++tail : --head});
@@ -2336,7 +2385,7 @@ index c5e31c4..d419f5a 100644
      return id;
  }
  
-@@ -1239,7 +1262,8 @@ int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
+@@ -1239,7 +1281,8 @@ int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
      assertExecutor();
      if (cause < 32u)
      {
@@ -2346,7 +2395,7 @@ index c5e31c4..d419f5a 100644
          if (enabled)
          {
              mask |= 1u << cause;
-@@ -1273,6 +1297,13 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
+@@ -1273,6 +1316,13 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
      }
      std::sort(matching.begin(), matching.end(), [](const EeIrqHandler &left, const EeIrqHandler &right)
                { return left.order < right.order; });
@@ -2360,12 +2409,96 @@ index c5e31c4..d419f5a 100644
      for (const EeIrqHandler &handler : matching)
      {
          GuestInvocation invocation{};
+@@ -1775,6 +1825,29 @@ void EeScheduler::processPendingEvents()
+ 
+ void EeScheduler::processDueDeadlines()
+ {
++    if (m_hostPaced)
++    {
++        // Events whose real-time deadline has passed fire now: the EE clock catches up to them (the recompiled code
++        // runs slower than a real EE in cycle terms, which halved the vblank rate).
++        uint64_t catchUpTo = 0u;
++        {
++            std::lock_guard lock(m_eventMutex);
++            const auto now = std::chrono::steady_clock::now();
++            for (const ScheduledEvent &item : m_deadlines)
++                if (item.hostDeadline <= now && item.deadlineCycle > m_eeCycle)
++                    catchUpTo = std::max(catchUpTo, item.deadlineCycle);
++        }
++        if (catchUpTo > m_eeCycle)
++        {
++            uint64_t remaining = catchUpTo - m_eeCycle;
++            while (remaining > 0u)
++            {
++                const uint32_t step = static_cast<uint32_t>(std::min<uint64_t>(remaining, 1u << 24));
++                accountCycles(step);
++                remaining -= step;
++            }
++        }
++    }
+     for (;;)
+     {
+         std::vector<ScheduledEvent> due;
+@@ -1868,6 +1941,25 @@ void EeScheduler::processEvent(const EeEvent &event)
+         break;
+     case EeEventType::VBlankStart:
+         ++m_vsyncTick;
++        {
++            static auto s_window = std::chrono::steady_clock::now(); // RAIDOU-DEBUG: vblank rate vs real time
++            static uint64_t s_tickAtWindow = 0u;
++            static uint64_t s_cycleAtWindow = 0u;
++            const auto now = std::chrono::steady_clock::now();
++            const double seconds = std::chrono::duration<double>(now - s_window).count();
++            if (seconds >= 5.0)
++            {
++                std::fprintf(stderr, "[vblank-rate] %.1f vblanks/s, EE %.1f Mcycles/s (real PS2: 60, 294.9)\n",
++                             (m_vsyncTick - s_tickAtWindow) / seconds, (m_eeCycle - s_cycleAtWindow) / seconds / 1e6);
++                auto pct = [&](int b) { return 100.0 * g_raidouProfNs[b].exchange(0) / 1e9 / seconds; };
++                const double gsAll = pct(0), vu1 = pct(1), idle = pct(2), upload = pct(3), sprite = pct(4), tri = pct(5), lockWait = pct(6);
++                std::fprintf(stderr, "[prof] GS packets %.1f%% (upload %.1f, sprites %.1f, triangles %.1f, lock wait %.1f), VU1 %.1f%%, EE idle %.1f%%\n",
++                             gsAll, upload, sprite, tri, lockWait, vu1, idle);
++                s_window = now;
++                s_tickAtWindow = m_vsyncTick;
++                s_cycleAtWindow = m_eeCycle;
++            }
++        }
+         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
+         if ((m_vsyncTick & 1u) != 0u)
+         {
+@@ -2036,9 +2128,11 @@ void EeScheduler::waitForEvent()
+         }
+     }
+ 
++    const auto waitStart = std::chrono::steady_clock::now(); // RAIDOU-DEBUG
+     const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
+                                                { return !m_events.empty() ||
+                                                         m_stopRequested.load(std::memory_order_acquire); });
++    g_raidouProfNs[2] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count();
+     if (!signaled)
+     {
+         const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;
+@@ -2071,8 +2165,15 @@ void EeScheduler::updateNextDeadline()
+     if (m_deadlines.empty())
+     {
+         m_nextDeadlineCycle.store(0u, std::memory_order_release);
++        m_nextHostDeadlineNs.store(0, std::memory_order_release);
+         return;
+     }
++    {
++        auto earliest = m_deadlines.front().hostDeadline;
++        for (const ScheduledEvent &item : m_deadlines)
++            earliest = std::min(earliest, item.hostDeadline);
++        m_nextHostDeadlineNs.store(earliest.time_since_epoch().count(), std::memory_order_release);
++    }
+     const auto it = std::min_element(m_deadlines.begin(), m_deadlines.end(),
+                                      [](const ScheduledEvent &left, const ScheduledEvent &right)
+                                      {
 diff --git a/ps2xRuntime/src/lib/Kernel/IpuDevice.cpp b/ps2xRuntime/src/lib/Kernel/IpuDevice.cpp
 new file mode 100644
-index 0000000..59e30f2
+index 0000000..da2146e
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/Kernel/IpuDevice.cpp
-@@ -0,0 +1,908 @@
+@@ -0,0 +1,947 @@
 +// PS2 IPU device: see include/runtime/ps2_ipu.h. MPEG-2 intra decoding follows ISO/IEC 13818-2 (VLC tables B.1,
 +// B.12-B.15, intra dequantisation with mismatch control, 8x8 IDCT) and the IPU command set from Sony's EE manual.
 +
@@ -2373,6 +2506,8 @@ index 0000000..59e30f2
 +#include "runtime/ps2_memory.h"
 +
 +#include <cmath>
++#include <atomic>
++#include <chrono>
 +#include <cstdio>
 +#include <cstring>
 +#include <string>
@@ -2909,10 +3044,47 @@ index 0000000..59e30f2
 +    execute();
 +}
 +
++std::atomic<long long> g_raidouProfNs[8] = {}; // RAIDOU-DEBUG
++
++namespace // RAIDOU-DEBUG: IPU wall-time profile
++{
++    struct IpuProfile
++    {
++        std::chrono::steady_clock::time_point windowStart = std::chrono::steady_clock::now();
++        double busySeconds = 0.0;
++        uint32_t idecAtWindowStart = 0u;
++        uint32_t calls = 0u;
++    };
++    IpuProfile g_ipuProfile;
++}
++
 +void Ps2Ipu::execute()
 +{
 +    if (!m_busy)
 +        return;
++    struct ProfileScope
++    {
++        Ps2Ipu &ipu;
++        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
++        ~ProfileScope()
++        {
++            const auto now = std::chrono::steady_clock::now();
++            g_ipuProfile.busySeconds += std::chrono::duration<double>(now - start).count();
++            ++g_ipuProfile.calls;
++            const double window = std::chrono::duration<double>(now - g_ipuProfile.windowStart).count();
++            if (window >= 2.0)
++            {
++                const uint32_t done = ipu.m_idecDone - g_ipuProfile.idecAtWindowStart;
++                std::fprintf(stderr, "[ipu-prof] %.1f pictures/s, IPU busy %.1f%% (%.2f ms per picture), %u execute calls\n",
++                             done / window, 100.0 * g_ipuProfile.busySeconds / window,
++                             done ? 1000.0 * g_ipuProfile.busySeconds / done : 0.0, g_ipuProfile.calls);
++                g_ipuProfile.windowStart = now;
++                g_ipuProfile.busySeconds = 0.0;
++                g_ipuProfile.idecAtWindowStart = ipu.m_idecDone;
++                g_ipuProfile.calls = 0u;
++            }
++        }
++    } profileScope{*this};
 +    const uint32_t command = m_cmd >> 28;
 +    const uint32_t fb = m_cmd & 0x3Fu;
 +    const uint64_t start = m_bit;
@@ -3769,11 +3941,329 @@ index 9614016..6da59d1 100644
          uint32_t heapLimit = kDefaultGuestHeapEnd;
  
          if (heapSize != 0u && heapSize != 0xFFFFFFFFu)
+diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+index f0ad507..0d291d5 100644
+--- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
++++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
+@@ -7,6 +7,12 @@
+ #include "runtime/gs/ps2_gs_memory.h"
+ #include "ps2_log.h"
+ #include <atomic>
++#include <cstdlib>
++#include <vector>
++#include <thread>
++#include <mutex>
++#include <functional>
++#include <condition_variable>
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
+@@ -14,9 +20,168 @@
+ #include <fstream>
+ #include <iostream>
+ #include <stdexcept>
++#include <atomic>
++#include <chrono>
++extern std::atomic<long long> g_raidouProfNs[8]; // RAIDOU-DEBUG
++namespace
++{
++    struct RaidouGsProf
++    {
++        int bucket;
++        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
++        ~RaidouGsProf() { g_raidouProfNs[bucket] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count(); }
++    };
++}
+ 
+ using namespace GSInternal;
+ 
++// Row-band worker pool for large primitives (sprites, triangles). Each pixel of a primitive belongs to exactly one band,
++// so per-pixel read-modify-write (blend, Z, masks) stays exact; primitives whose texture overlaps their own
++// framebuffer run on one thread. Workers sleep on a condition variable between draws (no spinning).
++// PS2X_GS_THREADS = number of extra worker threads (default 3, 0 = single-threaded).
++namespace
++{
++    std::atomic<uint32_t> g_gsTexCacheGeneration{1u};
++
++    class GsRowPool
++    {
++    public:
++        static GsRowPool &instance()
++        {
++            static GsRowPool pool;
++            return pool;
++        }
++
++        int workers() const { return static_cast<int>(m_threads.size()); }
++
++        // Runs fn(firstRow, lastRow) over [y0, y1] split into bands; returns when all bands are done.
++        void run(int y0, int y1, const std::function<void(int, int)> &fn)
++        {
++            const int rows = y1 - y0 + 1;
++            const int bands = std::min(workers() + 1, std::max(1, rows / 8));
++            if (bands <= 1)
++            {
++                fn(y0, y1);
++                return;
++            }
++            {
++                std::lock_guard<std::mutex> lock(m_mutex);
++                m_fn = &fn;
++                m_y0 = y0;
++                m_rows = rows;
++                m_bands = bands;
++                m_nextBand.store(0, std::memory_order_relaxed);
++                m_remaining = bands;
++                ++m_job;
++            }
++            m_wake.notify_all();
++            workBands();
++            std::unique_lock<std::mutex> lock(m_mutex);
++            m_done.wait(lock, [this] { return m_remaining == 0; });
++            m_fn = nullptr;
++        }
++
++    private:
++        GsRowPool()
++        {
++            int count = 3;
++            if (const char *setting = std::getenv("PS2X_GS_THREADS"))
++                count = std::clamp(std::atoi(setting), 0, 15);
++            for (int i = 0; i < count; ++i)
++                m_threads.emplace_back([this] { workerLoop(); });
++        }
++
++        ~GsRowPool()
++        {
++            {
++                std::lock_guard<std::mutex> lock(m_mutex);
++                m_stop = true;
++                ++m_job;
++            }
++            m_wake.notify_all();
++            for (std::thread &thread : m_threads)
++                if (thread.joinable())
++                    thread.join();
++        }
++
++        void workBands()
++        {
++            for (;;)
++            {
++                const int band = m_nextBand.fetch_add(1, std::memory_order_relaxed);
++                if (band >= m_bands)
++                    return;
++                const int first = m_y0 + (m_rows * band) / m_bands;
++                const int last = m_y0 + (m_rows * (band + 1)) / m_bands - 1;
++                if (first <= last)
++                    (*m_fn)(first, last);
++                std::lock_guard<std::mutex> lock(m_mutex);
++                if (--m_remaining == 0)
++                    m_done.notify_all();
++            }
++        }
++
++        void workerLoop()
++        {
++            uint64_t seen = 0u;
++            for (;;)
++            {
++                {
++                    std::unique_lock<std::mutex> lock(m_mutex);
++                    m_wake.wait(lock, [&] { return m_job != seen; });
++                    seen = m_job;
++                    if (m_stop)
++                        return;
++                    if (!m_fn)
++                        continue;
++                }
++                workBands();
++            }
++        }
++
++        std::vector<std::thread> m_threads;
++        std::mutex m_mutex;
++        std::condition_variable m_wake;
++        std::condition_variable m_done;
++        const std::function<void(int, int)> *m_fn = nullptr;
++        int m_y0 = 0;
++        int m_rows = 0;
++        int m_bands = 0;
++        std::atomic<int> m_nextBand{0};
++        int m_remaining = 0;
++        uint64_t m_job = 0u;
++        bool m_stop = false;
++    };
++
++    // True when the primitive may read texels it also writes (render-to-texture feedback): run it on one thread.
++    bool textureOverlapsTarget(const GSDrawState &state)
++    {
++        if (!state.prim.tme)
++            return false;
++        const auto &ctx = state.context;
++        const uint64_t frameStart = static_cast<uint64_t>(GSInternal::framePageBaseToBlock(ctx.frame.fbp)) * 256u;
++        const uint64_t frameEnd = frameStart + static_cast<uint64_t>(std::max<uint32_t>(ctx.frame.fbw, 1u)) * 64u * 4u *
++                                                   static_cast<uint64_t>(std::max(ctx.scissor.y1 + 1, 1));
++        const uint64_t texStart = static_cast<uint64_t>(ctx.tex0.tbp0) * 256u;
++        const uint64_t texEnd = texStart + static_cast<uint64_t>(std::max<uint32_t>(ctx.tex0.tbw, 1u)) * 64u * 4u *
++                                               (1ull << std::min<uint32_t>(ctx.tex0.th, 11u));
++        return texStart < frameEnd && frameStart < texEnd;
++    }
++
++    void runRows(const GSDrawState &state, int y0, int y1, int width, const std::function<void(int, int)> &fn)
++    {
++        if (y1 < y0)
++            return;
++        const int64_t area = static_cast<int64_t>(y1 - y0 + 1) * std::max(width, 1);
++        if (area < 8192 || GsRowPool::instance().workers() == 0 || textureOverlapsTarget(state))
++        {
++            fn(y0, y1);
++            return;
++        }
++        GsRowPool::instance().run(y0, y1, fn);
++    }
++}
++
+ namespace
+ {
+     float fabsQ(float q)
+@@ -535,6 +700,7 @@ void GSCpuBackend::ResetUnlocked()
+     m_clut.fill(0u);
+     m_clutCbp.fill(0u);
+     m_texturePageCache.Invalidate();
++    g_gsTexCacheGeneration.fetch_add(1u, std::memory_order_acq_rel);
+     m_transfer = {};
+     m_transfer.direction = 3u;
+     m_transferState = {};
+@@ -645,6 +811,7 @@ void GSCpuBackend::TextureFlush()
+ {
+     std::lock_guard<std::mutex> lock(m_mutex);
+     m_texturePageCache.Invalidate();
++    g_gsTexCacheGeneration.fetch_add(1u, std::memory_order_acq_rel);
+ }
+ 
+ void GSCpuBackend::Sync(GSSyncReason)
+@@ -670,7 +837,16 @@ uint32_t GSCpuBackend::ReadTextureVramUnlocked(uint32_t psm, uint32_t base, uint
+     if (!m_vram)
+         return 0u;
+ 
+-    return GSMem::ReadTexture(m_texturePageCache, m_vram, psm, base, bw, x, y);
++    // Each rasterizer thread keeps its own page cache; TEXFLUSH / reset bump the generation to invalidate them all.
++    thread_local GSMem::TexturePageCache t_cache;
++    thread_local uint32_t t_generation = 0u;
++    const uint32_t generation = g_gsTexCacheGeneration.load(std::memory_order_acquire);
++    if (t_generation != generation)
++    {
++        t_cache.Invalidate();
++        t_generation = generation;
++    }
++    return GSMem::ReadTexture(t_cache, m_vram, psm, base, bw, x, y);
+ }
+ 
+ void GSCpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
+@@ -1161,6 +1337,7 @@ uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t,
+ 
+ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+ {
++    RaidouGsProf raidouProf{4};
+     const GSDrawState &state = batch.state;
+     const GSVertex &v0 = batch.vertices[0];
+     const GSVertex &v1 = batch.vertices[1];
+@@ -1234,7 +1411,8 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+         if (spriteH < 1.0f)
+             spriteH = 1.0f;
+ 
+-        for (int y = drawY0; y <= drawY1; ++y)
++        runRows(state, drawY0, drawY1, drawX1 - drawX0 + 1, [&](int rowFirst, int rowLast) {
++        for (int y = rowFirst; y <= rowLast; ++y)
+         {
+             float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
+             float texVf = v0f + (v1f - v0f) * ty;
+@@ -1266,17 +1444,21 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+                 WritePixel(state, x, y, z1, color.r, color.g, color.b, color.a, v1.fog);
+             }
+         }
++        });
+     }
+     else
+     {
+-        for (int y = drawY0; y <= drawY1; ++y)
+-            for (int x = drawX0; x <= drawX1; ++x)
+-                WritePixel(state, x, y, z1, r, g, b, a, v1.fog);
++        runRows(state, drawY0, drawY1, drawX1 - drawX0 + 1, [&](int rowFirst, int rowLast) {
++            for (int y = rowFirst; y <= rowLast; ++y)
++                for (int x = drawX0; x <= drawX1; ++x)
++                    WritePixel(state, x, y, z1, r, g, b, a, v1.fog);
++        });
+     }
+ }
+ 
+ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+ {
++    RaidouGsProf raidouProf{5};
+     const GSDrawState &state = batch.state;
+     const GSVertex &v0 = batch.vertices[0];
+     const GSVertex &v1 = batch.vertices[1];
+@@ -1311,7 +1493,8 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+     const float invAbsDenom = 1.0f / std::fabs(denom);
+     constexpr float kEdgeEpsilon = 1.0e-4f;
+ 
+-    for (int y = minY; y <= maxY; ++y)
++    runRows(state, minY, maxY, maxX - minX + 1, [&](int rowFirst, int rowLast) {
++    for (int y = rowFirst; y <= rowLast; ++y)
+     {
+         float py = static_cast<float>(y) + 0.5f;
+         for (int x = minX; x <= maxX; ++x)
+@@ -1391,6 +1574,7 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+             WritePixel(state, x, y, static_cast<u32>(z + 0.5), r, g, b, a, fog);
+         }
+     }
++    });
+ }
+ 
+ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
+@@ -1479,6 +1663,7 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
+ 
+ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
+ {
++    RaidouGsProf raidouProf{3};
+     std::lock_guard<std::mutex> lock(m_mutex);
+     if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
+         return;
 diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
-index 9281d5f..43e2b30 100644
+index 9281d5f..6fc4bbd 100644
 --- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
 +++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
-@@ -1507,9 +1507,14 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -9,6 +9,18 @@
+ #include <cstring>
+ #include <iostream>
+ #include <sstream>
++#include <atomic>
++#include <chrono>
++extern std::atomic<long long> g_raidouProfNs[8]; // RAIDOU-DEBUG
++namespace
++{
++    struct RaidouGsProf
++    {
++        int bucket;
++        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
++        ~RaidouGsProf() { g_raidouProfNs[bucket] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count(); }
++    };
++}
+ 
+ namespace
+ {
+@@ -640,7 +652,9 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
+ 
+ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+ {
++    const auto raidouLockStart = std::chrono::steady_clock::now(); // RAIDOU-DEBUG
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    g_raidouProfNs[6] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - raidouLockStart).count();
+     if (!data || sizeBytes < 16 || !m_backend)
+         return;
+ 
+@@ -1507,9 +1521,14 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
              m_privRegs->display1 = value;
          break;
      case 0x5b:
@@ -3788,7 +4278,7 @@ index 9281d5f..43e2b30 100644
      case 0x5c:
          if (m_privRegs)
              m_privRegs->display2 = value;
-@@ -1575,6 +1580,20 @@ void GS::vertexKick(bool drawing)
+@@ -1575,6 +1594,20 @@ void GS::vertexKick(bool drawing)
  
      if (drawing && m_backend)
      {
@@ -4082,7 +4572,7 @@ index 37b6a4d..8c5f00b 100644
  
      if (address == 0x10003020u) // GIF_STAT
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index 45cb9d2..58fdf5e 100644
+index 45cb9d2..ecba386 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -26,6 +26,9 @@
@@ -4110,7 +4600,7 @@ index 45cb9d2..58fdf5e 100644
  
      constexpr uint32_t COP0_CAUSE_EXCCODE_MASK = 0x0000007Cu;
      constexpr uint32_t COP0_CAUSE_BD = 0x80000000u;
-@@ -373,6 +382,114 @@ namespace
+@@ -373,6 +382,122 @@ namespace
      }
  }
  
@@ -4176,6 +4666,14 @@ index 45cb9d2..58fdf5e 100644
 +    }
 +}
 +
++extern std::atomic<long long> g_raidouProfNs[8]; // RAIDOU-DEBUG: 0 GS packets, 1 VU1, 2 EE idle wait, 3 spare
++struct RaidouProfScope // RAIDOU-DEBUG
++{
++    int bucket;
++    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
++    ~RaidouProfScope() { g_raidouProfNs[bucket] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count(); }
++};
++
 +static void startSpu2AudioStream(ps2x::iop::IopSubsystem *source)
 +{
 +    const char *setting = std::getenv("PS2X_AUDIO");
@@ -4225,7 +4723,7 @@ index 45cb9d2..58fdf5e 100644
  static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
  {
      static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
-@@ -500,11 +617,12 @@ PS2Runtime::PS2Runtime()
+@@ -500,11 +625,12 @@ PS2Runtime::PS2Runtime()
      m_guestHeapBlocks.clear();
      m_guestHeapBase = kGuestHeapDefaultBase;
      m_guestHeapEnd = kGuestHeapDefaultBase;
@@ -4241,7 +4739,7 @@ index 45cb9d2..58fdf5e 100644
  }
  
  void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
-@@ -529,6 +647,7 @@ PS2Runtime::~PS2Runtime()
+@@ -529,6 +655,7 @@ PS2Runtime::~PS2Runtime()
      try
      {
          requestStop();
@@ -4249,7 +4747,7 @@ index 45cb9d2..58fdf5e 100644
          m_iopSubsystem.reset();
          m_iopHost.reset();
  #if defined(PLATFORM_VITA)
-@@ -605,6 +724,12 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
+@@ -605,6 +732,12 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
      m_iopSubsystem->onSifTransfer(transfer);
  }
  
@@ -4262,7 +4760,32 @@ index 45cb9d2..58fdf5e 100644
  void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
  {
      m_iopSubsystem->runEeCycles(eeCycles);
-@@ -735,6 +860,7 @@ bool PS2Runtime::initialize(const char *title)
+@@ -666,7 +799,7 @@ bool PS2Runtime::syncCoreSubsystems()
+ 
+     m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
+     m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
+-                                    { m_gs.processGIFPacket(data, size); });
++                                    { RaidouProfScope prof{0}; m_gs.processGIFPacket(data, size); });
+     m_memory.setGifArbiter(&m_gifArbiter);
+     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
+                                  {
+@@ -679,9 +812,12 @@ bool PS2Runtime::syncCoreSubsystems()
+                                          (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
+                                      m_vu1.state().tBitEnabled =
+                                          (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+-                                     m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+-                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+-                                                   m_gs, &m_memory, startPC, top, itop, 65536);
++                                     {
++                                         RaidouProfScope prof{1};
++                                         m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
++                                                       m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
++                                                       m_gs, &m_memory, startPC, top, itop, 65536);
++                                     }
+                                      cpuContext->vu0_vpu_stat =
+                                          (cpuContext->vu0_vpu_stat & ~0x0600u) |
+                                          (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+@@ -735,6 +871,7 @@ bool PS2Runtime::initialize(const char *title)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
          InitAudioDevice();
          m_audioBackend.setAudioReady(IsAudioDeviceReady());
@@ -4270,7 +4793,7 @@ index 45cb9d2..58fdf5e 100644
  #endif
          SetTargetFPS(60);
          if (m_debugUiInitCallback)
-@@ -962,7 +1088,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -962,7 +1099,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
          std::lock_guard<std::mutex> lock(m_guestHeapMutex);
          if (!m_guestHeapConfigured)
          {
@@ -4279,7 +4802,7 @@ index 45cb9d2..58fdf5e 100644
              m_guestHeapSuggestedBase = std::min(suggestedHeapBase, hardLimit);
              m_guestHeapBase = m_guestHeapSuggestedBase;
              m_guestHeapEnd = m_guestHeapSuggestedBase;
-@@ -971,9 +1097,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -971,9 +1108,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
      }
      {
          std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
@@ -4291,7 +4814,7 @@ index 45cb9d2..58fdf5e 100644
      }
  
      LoadedModule module;
-@@ -1622,13 +1747,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
+@@ -1622,13 +1758,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
      {
          normalized &= PS2_RAM_MASK;
      }
@@ -4307,7 +4830,7 @@ index 45cb9d2..58fdf5e 100644
      if (guestLimit == 0u || guestLimit > hardLimit)
      {
          return hardLimit;
-@@ -1804,6 +1929,16 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
+@@ -1804,6 +1940,16 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
      coalesceGuestHeapLocked();
  }
  
@@ -4324,7 +4847,7 @@ index 45cb9d2..58fdf5e 100644
  void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
  {
      std::lock_guard<std::mutex> lock(m_guestHeapMutex);
-@@ -2410,6 +2545,10 @@ void PS2Runtime::run()
+@@ -2410,6 +2556,10 @@ void PS2Runtime::run()
                                                 << " gp=0x" << dbgGp
                                                 << " dispfb1=0x" << gs.dispfb1
                                                 << " display1=0x" << gs.display1
@@ -4335,7 +4858,7 @@ index 45cb9d2..58fdf5e 100644
                                                 << std::dec
                                                 << " activeThreads=" << eeSnapshot.threads.size()
                                                 << " dma=" << curDma
-@@ -2417,6 +2556,19 @@ void PS2Runtime::run()
+@@ -2417,6 +2567,19 @@ void PS2Runtime::run()
                                                 << " gsw=" << curGs
                                                 << " vif=" << curVif
                                                 << std::endl);
