@@ -5776,7 +5776,7 @@ index f0ad507..04197a6 100644
      if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
          return;
 diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
-index 9281d5f..a9770d7 100644
+index 9281d5f..aa3d4d2 100644
 --- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
 +++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
 @@ -1,3 +1,13 @@
@@ -6400,15 +6400,21 @@ index 9281d5f..a9770d7 100644
          break;
      }
      case GS_REG_FINISH:
-@@ -1484,6 +1995,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1484,6 +1995,13 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
          }
          if (m_privRegs)
              m_privRegs->csr.fetch_or(0x2);
++        if (g_raidouGsSyncCount[1].load() == 0u)
++        {
++            static std::atomic<int> s_finishLogs{0}; // RAIDOU-DEBUG: first FINISH writes
++            if (s_finishLogs.fetch_add(1) < 20)
++                std::fprintf(stderr, "[gs-finish] FINISH processed\n");
++        }
 +        ++g_raidouGsSyncCount[1];
          break;
      }
      case GS_REG_LABEL:
-@@ -1507,9 +2019,14 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1507,9 +2025,14 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
              m_privRegs->display1 = value;
          break;
      case 0x5b:
@@ -6423,7 +6429,7 @@ index 9281d5f..a9770d7 100644
      case 0x5c:
          if (m_privRegs)
              m_privRegs->display2 = value;
-@@ -1575,6 +2092,20 @@ void GS::vertexKick(bool drawing)
+@@ -1575,6 +2098,20 @@ void GS::vertexKick(bool drawing)
  
      if (drawing && m_backend)
      {
@@ -6444,7 +6450,7 @@ index 9281d5f..a9770d7 100644
          GSPrimitiveBatch batch = buildDrawBatch(needed);
          updatePreferredDisplaySourceForDraw(batch);
          m_backend->Submit(batch);
-@@ -1617,24 +2148,34 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
+@@ -1617,24 +2154,34 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
  
  bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
  {
@@ -6479,7 +6485,7 @@ index 9281d5f..a9770d7 100644
      if (!backend)
          backend = std::make_unique<GSCpuBackend>();
  
-@@ -1664,12 +2205,14 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
+@@ -1664,12 +2211,14 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
  
  uint32_t GS::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
  {
@@ -6494,7 +6500,7 @@ index 9281d5f..a9770d7 100644
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      if (m_backend)
          m_backend->WriteVram(psm, base, bw, x, y, value);
-@@ -1704,6 +2247,13 @@ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
+@@ -1704,6 +2253,13 @@ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
  
  void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)
  {
@@ -6597,7 +6603,7 @@ index 89d8576..73a571c 100644
      void log(ps2x::iop::LogLevel level, std::string_view message) override;
  
 diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
-index 37b6a4d..079621b 100644
+index 37b6a4d..fecfaa8 100644
 --- a/ps2xRuntime/src/lib/ps2_memory.cpp
 +++ b/ps2xRuntime/src/lib/ps2_memory.cpp
 @@ -2,6 +2,8 @@
@@ -6609,7 +6615,7 @@ index 37b6a4d..079621b 100644
  #include <atomic>
  #include <cstring>
  #include <limits>
-@@ -99,14 +101,56 @@ namespace
+@@ -99,14 +101,57 @@ namespace
  
      constexpr uint32_t kGsCsrRegOffset = 0x1000u;
  
@@ -6630,6 +6636,7 @@ index 37b6a4d..079621b 100644
      // other threads, so a load-then-store here would race with them.
 +}
 +extern std::atomic<uint64_t> g_raidouGsSyncCount[3];
++static bool g_raidouVif1ChainSplit = false; // RAIDOU-DEBUG: last VIF1 chain stopped before END
 +namespace
 +{
 +    // RAIDOU-DEBUG (PS2X_PROFILE=1): [csr] reads / writes and GS SIGNAL / FINISH per 5 s, first CSR writes.
@@ -6666,7 +6673,7 @@ index 37b6a4d..079621b 100644
          constexpr uint32_t kW1cMask = 0x3u;
          uint64_t expected = csr.load();
          uint64_t desired;
-@@ -131,6 +175,8 @@ namespace
+@@ -131,6 +176,8 @@ namespace
      // write-one-to-clear against the current value).
      inline void writeCsrFull(std::atomic<uint64_t> &csr, uint64_t value)
      {
@@ -6675,7 +6682,7 @@ index 37b6a4d..079621b 100644
          constexpr uint64_t kW1cMask = 0x3ull;
          uint64_t expected = csr.load();
          uint64_t desired;
-@@ -242,6 +288,7 @@ PS2Memory::PS2Memory()
+@@ -242,6 +289,7 @@ PS2Memory::PS2Memory()
      : m_rdram(nullptr), m_scratchpad(nullptr), iop_ram(nullptr), m_seenGifCopy(false), m_gsVRAM(nullptr)
  {
      ps2SetScratchpadHostPtr(nullptr);
@@ -6683,7 +6690,7 @@ index 37b6a4d..079621b 100644
  }
  
  PS2Memory::~PS2Memory()
-@@ -529,7 +576,15 @@ bool PS2Memory::isScratchpad(uint32_t address) const
+@@ -529,7 +577,15 @@ bool PS2Memory::isScratchpad(uint32_t address) const
  
  uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit)
  {
@@ -6700,7 +6707,7 @@ index 37b6a4d..079621b 100644
  }
  
  const uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit) const
-@@ -746,8 +801,10 @@ uint32_t PS2Memory::read32(uint32_t address)
+@@ -746,8 +802,10 @@ uint32_t PS2Memory::read32(uint32_t address)
      {
          uint32_t off = address & 7;
          const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
@@ -6711,7 +6718,7 @@ index 37b6a4d..079621b 100644
              uint64_t val = gs_regs.csr.load();
              return (uint32_t)(val >> (off * 8));
          }
-@@ -793,8 +850,10 @@ uint64_t PS2Memory::read64(uint32_t address)
+@@ -793,8 +851,10 @@ uint64_t PS2Memory::read64(uint32_t address)
      if (isGsPrivReg(address))
      {
          const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
@@ -6722,7 +6729,7 @@ index 37b6a4d..079621b 100644
              return gs_regs.csr.load();
          }
          uint64_t *reg = gsRegPtr(gs_regs, address);
-@@ -821,6 +880,8 @@ uint64_t PS2Memory::read64(uint32_t address)
+@@ -821,6 +881,8 @@ uint64_t PS2Memory::read64(uint32_t address)
  
      // 64-bit IO read: compose from the two adjacent 32-bit IO register slots
      // to avoid any side-effects from read32 handlers.
@@ -6731,7 +6738,7 @@ index 37b6a4d..079621b 100644
      if (isIoRegister(address))
      {
          uint32_t lo = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
-@@ -845,6 +906,12 @@ __m128i PS2Memory::read128(uint32_t address)
+@@ -845,6 +907,12 @@ __m128i PS2Memory::read128(uint32_t address)
          inRange(physAddr, sizeof(__m128i), PS2_SCRATCHPAD_SIZE, "read128 scratchpad", address);
          return _mm_loadu_si128(reinterpret_cast<__m128i *>(&m_scratchpad[physAddr]));
      }
@@ -6744,7 +6751,7 @@ index 37b6a4d..079621b 100644
      if (physAddr < PS2_RAM_SIZE)
      {
          inRange(physAddr, sizeof(__m128i), PS2_RAM_SIZE, "read128 rdram", address);
-@@ -963,6 +1030,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
+@@ -963,6 +1031,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
          }
          else if (uint64_t *reg = gsRegPtr(gs_regs, address))
          {
@@ -6752,7 +6759,7 @@ index 37b6a4d..079621b 100644
              uint64_t mask = 0xFFFFFFFFULL << (off * 8);
              uint64_t newVal = (*reg & ~mask) | ((uint64_t)value << (off * 8));
              *reg = newVal;
-@@ -1022,6 +1090,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
+@@ -1022,6 +1091,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
          }
          else if (uint64_t *reg = gsRegPtr(gs_regs, address))
          {
@@ -6760,7 +6767,7 @@ index 37b6a4d..079621b 100644
              *reg = value;
          }
          return;
-@@ -1077,6 +1146,13 @@ void PS2Memory::write128(uint32_t address, __m128i value)
+@@ -1077,6 +1147,13 @@ void PS2Memory::write128(uint32_t address, __m128i value)
          processVIF0Data(fifoData, sizeof(fifoData));
          return;
      }
@@ -6774,7 +6781,7 @@ index 37b6a4d..079621b 100644
      if (!scratch && physAddr == 0x10005000u) // VIF1_FIFO
      {
          alignas(16) uint8_t fifoData[16];
-@@ -1172,6 +1248,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1172,6 +1249,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
          }
          else if (uint64_t *reg = gsRegPtr(gs_regs, address))
          {
@@ -6782,7 +6789,7 @@ index 37b6a4d..079621b 100644
              const uint64_t mask = 0xFFFFFFFFull << (off * 8u);
              *reg = (*reg & ~mask) | (static_cast<uint64_t>(value) << (off * 8u));
          }
-@@ -1179,22 +1256,15 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1179,22 +1257,15 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
          return true;
      }
  
@@ -6813,7 +6820,7 @@ index 37b6a4d..079621b 100644
          return true;
      }
  
-@@ -1311,6 +1381,23 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1311,6 +1382,23 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                  return true;
              }
  
@@ -6837,7 +6844,37 @@ index 37b6a4d..079621b 100644
              if ((channelBase == 0x1000A000u || channelBase == 0x10009000u || channelBase == 0x10008000u) && (m_gsVRAM || channelBase == 0x10008000u))
              {
                  auto enqueueTransfer = [&](uint32_t srcAddr, uint32_t qwCount)
-@@ -2306,6 +2393,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -1344,7 +1432,11 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                     uint32_t asr1 = m_ioRegisters[channelBase + 0x50];
+                     uint32_t asp = (chcr >> 4) & 0x3u;
+                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
+-                    const int kMaxChainTags = 4096;
++                    // RAIDOU: was 4096. Raidou's event scenes send VIF1 chains of 4096+ REF tags (815 KB); the walker
++                    // stopped mid-chain, CHCR showed a REF tag instead of END, and the game took its "chain stopped on a
++                    // tag interrupt" path and waited for a FINISH forever (black screen after the name entry). Still a
++                    // guard against looping chains.
++                    const int kMaxChainTags = 1 << 20;
+                     std::vector<uint8_t> chainBuf;
+ 
+                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
+@@ -1521,6 +1613,16 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+                             break;
+                     }
+ 
++                    {
++                        // RAIDOU-DEBUG: VIF1 chains that stop before an END tag (tag IRQ + TIE) and their restarts.
++                        static std::atomic<int> s_chainLogs{0};
++                        const uint32_t stopId = (lastTagUpper >> 12) & 0x7u;
++                        if (channelBase == 0x10009000u && (stopId != 7u || g_raidouVif1ChainSplit) && s_chainLogs.fetch_add(1) < 60)
++                            std::fprintf(stderr, "[dma-chain] VIF1 start tadr=0x%08X stop id=%u irq=%u tie=%u next tadr=0x%08X tags=%d bytes=%zu\n",
++                                         m_ioRegisters[channelBase + 0x30], stopId, (lastTagUpper >> 15) & 1u, tieEnabled ? 1u : 0u,
++                                         tagAddr, tagsProcessed, chainBuf.size());
++                        g_raidouVif1ChainSplit = channelBase == 0x10009000u ? stopId != 7u : g_raidouVif1ChainSplit;
++                    }
+                     m_ioRegisters[channelBase + 0x30] = tagAddr;
+                     m_ioRegisters[channelBase + 0x40] = asr0;
+                     m_ioRegisters[channelBase + 0x50] = asr1;
+@@ -2306,6 +2408,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
          // path above; kept correct for direct callers.
          const uint32_t off = address & 7u;
          const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
@@ -6845,7 +6882,7 @@ index 37b6a4d..079621b 100644
          if (regOff == kGsCsrRegOffset)
          {
              return static_cast<uint32_t>((gs_regs.csr.load() >> (off * 8u)) & 0xFFFFFFFFull);
-@@ -2317,26 +2405,25 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2317,26 +2420,25 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
          return 0u;
      }
  
