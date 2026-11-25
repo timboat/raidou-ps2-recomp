@@ -4293,7 +4293,7 @@ index b1bb6d8..de2c132 100644
          regs.smode2 = env.smode2;
          regs.dispfb1 = env.dispfb;
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
-index dc975ed..b553660 100644
+index dc975ed..9bc9d9b 100644
 --- a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
 @@ -10,6 +10,10 @@
@@ -4335,7 +4335,7 @@ index dc975ed..b553660 100644
              for (uint32_t i = 0; i < size; ++i)
              {
                  const uint8_t *src = getConstMemPtr(rdram, srcAddr + i);
-@@ -48,7 +63,34 @@ namespace ps2_stubs
+@@ -48,7 +63,44 @@ namespace ps2_stubs
              }
          }
  
@@ -4361,17 +4361,27 @@ index dc975ed..b553660 100644
 +
 +        const bool delivered = runtime->sendIopSifCommand(rdram, ctx, cid, packet, packetSize);
 +        static int logCount = 0;
-+        if (logCount < 16)
++        static int userLogCount = 0; // RAIDOU-DEBUG: user command payloads (the sound driver's requests)
++        if (logCount < 16 || (cid < 0x80000000u && userLogCount < 400))
 +        {
 +            ++logCount;
-+            std::fprintf(stderr, "[sceSifSendCmd] EE->IOP cid=0x%08X psize=0x%X extra=0x%X->0x%X %s\n", cid, packetSize,
++            if (cid < 0x80000000u)
++                ++userLogCount;
++            std::fprintf(stderr, "[sceSifSendCmd] EE->IOP cid=0x%08X psize=0x%X extra=0x%X->0x%X %s data", cid, packetSize,
 +                         size, dstAddr, delivered ? "delivered" : "no IOP handler");
++            for (uint32_t i = 12u; i < packetSize && i < 64u; i += 4u)
++            {
++                uint32_t word = 0;
++                std::memcpy(&word, packet + i, 4);
++                std::fprintf(stderr, " %08X", word);
++            }
++            std::fprintf(stderr, "\n");
 +        }
 +        setReturnS32(ctx, 1); // a DMA id; the transfer is complete at once
      }
  
      namespace
-@@ -235,6 +277,18 @@ namespace ps2_stubs
+@@ -235,6 +287,18 @@ namespace ps2_stubs
          if (!rdram || !runtime || !packet || packetSize < 16u || packetSize > 112u)
              return false;
  
@@ -4390,7 +4400,7 @@ index dc975ed..b553660 100644
          SifCmdHandler registered{};
          {
              std::lock_guard<std::mutex> lock(g_sifCmdStateMutex);
-@@ -335,7 +389,10 @@ namespace ps2_stubs
+@@ -335,7 +399,10 @@ namespace ps2_stubs
  
      void sceSifExecRequest(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
      {
@@ -4401,7 +4411,7 @@ index dc975ed..b553660 100644
      }
  
      void sceSifExitCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
-@@ -377,7 +434,7 @@ namespace ps2_stubs
+@@ -377,7 +444,7 @@ namespace ps2_stubs
  
      void sceSifGetNextRequest(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
      {
@@ -4410,7 +4420,7 @@ index dc975ed..b553660 100644
      }
  
      void sceSifGetOtherData(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
-@@ -628,6 +685,12 @@ namespace ps2_stubs
+@@ -628,6 +695,12 @@ namespace ps2_stubs
  
      void sceSifSetDma(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
      {
@@ -4423,7 +4433,7 @@ index dc975ed..b553660 100644
          const uint32_t dmatAddr = getRegU32(ctx, 4);
          const uint32_t count = getRegU32(ctx, 5);
  
-@@ -750,7 +813,11 @@ namespace ps2_stubs
+@@ -750,7 +823,11 @@ namespace ps2_stubs
              return;
          }
  

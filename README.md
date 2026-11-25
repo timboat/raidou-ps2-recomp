@@ -23,7 +23,11 @@ menus, movies and 2D at the full 60.
 | Start / Select | Enter / Right Shift |
 | L3 / R3 | Left Ctrl / Right Ctrl |
 
-A game pad also works (Xbox layout: A = Cross, B = Circle, X = Square, Y = Triangle).
+A game pad also works (Xbox layout: A = Cross, B = Circle, X = Square, Y = Triangle). F11 toggles fullscreen;
+the window can be resized (the picture stays 4:3).
+
+Known issues: see "What's missing" in [NOTES.md](NOTES.md) (in-game music, a garbled strip in the dialogue box,
+3D below full speed).
 
 ## Layout
 

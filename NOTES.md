@@ -317,6 +317,14 @@ which looks like a VIF parse desync.
     behind real time while 3D runs below 60 (the ~28 ms rings would starve). Debug: `[spu2-voices]` now shows irqa
     and each voice's block peak, `[iop-timer]` hard timer calls per 5 s, `PS2X_DUMP_LOAD=<name>` (override hook; it
     did not catch the .at3 data, the hooked call is only the request).
+    - The EE -> IOP sound commands (SIF user cmd 0; `[sceSifSendCmd] ... data` logs the first 400 with payload):
+      byte 3 of word 0 = size (0x20/0x30) | group, byte 2 = opcode, word 1 = sequence number. Seen: `30 A0` load MIDI
+      `/sound/MIDInnnn.SMG`; `30 20 0159.. 7F` play MIDI 0x159 (the opening event's music is MIDI: a sustained
+      detuned voice pair on core0 v22/v23 at 0x4E800 - probably right, just quiet); `22 50 0159` stop MIDI;
+      `20 90 id .. vol` play a sound effect; `21 2F` start stream 0x2F (title, plays), `21 00` stop stream;
+      `21 B0 011CBC00 .. 3F007F` start stream 0xB0 at battle start (battle01.at3) - this one never plays. The
+      IOP side (SDFSDMAN) uses sifcmd SendCmd/CallRpc and sdfiopfl (EE file-read RPC), not sceSifGetOtherData.
+      Next: trace SDFSDMAN's handler for `21 xx` (irxdis in the scratchpad) and compare the title vs battle paths.
 
 ## What's missing to be playable (next steps)
 
