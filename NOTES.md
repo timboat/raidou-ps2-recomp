@@ -325,6 +325,11 @@ which looks like a VIF parse desync.
       `21 B0 011CBC00 .. 3F007F` start stream 0xB0 at battle start (battle01.at3) - this one never plays. The
       IOP side (SDFSDMAN) uses sifcmd SendCmd/CallRpc and sdfiopfl (EE file-read RPC), not sceSifGetOtherData.
       Next: trace SDFSDMAN's handler for `21 xx` (irxdis in the scratchpad) and compare the title vs battle paths.
+    - But SDFSDMAN imports no libsd transfer call (libsd 4,5,7,8,9,11,17,19,23,27 only; its SIF handler at module
+      +0x3F64 just queues the 128-byte packet and signals a worker). The 0x100-byte ring DMAs (IOP buffer
+      0x184D80) therefore come from the EE driving libsd through SDRDRV (sceSdRemote): the stream is fed by EE game
+      code reading the .at3 with sceCdSt. So the battle/event stream most likely stalls on the EE side (the
+      streaming code after the first 0x8000-byte read) - look there first.
 
 ## What's missing to be playable (next steps)
 

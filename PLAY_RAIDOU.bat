@@ -14,7 +14,7 @@ if not exist "%~dp0game\SLUS_214.31" (
     pause
     exit /b 1
 )
-tasklist /fi "imagename eq ps2EntryRunner.exe" 2>nul | find /i "ps2EntryRunner.exe" >nul
+tasklist /fi "imagename eq ps2EntryRunner.exe" 2>nul | "%SystemRoot%\System32\find.exe" /i "ps2EntryRunner.exe" >nul
 if not errorlevel 1 (
     echo The game is already running.
     pause
@@ -28,6 +28,7 @@ echo Controls (keyboard; a game pad works too):
 echo   Arrows = D-pad    WASD = left stick
 echo   X = Cross (confirm)   C = Circle   Z = Square   V = Triangle
 echo   Q / E = L1 / R1   1 / 3 = L2 / R2   Enter = Start   Right Shift = Select
+echo   F11 = fullscreen
 echo Saves: %PS2X_MC_ROOT%
 cd /d "%~dp0run"
 "%EXE%" "%~dp0game\SLUS_214.31" > "%~dp0logs\play_out.txt" 2> "%~dp0logs\play_err.txt"
