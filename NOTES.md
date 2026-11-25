@@ -282,6 +282,32 @@ which looks like a VIF parse desync.
     and pipeline bookkeeping, which this still does; a real win needs a compiler that schedules stalls, pipelines
     and flags at generation time (a larger project).
 
+- **VU1 compiler (2026-11-25): 3D field and battle at 60.** `src/lib/vu/ps2_vu1_compiler.cpp` replaces the shelved
+  per-pair AOT. `PS2X_VU1_EMIT=1` writes `zz_vu1c_<hash>.h/.cpp/_p0..7.cpp` (and `vu1c_entries_<hash>.txt`) to `run/`;
+  copy the `zz_vu1c_*` files into `deps/PS2Recomp/ps2xRuntime/src/runner/` and rebuild (only those files compile).
+  Built from game data: never commit them (working copy in git-ignored `recompiled/vu1/c/`). `PS2X_VU1_AOT=0`
+  interprets anyway; `PS2X_VU1_STATS=1` prints `[vu1c]` counts (compiled blocks, interpreted pairs, unexpected
+  entries).
+  - Blocks: leaders are branch targets, pairs after delay slots / E-bit delay slots, BAL/JALR return points and the
+    program entries / JR targets seen at run time (the EMIT run records them and re-emits every 5 s when new ones
+    show up; the image's 0x0010 `XITOP; IADDIU; JR` is a jump table on ITOP). 322 blocks, 1,884 compiled pairs, 2
+    pairs through the interpreter (VF shadowing between the halves).
+  - Same results as the interpreter, decided at generation time: stall checks only for lanes a write can reach in
+    time (VF writes are 4 cycles, VI only ILW/ILWR; every pair takes >= 1 cycle; 619 of 4,670 kept), ready marks
+    only where such a reader or an unknown successor follows (504 of 2,933), MAC flags only for FMACs an FMAND can
+    see (walk back from each reader, candidates end at the first FMAC >= 4 pairs away; an unknown predecessor is a
+    JR delay slot or the end of the previous program: 10 of 591 live, those run the interpreter's upper). The
+    rest is SSE with the interpreter's exact path only for results with exponent outside 2..253. Stores go straight
+    to VU memory; the XGKICK transfer is advanced lazily (before stores / kicks / at the end), copying the same bytes.
+  - Dispatcher (`runCompiled`): an entry the generator didn't allow for interprets 4 pairs first (logged as
+    `[vu1c] entry ... not expected`); fallback pairs call `stepPairT<false>`.
+  - Verified: `PS2X_VU1_VERIFY=1` 5.4 million programs (title, opening event 3D), 0 mismatches; 0 interpreted pairs,
+    0 unexpected entries.
+  - Speed (same route, interpreter run161 vs compiled run166): opening event 23-45 -> 28-60, Training Hall field
+    24 -> 60, tutorial battle 40 -> 60; render thread 3 went from ~89% to ~20% of the EE thread in battle.
+  - Test runs: the faster game shifts the scripted route; name entry now at ~240 s (keys: X every 6 s 140-254, then
+    `260:ENTER,266:X,272:ENTER,276:UP,278:X`, field X + W from 290; battle ~540 s).
+
 - **Toward playable (2026-11-25):**
   - **Name entry flickered** between the menu and its light-ray background. The host window thread latched the
     displayed frame whenever it saw a new vblank, at an arbitrary point in the EE's next frame; with the GS thread a
@@ -343,10 +369,10 @@ Hall tutorial battle** (`PLAY_RAIDOU.bat`). Open items, most important first:
 
 - **In-game music:** the title track plays, later tracks (event / battle streams) never start; MIDI and sound
   effects work. See "In-game music missing" above: the stream is fed by EE code via SDRDRV, start there.
-- **Speed:** 3D runs below 60 vblanks/s (opening event ~25-33, field ~32, battle ~42; the game slows down rather
-  than skipping). The EE thread is ~80% VU1 interpreter in the field (run loop 29%, execute 18%, pipeline commits
-  9%, exact FMAC flags ~17%). Ideas: VU1 on its own thread (VIF1 DMA is copied at kick, so the EE could run on),
-  MAC-flag liveness (only 3 FMAND readers in the image, no status readers), inlining the FMAC helpers.
+- **Speed:** with the VU1 compiler (see "VU1 compiler" above) the Training Hall field and the tutorial battle run at
+  a steady 60 vblanks/s. Still slow: two opening-event stretches (~30-45 early on, ~20-29 for a minute in the fire
+  scene), now **GS-bound** (GS thread 96% busy, EE waits 75% for it): the software rasteriser is next (fill /
+  blend fast paths, more band threads, or a GPU GS path).
 - **Garbled strip** along the bottom of the dialogue box (dark vertical bars; GS verify shows the rasteriser is
   consistent, so it's the texture data / CLUT; `PS2X_PRIMDUMP=1` to dump the box's primitives).
 - Saving untested (the card is seen as formatted and empty; saves go to `saves\mc0`).

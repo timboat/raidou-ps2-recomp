@@ -2141,16 +2141,24 @@ index b498155..0f76673 100644
      {
          for (auto &service : m_impl->coreServices)
 diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
-index 589d768..a22180b 100644
+index 589d768..f489eb2 100644
 --- a/ps2xRuntime/CMakeLists.txt
 +++ b/ps2xRuntime/CMakeLists.txt
-@@ -469,6 +469,13 @@ if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
+@@ -393,6 +393,7 @@ add_library(ps2_runtime STATIC
+     src/lib/vu/ps2_vu1_core.cpp
+     src/lib/vu/ps2_vu1_upper.cpp
+     src/lib/vu/ps2_vu1_lower.cpp
++    src/lib/vu/ps2_vu1_compiler.cpp
+     src/lib/games_database.cpp
+ )
+ 
+@@ -469,6 +470,13 @@ if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
      )
  endif()
  
-+# RAIDOU: generated ahead-of-time VU1 code (zz_vu1_aot_*.cpp, never committed) compiles on its own: heavy force-inlined
-+# functions, and the part files build in parallel.
-+file(GLOB RAIDOU_VU1_AOT_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/zz_vu1_aot_*.cpp")
++# RAIDOU: generated VU1 code (zz_vu1c_*.cpp from PS2X_VU1_EMIT=1, never committed) compiles on its own: the part
++# files build in parallel.
++file(GLOB RAIDOU_VU1_AOT_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/runner/zz_vu1c_*.cpp")
 +if(RAIDOU_VU1_AOT_SRC)
 +    set_source_files_properties(${RAIDOU_VU1_AOT_SRC} PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
 +endif()
@@ -2158,7 +2166,7 @@ index 589d768..a22180b 100644
  if(PS2X_ENABLE_RUNNER_PCH)
      set(PS2X_RUNNER_PCH_HEADERS
          "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime_macros.h"
-@@ -605,6 +612,13 @@ if(WIN32 AND PS2X_ENABLE_FFMPEG)
+@@ -605,6 +613,13 @@ if(WIN32 AND PS2X_ENABLE_FFMPEG)
      )
  endif()
  
@@ -2463,7 +2471,7 @@ index ea86a9c..4785184 100644
      // Registers
      GSRegisters gs_regs;
 diff --git a/ps2xRuntime/include/runtime/ps2_vu1.h b/ps2xRuntime/include/runtime/ps2_vu1.h
-index 67c8184..a72f540 100644
+index 67c8184..9d3c491 100644
 --- a/ps2xRuntime/include/runtime/ps2_vu1.h
 +++ b/ps2xRuntime/include/runtime/ps2_vu1.h
 @@ -1,6 +1,8 @@
@@ -2475,7 +2483,7 @@ index 67c8184..a72f540 100644
  #include <array>
  #include <cstdint>
  
-@@ -60,8 +62,27 @@ public:
+@@ -60,9 +62,33 @@ public:
                  uint32_t top = 0, uint32_t itop = 0, uint32_t maxCycles = 65536);
  
      VU1State &state() { return m_state; }
@@ -2489,21 +2497,27 @@ index 67c8184..a72f540 100644
 +    }
      const VU1State &state() const { return m_state; }
  
-+    // RAIDOU: ahead-of-time VU1 code. Generated zz_vu1_aot_<hash>*.cpp files (from PS2X_VU1_EMIT=1, built from the
-+    // game's own microcode, never committed) register runAotT<hash> for one code image; run() uses it while VU1 code
-+    // memory holds that image (PS2X_VU1_AOT=0: always interpret). runAotT runs the interpreter's loop but calls one
-+    // generated function per pair, stepPairT<true, upper, lower>, from a table indexed by pc / 8.
-+    using AotRunFn = int (VU1Interpreter::*)(uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize,
-+                                             GS &gs, PS2Memory *memory, uint64_t budgetEnd);
-+    static bool registerAot(uint64_t hash, AotRunFn fn);
-+    template <uint64_t Hash>
-+    int runAotT(uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory,
-+                uint64_t budgetEnd);
++    // RAIDOU: VU1 microcode compiler (ps2_vu1_compiler.cpp). PS2X_VU1_EMIT=1 writes C++ for the loaded code image
++    // (zz_vu1c_<hash>*.cpp/.h, built from the game's own microcode: never commit them); copied into src/runner they
++    // register one CompiledImage, and run() executes its blocks while VU1 code memory holds that image
++    // (PS2X_VU1_AOT=0: always interpret). Each block function runs straight-line code for a run of pairs with the
++    // stall checks, pipeline marks and MAC flags that the generator found can matter, and returns
++    // 0 (m_state.pc = next block), 2 (program ended), 3 (indirect jump: check the target) or 1 (stop).
++    using CompiledBlockFn = int (*)(VU1Interpreter &vu);
++    struct CompiledImage
++    {
++        uint64_t hash = 0;
++        const CompiledBlockFn *blocks = nullptr; // by pc / 8, 2048 entries; null = interpret
++        const uint8_t *entryOk = nullptr;        // by pc / 8: the generator allowed for unknown predecessors here
++    };
++    static bool registerCompiled(const CompiledImage *image);
 +
  private:
++    friend struct VU1Compiled;
      enum Pipeline : uint8_t
      {
-@@ -115,6 +136,19 @@ private:
+         PipelineNone = 0,
+@@ -115,6 +141,19 @@ private:
          bool tBit = false;
          uint8_t upperVfShadowReg = 0;
          uint8_t suppressedLowerVf = 0;
@@ -2523,7 +2537,7 @@ index 67c8184..a72f540 100644
      };
  
      struct FlagPipelineEntry
-@@ -210,6 +244,17 @@ private:
+@@ -210,6 +249,17 @@ private:
      bool m_decodedCodeCacheValid = false;
  
      std::array<FlagPipelineEntry, kMaxFlagEntries> m_flagPipeline{};
@@ -2541,7 +2555,7 @@ index 67c8184..a72f540 100644
      ScalarPipelineEntry m_fdiv{};
      std::array<ScalarPipelineEntry, 2> m_efu{};
      std::array<PendingStore, kMaxPendingStores> m_storePipeline{};
-@@ -225,6 +270,39 @@ private:
+@@ -225,6 +275,39 @@ private:
      std::array<uint64_t, 4> m_accLatestWrite{};
  
      uint64_t m_cycle = 0;
@@ -2581,7 +2595,7 @@ index 67c8184..a72f540 100644
      uint64_t m_nextWriteSequence = 0;
      uint64_t m_efuResourceReady = 0;
      uint32_t m_workingClip = 0;
-@@ -237,6 +315,17 @@ private:
+@@ -237,6 +320,44 @@ private:
      GS *m_activeGs = nullptr;
      PS2Memory *m_activeMemory = nullptr;
      bool m_stopRequested = false;
@@ -2589,17 +2603,44 @@ index 67c8184..a72f540 100644
 +    // False when the loaded microcode has no MAC/status flag reader (FSEQ/FSAND/FSOR/FMEQ/FMAND/FMOR): FMAC flags
 +    // are then unobservable and not computed. VU1's flags are not visible to the EE.
 +    bool m_flagsObservable = true;
-+    AotRunFn m_aotFn = nullptr;
++    // Compiled-code state (ps2_vu1_compiler.cpp).
++    const CompiledImage *m_compiled = nullptr;
 +    uint64_t m_aotGeneration = UINT64_MAX;
 +    const uint8_t *m_aotCode = nullptr;
++    uint64_t m_aotHash = 0;
++    // Compiled code moves the XGKICK transfer lazily: m_xgkickCycle is the last cycle boundary it was applied for.
++    uint64_t m_xgkickCycle = 0;
++    bool m_recordEntries = false; // PS2X_VU1_EMIT: note program entries and JR/JALR targets for the generator
 +    void selectAot(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory);
-+    void emitAotSource(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint64_t hash);
++    void emitCompiledSource(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint64_t hash);
++    void noteEntry(uint32_t pc);
++    void maybeEmitCompiled(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory);
++    int runCompiled(uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory,
++                    uint64_t budgetEnd);
++    // Helpers called by the generated code.
++    void xgSync()
++    {
++        while (m_xgkickCycle < m_cycle)
++        {
++            if (!m_xgkick.active)
++            {
++                m_xgkickCycle = m_cycle;
++                break;
++            }
++            ++m_xgkickCycle;
++            progressXgkick();
++        }
++    }
++    void cStall(uint64_t readyCycle);
++    void cKick(uint64_t readyCycle);
++    int cFallback(uint32_t pc);
++    void cFmacFix(uint32_t instr, float *result, uint8_t dest);
 +    bool m_forceExactFlags = false; // the original exact flag computation for every lane
 +    std::vector<uint8_t> *m_capturePackets = nullptr;
      bool m_pendingHaltD = false;
      bool m_pendingHaltT = false;
  
-@@ -246,11 +335,28 @@ private:
+@@ -246,11 +367,23 @@ private:
  
      InstructionUsage decodeUpperUsage(uint32_t upper) const;
      InstructionUsage decodeLowerUsage(uint32_t lower) const;
@@ -2613,11 +2654,6 @@ index 67c8184..a72f540 100644
 +    template <bool Aot, uint32_t Upper = 0u, uint32_t Lower = 0u>
 +    int stepPairT(const DecodedInstructionPair &decoded, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory,
 +                  uint32_t codeSize, uint64_t budgetEnd);
-+    // Generated code: one part file fills its slice of runAotT<Hash>'s step / pair tables.
-+    using AotStep = int (VU1Interpreter::*)(const DecodedInstructionPair &, uint8_t *, uint32_t, GS &, PS2Memory *,
-+                                            uint32_t, uint64_t);
-+    template <uint64_t Hash, uint32_t Part>
-+    static void aotPartT(AotStep *steps, const DecodedInstructionPair **pairs);
 +    template <typename = void>
 +    void execLowerT(uint32_t instr, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory, uint32_t upperInstr);
      static void addVfRead(InstructionUsage &usage, uint8_t reg, uint8_t lanes);
@@ -2629,7 +2665,7 @@ index 67c8184..a72f540 100644
      void rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize, const PS2Memory *memory, uint64_t generation);
  
      void execUpper(uint32_t instr);
-@@ -287,7 +393,18 @@ private:
+@@ -287,7 +420,18 @@ private:
      void markPairWrites(const DecodedInstructionPair &decoded);
      bool pipelinesPending() const;
  
@@ -7644,8 +7680,1521 @@ index f872edd..08e187b 100644
  
              if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
              {
+diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_compiler.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_compiler.cpp
+new file mode 100644
+index 0000000..20f224a
+--- /dev/null
++++ b/ps2xRuntime/src/lib/vu/ps2_vu1_compiler.cpp
+@@ -0,0 +1,1507 @@
++// RAIDOU: VU1 microcode compiler.
++//
++// PS2X_VU1_EMIT=1 writes C++ for the loaded VU1 code image (zz_vu1c_<hash>.h / .cpp / _pNN.cpp in the working
++// directory, built from the game's own microcode: never commit or publish them). Copied into src/runner they register
++// a CompiledImage and run() executes its blocks instead of interpreting (PS2X_VU1_AOT=0: interpret anyway).
++//
++// The generated code keeps the interpreter's exact semantics (same results as stepPairT; PS2X_VU1_VERIFY=1 compares
++// every program against the exact interpreter) but decides at generation time what the interpreter works out on
++// every pair:
++//  - Blocks: straight-line runs of pairs from a leader (branch target, the pair after a delay slot, program entries
++//    and JR targets seen at run time) to a branch + delay slot, an E bit + delay slot, or the next leader.
++//  - Stalls: a pair only checks the VF lanes / VI registers that a write with latency > distance can reach (VF writes
++//    are 4 cycles, VI only ILW/ILWR; every pair takes at least a cycle, so a write >= 4 pairs back can't stall).
++//    Ready marks are written only where such a reader (or an unknown successor) can follow.
++//  - MAC flags: only FMAC pairs whose flags an FMAND/FMOR/FMEQ can read get them (a reader sees the newest FMAC
++//    issued >= 4 cycles earlier, so walking back from each reader the candidates end at the first FMAC >= 4 pairs
++//    away); those pairs run the interpreter's upper instruction (exact flags), the rest compute in SSE and take the
++//    interpreter's exact path only for results outside the normal exponent range.
++//  - Stores are written to VU memory directly (the interpreter queues them for one cycle; nothing reads them sooner)
++//    and the XGKICK transfer is advanced lazily, before any store and at the end, which copies the same bytes.
++//  - Pairs the generator doesn't specialise (VF shadowing between the halves, D/T bits, reserved words) call the
++//    interpreter's stepPairT; the dispatcher interprets anything outside a block.
++#include "runtime/ps2_vu1.h"
++#if defined(_MSC_VER)
++#include <intrin.h>
++#endif
++#include "runtime/gs/ps2_gif_arbiter.h"
++#include "runtime/gs/gs_frontend.h"
++#include "runtime/ps2_memory.h"
++#include "ps2_vu1_detail.h"
++
++#include <algorithm>
++#include <bitset>
++#include <chrono>
++#include <cmath>
++#include <cstdarg>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <limits>
++#include <set>
++#include <string>
++#include <vector>
++
++#include "ps2_vu1_step.inl"
++
++namespace
++{
++    std::vector<const VU1Interpreter::CompiledImage *> &compiledRegistry()
++    {
++        static std::vector<const VU1Interpreter::CompiledImage *> registry;
++        return registry;
++    }
++
++    uint64_t hashVuCode(const uint8_t *code, uint32_t size)
++    {
++        uint64_t hash = 1469598103934665603ull;
++        for (uint32_t i = 0; i < size; ++i)
++            hash = (hash ^ code[i]) * 1099511628211ull;
++        return hash;
++    }
++
++    bool envIs(const char *name, char value)
++    {
++        const char *e = std::getenv(name);
++        return e && e[0] == value;
++    }
++
++    struct EntryRecorder
++    {
++        uint64_t hash = 0;
++        std::set<uint32_t> entries;
++        bool dirty = false;
++        std::chrono::steady_clock::time_point lastEmit{};
++    };
++    EntryRecorder &recorder()
++    {
++        static EntryRecorder r;
++        return r;
++    }
++
++    std::string fmt(const char *format, ...)
++    {
++        char buffer[8192];
++        va_list args;
++        va_start(args, format);
++        std::vsnprintf(buffer, sizeof(buffer), format, args);
++        va_end(args);
++        return buffer;
++    }
++
++    constexpr uint32_t kPairs = 2048u;
++    constexpr uint32_t kPairMask = kPairs - 1u;
++    constexpr int kUnknown = -1; // successor: indirect jump target
++    constexpr int kEnd = -2;     // successor: program end
++    constexpr uint32_t kMaxBlockPairs = 192u;
++
++    // Lanes for the hazard analysis: VF (reg << 2 | component) 0..127, VI 128 + reg.
++    using LaneSet = std::bitset<144>;
++
++    struct UpperOp
++    {
++        enum Kind : uint8_t
++        {
++            Nop,
++            Arith,
++            Itof,
++            Ftoi,
++            Abs,
++            Clip,
++            Reserved
++        };
++        enum ArithOp : uint8_t
++        {
++            Add,
++            Sub,
++            Madd,
++            Msub,
++            Mul,
++            Max,
++            Min,
++            OpMula,
++            OpMsub
++        };
++        enum Src : uint8_t
++        {
++            Vec,
++            Bc,
++            Q,
++            I
++        };
++        Kind kind = Nop;
++        ArithOp arith = Add;
++        Src src = Vec;
++        uint8_t bc = 0;
++        bool toAcc = false;
++        uint8_t dst = 0;
++        uint8_t fs = 0;
++        uint8_t ft = 0;
++        uint8_t dest = 0;
++        uint8_t scale = 0; // ITOF / FTOI: 0, 4, 12, 15 as index 0..3
++
++        bool writesFlags() const
++        {
++            return kind == Arith && arith != Max && arith != Min && dest != 0u;
++        }
++        bool writesVf0() const
++        {
++            if (dest == 0u)
++                return false;
++            if (kind == Arith)
++                return !toAcc && dst == 0u;
++            return (kind == Itof || kind == Ftoi || kind == Abs) && dst == 0u;
++        }
++    };
++
++    UpperOp decodeUpperOp(uint32_t u)
++    {
++        UpperOp o;
++        const uint8_t op = static_cast<uint8_t>(u & 0x3Fu);
++        o.dest = DEST(u);
++        o.fs = FS(u);
++        o.ft = FT(u);
++        auto arith = [&](UpperOp::ArithOp a, UpperOp::Src s, uint8_t bc = 0)
++        {
++            o.kind = UpperOp::Arith;
++            o.arith = a;
++            o.src = s;
++            o.bc = bc;
++        };
++        if (op < 0x3Cu)
++        {
++            o.dst = FD(u);
++            if (op <= 0x1Bu)
++            {
++                static constexpr UpperOp::ArithOp kBc[7] = {UpperOp::Add, UpperOp::Sub, UpperOp::Madd, UpperOp::Msub,
++                                                            UpperOp::Max, UpperOp::Min, UpperOp::Mul};
++                arith(kBc[op >> 2], UpperOp::Bc, static_cast<uint8_t>(op & 3u));
++                return o;
++            }
++            switch (op)
++            {
++            case 0x1C: arith(UpperOp::Mul, UpperOp::Q); break;
++            case 0x1D: arith(UpperOp::Max, UpperOp::I); break;
++            case 0x1E: arith(UpperOp::Mul, UpperOp::I); break;
++            case 0x1F: arith(UpperOp::Min, UpperOp::I); break;
++            case 0x20: arith(UpperOp::Add, UpperOp::Q); break;
++            case 0x21: arith(UpperOp::Madd, UpperOp::Q); break;
++            case 0x22: arith(UpperOp::Add, UpperOp::I); break;
++            case 0x23: arith(UpperOp::Madd, UpperOp::I); break;
++            case 0x24: arith(UpperOp::Sub, UpperOp::Q); break;
++            case 0x25: arith(UpperOp::Msub, UpperOp::Q); break;
++            case 0x26: arith(UpperOp::Sub, UpperOp::I); break;
++            case 0x27: arith(UpperOp::Msub, UpperOp::I); break;
++            case 0x28: arith(UpperOp::Add, UpperOp::Vec); break;
++            case 0x29: arith(UpperOp::Madd, UpperOp::Vec); break;
++            case 0x2A: arith(UpperOp::Mul, UpperOp::Vec); break;
++            case 0x2B: arith(UpperOp::Max, UpperOp::Vec); break;
++            case 0x2C: arith(UpperOp::Sub, UpperOp::Vec); break;
++            case 0x2D: arith(UpperOp::Msub, UpperOp::Vec); break;
++            case 0x2E: arith(UpperOp::OpMsub, UpperOp::Vec); break;
++            case 0x2F: arith(UpperOp::Min, UpperOp::Vec); break;
++            default: o.kind = UpperOp::Reserved; break;
++            }
++            return o;
++        }
++        const uint8_t sp = static_cast<uint8_t>((u & 3u) | ((u >> 4) & 0x7Cu));
++        o.toAcc = true;
++        if (sp <= 0x0Fu)
++        {
++            static constexpr UpperOp::ArithOp kBc[4] = {UpperOp::Add, UpperOp::Sub, UpperOp::Madd, UpperOp::Msub};
++            arith(kBc[sp >> 2], UpperOp::Bc, static_cast<uint8_t>(sp & 3u));
++            return o;
++        }
++        if (sp >= 0x10u && sp <= 0x17u)
++        {
++            o.kind = sp <= 0x13u ? UpperOp::Itof : UpperOp::Ftoi;
++            o.scale = static_cast<uint8_t>(sp & 3u);
++            o.toAcc = false;
++            o.dst = o.ft;
++            return o;
++        }
++        if (sp >= 0x18u && sp <= 0x1Bu)
++        {
++            arith(UpperOp::Mul, UpperOp::Bc, static_cast<uint8_t>(sp & 3u));
++            return o;
++        }
++        switch (sp)
++        {
++        case 0x1C: arith(UpperOp::Mul, UpperOp::Q); break;
++        case 0x1D: o.kind = UpperOp::Abs; o.toAcc = false; o.dst = o.ft; break;
++        case 0x1E: arith(UpperOp::Mul, UpperOp::I); break;
++        case 0x1F: o.kind = UpperOp::Clip; o.toAcc = false; break;
++        case 0x20: arith(UpperOp::Add, UpperOp::Q); break;
++        case 0x21: arith(UpperOp::Madd, UpperOp::Q); break;
++        case 0x22: arith(UpperOp::Add, UpperOp::I); break;
++        case 0x23: arith(UpperOp::Madd, UpperOp::I); break;
++        case 0x24: arith(UpperOp::Sub, UpperOp::Q); break;
++        case 0x25: arith(UpperOp::Msub, UpperOp::Q); break;
++        case 0x26: arith(UpperOp::Sub, UpperOp::I); break;
++        case 0x27: arith(UpperOp::Msub, UpperOp::I); break;
++        case 0x28: arith(UpperOp::Add, UpperOp::Vec); break;
++        case 0x29: arith(UpperOp::Madd, UpperOp::Vec); break;
++        case 0x2A: arith(UpperOp::Mul, UpperOp::Vec); break;
++        case 0x2C: arith(UpperOp::Sub, UpperOp::Vec); break;
++        case 0x2D: arith(UpperOp::Msub, UpperOp::Vec); break;
++        case 0x2E: arith(UpperOp::OpMula, UpperOp::Vec); break;
++        case 0x2F:
++        case 0x30: o.kind = UpperOp::Nop; o.toAcc = false; break;
++        default: o.kind = UpperOp::Reserved; o.toAcc = false; break;
++        }
++        return o;
++    }
++
++    uint32_t laneMask(uint8_t dest) // dest (x=8 .. w=1) -> movemask bits (x=1 .. w=8)
++    {
++        return ((dest >> 3) & 1u) | (((dest >> 2) & 1u) << 1) | (((dest >> 1) & 1u) << 2) | ((dest & 1u) << 3);
++    }
++
++    const char *kGeneratedHeader = R"GEN(// GENERATED by PS2X_VU1_EMIT=1 (ps2_vu1_compiler.cpp) from the game's VU1 microcode. Built from game data:
++// never commit or publish.
++#pragma once
++#include "runtime/ps2_vu1.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <emmintrin.h>
++#include <limits>
++
++#if defined(_MSC_VER)
++#define VU1C_INLINE __forceinline
++#else
++#define VU1C_INLINE inline __attribute__((always_inline))
++#endif
++
++namespace vu1c
++{
++    // normalizeOperand on four lanes (bit-identical to the interpreter's normalizeOperand4).
++    VU1C_INLINE __m128 N(const float *p)
++    {
++        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
++        const __m128i expMask = _mm_set1_epi32(0x7F800000);
++        const __m128i exponent = _mm_and_si128(v, expMask);
++        const __m128i zeroExp = _mm_cmpeq_epi32(exponent, _mm_setzero_si128());
++        const __m128i maxExp = _mm_cmpeq_epi32(exponent, expMask);
++        const __m128i sign = _mm_and_si128(v, _mm_set1_epi32(static_cast<int>(0x80000000u)));
++        __m128i r = _mm_andnot_si128(_mm_or_si128(zeroExp, maxExp), v);
++        r = _mm_or_si128(r, _mm_and_si128(zeroExp, sign));
++        r = _mm_or_si128(r, _mm_and_si128(maxExp, _mm_or_si128(sign, _mm_set1_epi32(0x7F7FFFFF))));
++        return _mm_castsi128_ps(r);
++    }
++    template <int C>
++    VU1C_INLINE __m128 B(const float *p)
++    {
++        const __m128 n = N(p);
++        return _mm_shuffle_ps(n, n, _MM_SHUFFLE(C, C, C, C));
++    }
++    VU1C_INLINE float N1(float value)
++    {
++        uint32_t bits = 0;
++        std::memcpy(&bits, &value, sizeof(bits));
++        const uint32_t exponent = (bits >> 23) & 0xFFu;
++        if (exponent == 0u)
++            bits &= 0x80000000u;
++        else if (exponent == 0xFFu)
++            bits = (bits & 0x80000000u) | 0x7F7FFFFFu;
++        std::memcpy(&value, &bits, sizeof(value));
++        return value;
++    }
++    VU1C_INLINE float FB(uint32_t bits)
++    {
++        float value = 0.0f;
++        std::memcpy(&value, &bits, sizeof(value));
++        return value;
++    }
++    // applyDest for a constant dest mask (x = 8 .. w = 1).
++    template <int D>
++    VU1C_INLINE void St(float *d, __m128 r)
++    {
++        if constexpr (D == 15)
++            _mm_storeu_ps(d, r);
++        else
++        {
++            if constexpr ((D & 8) != 0)
++                _mm_store_ss(d + 0, r);
++            if constexpr ((D & 4) != 0)
++                _mm_store_ss(d + 1, _mm_shuffle_ps(r, r, _MM_SHUFFLE(1, 1, 1, 1)));
++            if constexpr ((D & 2) != 0)
++                _mm_store_ss(d + 2, _mm_shuffle_ps(r, r, _MM_SHUFFLE(2, 2, 2, 2)));
++            if constexpr ((D & 1) != 0)
++                _mm_store_ss(d + 3, _mm_shuffle_ps(r, r, _MM_SHUFFLE(3, 3, 3, 3)));
++        }
++    }
++    // A store's words for a constant dest mask.
++    template <int D>
++    VU1C_INLINE void StW(uint8_t *m, const float *src)
++    {
++        if constexpr (D == 15)
++            std::memcpy(m, src, 16);
++        else
++        {
++            if constexpr ((D & 8) != 0)
++                std::memcpy(m + 0, src + 0, 4);
++            if constexpr ((D & 4) != 0)
++                std::memcpy(m + 4, src + 1, 4);
++            if constexpr ((D & 2) != 0)
++                std::memcpy(m + 8, src + 2, 4);
++            if constexpr ((D & 1) != 0)
++                std::memcpy(m + 12, src + 3, 4);
++        }
++    }
++    template <int D>
++    VU1C_INLINE void StI(uint8_t *m, uint32_t value)
++    {
++        if constexpr ((D & 8) != 0)
++            std::memcpy(m + 0, &value, 4);
++        if constexpr ((D & 4) != 0)
++            std::memcpy(m + 4, &value, 4);
++        if constexpr ((D & 2) != 0)
++            std::memcpy(m + 8, &value, 4);
++        if constexpr ((D & 1) != 0)
++            std::memcpy(m + 12, &value, 4);
++    }
++    // Lanes (movemask bits LM) whose exponent is outside 2..253: the interpreter's exact FMAC path.
++    template <int LM>
++    VU1C_INLINE bool Bad(__m128 r)
++    {
++        const __m128i e = _mm_and_si128(_mm_castps_si128(r), _mm_set1_epi32(0x7F800000));
++        const __m128i bad = _mm_or_si128(_mm_cmplt_epi32(e, _mm_set1_epi32(0x01000000)),
++                                         _mm_cmpgt_epi32(e, _mm_set1_epi32(0x7E800000)));
++        return (_mm_movemask_ps(_mm_castsi128_ps(bad)) & LM) != 0;
++    }
++    VU1C_INLINE uint32_t A(int32_t qword)
++    {
++        return (static_cast<uint32_t>(qword) * 16u) & 0x3FF0u;
++    }
++    VU1C_INLINE __m128 OpMul(__m128 a, __m128 b)
++    {
++        const __m128 l = _mm_shuffle_ps(a, a, _MM_SHUFFLE(3, 0, 2, 1));
++        const __m128 r = _mm_shuffle_ps(b, b, _MM_SHUFFLE(3, 1, 0, 2));
++        return _mm_and_ps(_mm_mul_ps(l, r), _mm_castsi128_ps(_mm_set_epi32(0, -1, -1, -1)));
++    }
++    VU1C_INLINE __m128 OpMsub(__m128 c, __m128 a, __m128 b)
++    {
++        const __m128 l = _mm_shuffle_ps(a, a, _MM_SHUFFLE(3, 0, 2, 1));
++        const __m128 r = _mm_shuffle_ps(b, b, _MM_SHUFFLE(3, 1, 0, 2));
++        return _mm_and_ps(_mm_sub_ps(c, _mm_mul_ps(l, r)), _mm_castsi128_ps(_mm_set_epi32(0, -1, -1, -1)));
++    }
++    inline int32_t F2I(float value, float scale)
++    {
++        const double scaled = static_cast<double>(value) * static_cast<double>(scale);
++        if (scaled >= static_cast<double>(std::numeric_limits<int32_t>::max()))
++            return std::numeric_limits<int32_t>::max();
++        if (scaled <= static_cast<double>(std::numeric_limits<int32_t>::min()))
++            return std::numeric_limits<int32_t>::min();
++        return static_cast<int32_t>(scaled);
++    }
++}
++
++#define VU1C_TICK()                                    \
++    do                                                 \
++    {                                                  \
++        ++v.m_cycle;                                   \
++        if (v.m_cycle >= v.m_nextCommitCycle)          \
++            v.commitReadyPipelines();                  \
++    } while (0)
++)GEN";
++}
++
++bool VU1Interpreter::registerCompiled(const CompiledImage *image)
++{
++    compiledRegistry().push_back(image);
++    return true;
++}
++
++void VU1Interpreter::selectAot(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory)
++{
++    static const bool s_on = !envIs("PS2X_VU1_AOT", '0');
++    static const bool s_emit = envIs("PS2X_VU1_EMIT", '1');
++    if (!memory || m_unit != Unit::VU1 || vuCode != memory->getVU1Code())
++    {
++        m_compiled = nullptr;
++        m_recordEntries = false;
++        m_aotGeneration = UINT64_MAX;
++        return;
++    }
++    const uint64_t generation = memory->getVU1CodeGeneration();
++    if (generation == m_aotGeneration && vuCode == m_aotCode)
++        return;
++    m_aotGeneration = generation;
++    m_aotCode = vuCode;
++    m_compiled = nullptr;
++    m_aotHash = hashVuCode(vuCode, codeSize);
++    for (const CompiledImage *image : compiledRegistry())
++        if (image->hash == m_aotHash && s_on)
++            m_compiled = image;
++    m_recordEntries = s_emit && codeSize == 0x4000u;
++    static std::vector<uint64_t> s_reported;
++    if (std::find(s_reported.begin(), s_reported.end(), m_aotHash) == s_reported.end())
++    {
++        s_reported.push_back(m_aotHash);
++        std::fprintf(stderr, "[vu1c] code image %016llx: %s\n", static_cast<unsigned long long>(m_aotHash),
++                     m_compiled ? "compiled code" : "interpreted (no generated code)");
++    }
++    if (m_recordEntries)
++    {
++        EntryRecorder &rec = recorder();
++        if (rec.hash != m_aotHash)
++        {
++            rec = EntryRecorder{};
++            rec.hash = m_aotHash;
++            char name[96];
++            std::snprintf(name, sizeof(name), "vu1c_entries_%016llx.txt", static_cast<unsigned long long>(m_aotHash));
++            std::ifstream in(name);
++            unsigned value = 0;
++            while (in >> std::hex >> value)
++                rec.entries.insert(value & 0x3FF8u);
++            emitCompiledSource(vuCode, codeSize, memory, m_aotHash);
++            rec.lastEmit = std::chrono::steady_clock::now();
++        }
++    }
++}
++
++void VU1Interpreter::noteEntry(uint32_t pc)
++{
++    EntryRecorder &rec = recorder();
++    if (rec.hash == m_aotHash && (pc & 7u) == 0u && pc < 0x4000u && rec.entries.insert(pc).second)
++        rec.dirty = true;
++}
++
++void VU1Interpreter::maybeEmitCompiled(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory)
++{
++    EntryRecorder &rec = recorder();
++    if (!rec.dirty || rec.hash != m_aotHash)
++        return;
++    const auto now = std::chrono::steady_clock::now();
++    if (now - rec.lastEmit < std::chrono::seconds(5))
++        return;
++    rec.dirty = false;
++    rec.lastEmit = now;
++    emitCompiledSource(vuCode, codeSize, memory, m_aotHash);
++}
++
++// ---------------------------------------------------------------------------------------------------------------
++// Runtime helpers for the generated code.
++
++void VU1Interpreter::cStall(uint64_t readyCycle)
++{
++    // advanceTo(readyCycle) without the per-cycle loop: commits only happen at due cycles; XGKICK is lazy.
++    while (m_cycle < readyCycle)
++    {
++        uint64_t next = readyCycle;
++        if (m_nextCommitCycle < next)
++            next = m_nextCommitCycle;
++        if (next <= m_cycle)
++            next = m_cycle + 1u;
++        m_cycle = next;
++        if (m_cycle >= m_nextCommitCycle)
++            commitReadyPipelines();
++    }
++}
++
++void VU1Interpreter::cKick(uint64_t readyCycle)
++{
++    // The interpreter's XGKICK stall: wait a cycle at a time while the previous transfer is active.
++    xgSync();
++    for (;;)
++    {
++        uint64_t target = readyCycle;
++        if (m_xgkick.active)
++            target = std::max(target, m_cycle + 1u);
++        if (target <= m_cycle)
++            break;
++        while (m_cycle < target)
++        {
++            ++m_cycle;
++            if (m_cycle >= m_nextCommitCycle)
++                commitReadyPipelines();
++            if (m_xgkick.active)
++                progressXgkick();
++        }
++        m_xgkickCycle = m_cycle;
++    }
++}
++
++int VU1Interpreter::cFallback(uint32_t pc)
++{
++    m_state.pc = pc;
++    xgSync();
++    const DecodedInstructionPair &decoded = m_decodedCodeCache[(pc >> 3) & kPairMask];
++    const int rc = stepPairT<false>(decoded, m_activeVuData, m_activeVuDataSize, *m_activeGs, m_activeMemory, 0x4000u,
++                                    UINT64_MAX);
++    m_xgkickCycle = m_cycle;
++    return rc;
++}
++
++void VU1Interpreter::cFmacFix(uint32_t instr, float *result, uint8_t dest)
++{
++    m_currentUpperInstruction = instr;
++    uint8_t laneFlags[4]{};
++    normalizeFmacResult(result, dest, laneFlags);
++}
++
++int VU1Interpreter::runCompiled(uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize, GS &gs,
++                                PS2Memory *memory, uint64_t budgetEnd)
++{
++    static uint64_t s_blocks = 0, s_interpreted = 0, s_unknownEntries = 0, s_programs = 0;
++    static auto s_lastReport = std::chrono::steady_clock::now();
++    static const bool s_stats = envIs("PS2X_VU1_STATS", '1');
++    const CompiledImage &image = *m_compiled;
++    m_xgkickCycle = m_cycle;
++    uint32_t interpretLeft = 0;
++    bool indirectPending = false; // an interpreted JR/JALR: check its target once the delay slot ran
++    auto checkEntry = [&](uint32_t pc)
++    {
++        if (image.entryOk[(pc >> 3) & kPairMask])
++            return;
++        interpretLeft = 4u;
++        if (m_recordEntries)
++            noteEntry(pc);
++        if (++s_unknownEntries <= 20u)
++            std::fprintf(stderr, "[vu1c] entry 0x%04X not expected by the generated code: interpreting from there\n", pc);
++    };
++    checkEntry(m_state.pc);
++    ++s_programs;
++    int result = 1;
++    for (;;)
++    {
++        if (m_stopRequested || m_cycle >= budgetEnd)
++            break;
++        const uint32_t pc = m_state.pc;
++        if (pc + 8u > codeSize)
++            break;
++        if (interpretLeft == 0u && (pc & 7u) == 0u && !m_state.branchPending && !m_state.ebit &&
++            !m_state.haltAfterDelaySlot)
++        {
++            if (const CompiledBlockFn fn = image.blocks[pc >> 3])
++            {
++                ++s_blocks;
++                const int rc = fn(*this);
++                if (rc == 0)
++                    continue;
++                if (rc == 3)
++                {
++                    checkEntry(m_state.pc);
++                    continue;
++                }
++                result = rc;
++                break;
++            }
++        }
++        ++s_interpreted;
++        commitReadyPipelines();
++        xgSync();
++        const DecodedInstructionPair &decoded = getDecodedInstructionPairForPc(vuCode, codeSize, memory, pc);
++        const bool wasPending = m_state.branchPending;
++        const int rc = stepPairT<false>(decoded, vuData, dataSize, gs, memory, codeSize, budgetEnd);
++        m_xgkickCycle = m_cycle;
++        if (interpretLeft != 0u)
++            --interpretLeft;
++        if (indirectPending && wasPending && !m_state.branchPending)
++        {
++            indirectPending = false;
++            checkEntry(m_state.pc);
++        }
++        if (!decoded.iBit)
++        {
++            const uint32_t opHi = (decoded.lower >> 25) & 0x7Fu;
++            if (opHi == 0x24u || opHi == 0x25u)
++                indirectPending = true;
++        }
++        if (rc != 0)
++        {
++            result = rc;
++            break;
++        }
++    }
++    xgSync();
++    if (s_stats)
++    {
++        const auto now = std::chrono::steady_clock::now();
++        if (now - s_lastReport >= std::chrono::seconds(10))
++        {
++            s_lastReport = now;
++            std::fprintf(stderr, "[vu1c] programs %llu, compiled blocks %llu, interpreted pairs %llu, unexpected entries %llu\n",
++                         static_cast<unsigned long long>(s_programs), static_cast<unsigned long long>(s_blocks),
++                         static_cast<unsigned long long>(s_interpreted), static_cast<unsigned long long>(s_unknownEntries));
++        }
++    }
++    return result;
++}
++
++// ---------------------------------------------------------------------------------------------------------------
++// The generator.
++
++void VU1Interpreter::emitCompiledSource(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint64_t hash)
++{
++    if (codeSize != 0x4000u)
++        return;
++    (void)getDecodedInstructionPairForPc(const_cast<uint8_t *>(vuCode), codeSize, memory, 0u);
++    const EntryRecorder &rec = recorder();
++    const unsigned long long h = static_cast<unsigned long long>(hash);
++
++    struct PairInfo
++    {
++        const DecodedInstructionPair *d = nullptr;
++        UpperOp up;
++        uint8_t opHi = 0xFF; // lower >> 25, 0xFF for an I-bit pair
++        bool branch = false, cond = false, indirect = false, link = false;
++        int target = 0;
++        bool ebit = false, dt = false;
++        bool macReader = false, statusReader = false;
++        bool fallback = false, upperInterp = false, liveFlags = false;
++        bool leader = false, unknownPred = false;
++        std::vector<int> succ, pred;
++        LaneSet reads, hazardWrites;
++        std::bitset<128> vfWrites;
++        uint32_t shadowRegs = 0; // VF registers a fallback pair with shadowing writes through the queue
++    };
++    std::vector<PairInfo> P(kPairs);
++
++    for (uint32_t i = 0; i < kPairs; ++i)
++    {
++        PairInfo &p = P[i];
++        p.d = &m_decodedCodeCache[i];
++        const DecodedInstructionPair &d = *p.d;
++        p.up = decodeUpperOp(d.upper);
++        p.ebit = d.eBit;
++        p.dt = d.dBit || d.tBit;
++        if (!d.iBit)
++        {
++            p.opHi = static_cast<uint8_t>((d.lower >> 25) & 0x7Fu);
++            switch (p.opHi)
++            {
++            case 0x20: p.branch = true; break;
++            case 0x21: p.branch = true; p.link = true; break;
++            case 0x24: p.branch = true; p.indirect = true; break;
++            case 0x25: p.branch = true; p.indirect = true; p.link = true; break;
++            case 0x28: case 0x29: case 0x2C: case 0x2D: case 0x2E: case 0x2F: p.branch = true; p.cond = true; break;
++            default: break;
++            }
++            if (p.branch && !p.indirect)
++                p.target = static_cast<int>((i + 1u + static_cast<uint32_t>(static_cast<int32_t>(IMM11(d.lower)))) & kPairMask);
++            p.macReader = p.opHi == 0x18u || p.opHi == 0x1Au || p.opHi == 0x1Bu;
++            p.statusReader = p.opHi == 0x14u || p.opHi == 0x16u || p.opHi == 0x17u;
++        }
++        for (uint32_t s = 0; s < d.vfReadSlotCount; ++s)
++            if ((d.vfReadSlots[s] >> 2) != 0u)
++                p.reads.set(d.vfReadSlots[s]);
++        for (uint32_t reg = 1; reg < 16u; ++reg)
++            if ((d.viReadMask & (1u << reg)) != 0u)
++                p.reads.set(128u + reg);
++        for (uint32_t s = 0; s < d.vfWriteSlotCount; ++s)
++        {
++            p.vfWrites.set(d.vfWriteSlots[s]);
++            p.hazardWrites.set(d.vfWriteSlots[s]);
++        }
++        if (d.viLatency > 1u)
++            for (uint32_t reg = 1; reg < 16u; ++reg)
++                if ((d.lowerUsage.viWrite & (1u << reg)) != 0u)
++                    p.hazardWrites.set(128u + reg);
++
++        bool lowerReadsVf0 = false;
++        for (uint32_t s = 0; s < d.lowerUsage.vfReadCount; ++s)
++            if (d.lowerUsage.vfRead[s].reg == 0u)
++                lowerReadsVf0 = true;
++        p.fallback = d.upperUsage.reserved || (!d.iBit && d.lowerUsage.reserved) || d.upperVfShadowReg != 0u ||
++                     d.suppressedLowerVf != 0u || (p.up.writesVf0() && lowerReadsVf0) ||
++                     p.up.kind == UpperOp::Reserved;
++        if (p.fallback && d.upperVfShadowReg != 0u)
++        {
++            if (d.upperUsage.vfWrite.reg != 0u)
++                p.shadowRegs |= 1u << d.upperUsage.vfWrite.reg;
++            if (d.lowerUsage.vfWrite.reg != 0u)
++                p.shadowRegs |= 1u << d.lowerUsage.vfWrite.reg;
++        }
++    }
++    // A branch handled by the interpreter needs its delay slot there too (stepPairT resolves the jump).
++    for (uint32_t i = 0; i < kPairs; ++i)
++        if (P[i].branch && P[i].fallback)
++            P[(i + 1u) & kPairMask].fallback = true;
++
++    // Leaders and pairs with unknown predecessors.
++    std::vector<uint8_t> leader(kPairs, 0), unknown(kPairs, 0);
++    leader[0] = unknown[0] = 1;
++    for (uint32_t i = 0; i < kPairs; ++i)
++    {
++        const PairInfo &p = P[i];
++        if (p.branch && !p.indirect)
++            leader[p.target] = 1;
++        if (p.branch || p.ebit)
++            leader[(i + 2u) & kPairMask] = 1;
++        if (p.ebit || p.link)
++            unknown[(i + 2u) & kPairMask] = 1;
++    }
++    for (uint32_t pc : rec.entries)
++        leader[(pc >> 3) & kPairMask] = unknown[(pc >> 3) & kPairMask] = 1;
++
++    for (uint32_t i = 0; i < kPairs; ++i)
++    {
++        const uint32_t prev = (i - 1u) & kPairMask;
++        const uint32_t next = (i + 1u) & kPairMask;
++        std::vector<int> &succ = P[i].succ;
++        if (P[prev].branch)
++        {
++            if (P[prev].indirect)
++                succ.push_back(kUnknown);
++            else
++            {
++                succ.push_back(P[prev].target);
++                if (P[prev].cond)
++                    succ.push_back(static_cast<int>(next));
++            }
++            if (leader[i])
++                succ.push_back(static_cast<int>(next));
++        }
++        else if (P[prev].ebit)
++        {
++            succ.push_back(kEnd);
++            if (leader[i])
++                succ.push_back(static_cast<int>(next));
++        }
++        else
++            succ.push_back(static_cast<int>(next));
++        std::sort(succ.begin(), succ.end());
++        succ.erase(std::unique(succ.begin(), succ.end()), succ.end());
++        for (int s : succ)
++            if (s >= 0)
++                P[static_cast<uint32_t>(s)].pred.push_back(static_cast<int>(i));
++    }
++    for (uint32_t i = 0; i < kPairs; ++i)
++    {
++        P[i].leader = leader[i] != 0;
++        P[i].unknownPred = unknown[i] != 0 || (leader[i] && P[i].pred.empty());
++    }
++
++    // MAC flag liveness: walk back from every reader; a path's candidates end at the first FMAC >= 4 pairs away.
++    // An unknown predecessor is a JR/JALR delay slot or the end of the previous program (MSCAL / MSCNT; the flags
++    // were flushed there), so the walk continues from those exits.
++    std::vector<int> exits;
++    for (uint32_t i = 0; i < kPairs; ++i)
++        if ((P[i].branch && P[i].indirect) || P[i].ebit)
++            exits.push_back(static_cast<int>((i + 1u) & kPairMask));
++    bool allFlags = false;
++    uint32_t readers = 0;
++    for (uint32_t r = 0; r < kPairs; ++r)
++    {
++        if (P[r].statusReader)
++            allFlags = true;
++        if (!P[r].macReader)
++            continue;
++        ++readers;
++        std::vector<uint8_t> seen(kPairs * 5u, 0);
++        std::vector<std::pair<int, int>> stack;
++        if (P[r].unknownPred)
++            for (int e : exits)
++                stack.emplace_back(e, 1);
++        for (int q : P[r].pred)
++            stack.emplace_back(q, 1);
++        while (!stack.empty())
++        {
++            const auto [q, dist] = stack.back();
++            stack.pop_back();
++            uint8_t &s = seen[static_cast<uint32_t>(q) * 5u + static_cast<uint32_t>(dist)];
++            if (s)
++                continue;
++            s = 1;
++            PairInfo &pq = P[static_cast<uint32_t>(q)];
++            if (pq.up.writesFlags())
++            {
++                pq.liveFlags = true;
++                if (dist >= 4)
++                    continue;
++            }
++            if (pq.unknownPred)
++                for (int e : exits)
++                    stack.emplace_back(e, std::min(dist + 1, 4));
++            for (int pp : pq.pred)
++                stack.emplace_back(pp, std::min(dist + 1, 4));
++        }
++    }
++    uint32_t liveFmacs = 0, fmacs = 0;
++    for (PairInfo &p : P)
++    {
++        if (allFlags && p.up.writesFlags())
++            p.liveFlags = true;
++        if (p.up.writesFlags())
++            ++fmacs;
++        if (p.liveFlags)
++            ++liveFmacs;
++        p.upperInterp = !p.fallback && (p.up.kind == UpperOp::Clip || p.liveFlags);
++    }
++
++    // Blocks.
++    struct Block
++    {
++        uint32_t start = 0;
++        std::vector<uint32_t> pairs;
++        enum End : uint8_t
++        {
++            Fall,
++            Branch,
++            Ebit
++        } end = Fall;
++    };
++    std::vector<Block> blocks;
++    std::vector<int> blockAt(kPairs, -1);
++    for (uint32_t L = 0; L < kPairs; ++L)
++    {
++        if (!leader[L])
++            continue;
++        Block b;
++        b.start = L;
++        bool ok = true;
++        uint32_t i = L;
++        for (;;)
++        {
++            if (P[i].dt)
++            {
++                ok = false;
++                break;
++            }
++            b.pairs.push_back(i);
++            if (P[i].branch || P[i].ebit)
++            {
++                const uint32_t ds = (i + 1u) & kPairMask;
++                if (P[ds].branch || P[ds].ebit || P[ds].dt || (P[i].branch && P[i].ebit))
++                {
++                    ok = false;
++                    break;
++                }
++                b.pairs.push_back(ds);
++                b.end = P[i].branch ? Block::Branch : Block::Ebit;
++                break;
++            }
++            const uint32_t next = (i + 1u) & kPairMask;
++            if (leader[next] || b.pairs.size() >= kMaxBlockPairs || next == 0u)
++            {
++                b.end = Block::Fall;
++                break;
++            }
++            i = next;
++        }
++        if (!ok)
++            continue;
++        // Skip blocks of zero words (unused code memory).
++        bool used = false;
++        for (uint32_t pi : b.pairs)
++            if (P[pi].d->lower != 0u || P[pi].d->upper != 0u)
++                used = true;
++        if (!used)
++            continue;
++        blockAt[L] = static_cast<int>(blocks.size());
++        blocks.push_back(std::move(b));
++    }
++
++    // Per-pair analyses for the emitted checks / marks.
++    auto backward = [&](uint32_t p, LaneSet &writes, bool &entryNear, uint32_t &shadow)
++    {
++        std::vector<uint32_t> frontier{p}, next;
++        for (int d = 1; d <= 3; ++d)
++        {
++            next.clear();
++            for (uint32_t x : frontier)
++            {
++                if (P[x].unknownPred)
++                    entryNear = true;
++                for (int q : P[x].pred)
++                    next.push_back(static_cast<uint32_t>(q));
++            }
++            std::sort(next.begin(), next.end());
++            next.erase(std::unique(next.begin(), next.end()), next.end());
++            for (uint32_t q : next)
++            {
++                writes |= P[q].hazardWrites;
++                shadow |= P[q].shadowRegs;
++            }
++            frontier.swap(next);
++        }
++    };
++    auto forward = [&](uint32_t p, LaneSet &reads, bool &unknownNear)
++    {
++        std::vector<uint32_t> frontier{p}, next;
++        for (int d = 1; d <= 3; ++d)
++        {
++            next.clear();
++            for (uint32_t x : frontier)
++                for (int s : P[x].succ)
++                {
++                    if (s < 0)
++                        unknownNear = true;
++                    else
++                        next.push_back(static_cast<uint32_t>(s));
++                }
++            std::sort(next.begin(), next.end());
++            next.erase(std::unique(next.begin(), next.end()), next.end());
++            for (uint32_t q : next)
++                reads |= P[q].reads;
++            frontier.swap(next);
++        }
++    };
++
++    uint64_t checksEmitted = 0, checksTotal = 0, marksEmitted = 0, marksTotal = 0;
++    uint32_t compiledPairs = 0, fallbackPairs = 0, interpUppers = 0, interpLowers = 0;
++
++    auto emitStore = [](uint8_t dest, const std::string &target, const char *value)
++    {
++        return fmt("vu1c::St<%u>(%s, %s);", dest, target.c_str(), value);
++    };
++
++    // Lower instruction (compiled pair). Returns false if it must go through execLower.
++    auto emitLower = [&](const PairInfo &p, uint32_t pc, const std::string &bvS, const std::string &bvT,
++                         std::string &out) -> bool
++    {
++        const uint32_t l = p.d->lower;
++        const uint8_t dest = DEST(l);
++        const uint8_t ft = FT(l), fs = FS(l);
++        const uint8_t it = VIT(l), is = VIS(l), id = VID(l);
++        const int imm11 = IMM11(l);
++        const char *sync = "if (v.m_xgkick.active) v.xgSync(); ";
++        if (l == 0u || l == 0x8000033Cu)
++            return true;
++        switch (p.opHi)
++        {
++        case 0x00: // LQ
++            if (ft != 0u && dest != 0u)
++                out += fmt("        { const uint32_t a = vu1c::A(S.vi[%u] + (%d)); %s }\n", is, imm11,
++                           emitStore(dest, fmt("S.vf[%u]", ft), "_mm_loadu_ps(reinterpret_cast<const float *>(M + a))").c_str());
++            return true;
++        case 0x01: // SQ
++            if (dest != 0u)
++                out += fmt("        { const uint32_t a = vu1c::A(S.vi[%u] + (%d)); %svu1c::StW<%u>(M + a, S.vf[%u]); }\n", it,
++                           imm11, sync, dest, fs);
++            return true;
++        case 0x04: // ILW
++        {
++            const int comp = (dest & 8u) ? 0 : (dest & 4u) ? 1 : (dest & 2u) ? 2 : 3;
++            if (it != 0u)
++                out += fmt("        { const uint32_t a = vu1c::A(S.vi[%u] + (%d)); uint32_t w; std::memcpy(&w, M + a + %d, 4); "
++                           "S.vi[%u] = static_cast<int32_t>(static_cast<int16_t>(w & 0xFFFFu)); }\n",
++                           is, imm11, comp * 4, it);
++            return true;
++        }
++        case 0x05: // ISW
++            if (dest != 0u)
++                out += fmt("        { const uint32_t a = vu1c::A(S.vi[%u] + (%d)); %svu1c::StI<%u>(M + a, "
++                           "static_cast<uint32_t>(static_cast<uint16_t>(S.vi[%u] & 0xFFFF))); }\n",
++                           is, imm11, sync, dest, it);
++            return true;
++        case 0x08: // IADDIU
++        case 0x09: // ISUBIU
++        {
++            const int imm = static_cast<int16_t>((l & 0x7FFu) | ((l >> 10) & 0x7800u));
++            if (it != 0u)
++                out += fmt("        S.vi[%u] = static_cast<int16_t>(S.vi[%u] %c %d);\n", it, is, p.opHi == 0x08u ? '+' : '-', imm);
++            return true;
++        }
++        case 0x10: // FCEQ
++            out += fmt("        S.vi[1] = ((S.clip & 0xFFFFFFu) == 0x%06Xu) ? 1 : 0;\n", l & 0xFFFFFFu);
++            return true;
++        case 0x12: // FCAND
++            out += fmt("        S.vi[1] = ((S.clip & 0x%06Xu) != 0u) ? 1 : 0;\n", l & 0xFFFFFFu);
++            return true;
++        case 0x13: // FCOR
++            out += fmt("        S.vi[1] = ((S.clip | 0x%06Xu) == 0xFFFFFFu) ? 1 : 0;\n", l & 0xFFFFFFu);
++            return true;
++        case 0x18: // FMEQ
++            if (it != 0u)
++                out += fmt("        S.vi[%u] = ((S.mac & 0xFFFFu) == static_cast<uint32_t>(static_cast<uint16_t>(S.vi[%u]))) ? 1 : 0;\n", it, is);
++            return true;
++        case 0x1A: // FMAND
++            if (it != 0u)
++                out += fmt("        S.vi[%u] = static_cast<int32_t>(S.mac & static_cast<uint32_t>(static_cast<uint16_t>(S.vi[%u])));\n", it, is);
++            return true;
++        case 0x1B: // FMOR
++            if (it != 0u)
++                out += fmt("        S.vi[%u] = static_cast<int32_t>(S.mac | static_cast<uint32_t>(static_cast<uint16_t>(S.vi[%u])));\n", it, is);
++            return true;
++        case 0x1C: // FCGET
++            if (it != 0u)
++                out += fmt("        S.vi[%u] = static_cast<int32_t>(S.clip & 0x0FFFu);\n", it);
++            return true;
++        case 0x20: // B
++        case 0x21: // BAL
++            if (p.opHi == 0x21u && it != 0u)
++                out += fmt("        S.vi[%u] = %u;\n", it, (pc + 16u) / 8u);
++            return true;
++        case 0x24: // JR
++        case 0x25: // JALR
++            out += fmt("        jt = (static_cast<uint32_t>(static_cast<uint16_t>(S.vi[%u])) * 8u) & 0x3FFFu;\n", is);
++            if (p.opHi == 0x25u && it != 0u)
++                out += fmt("        S.vi[%u] = %u;\n", it, (pc + 16u) / 8u);
++            return true;
++        case 0x28: // IBEQ
++        case 0x29: // IBNE
++            out += fmt("        tk = static_cast<int16_t>(%s) %s static_cast<int16_t>(%s);\n", bvS.c_str(),
++                       p.opHi == 0x28u ? "==" : "!=", bvT.c_str());
++            return true;
++        case 0x2C: case 0x2D: case 0x2E: case 0x2F:
++        {
++            static const char *kCmp[4] = {"<", ">", "<=", ">="};
++            out += fmt("        tk = static_cast<int16_t>(%s) %s 0;\n", bvS.c_str(), kCmp[p.opHi - 0x2Cu]);
++            return true;
++        }
++        case 0x40:
++            break;
++        default:
++            return false;
++        }
++        const uint8_t funct = static_cast<uint8_t>(l & 0x3Fu);
++        switch (funct)
++        {
++        case 0x30: // IADD
++        case 0x31: // ISUB
++            if (id != 0u)
++                out += fmt("        S.vi[%u] = static_cast<int16_t>(S.vi[%u] %c S.vi[%u]);\n", id, is, funct == 0x30u ? '+' : '-', it);
++            return true;
++        case 0x32: // IADDI
++        {
++            const int imm5 = static_cast<int16_t>(static_cast<int32_t>(((l >> 6) & 0x1Fu) << 27) >> 27);
++            if (it != 0u)
++                out += fmt("        S.vi[%u] = static_cast<int16_t>(S.vi[%u] + (%d));\n", it, is, imm5);
++            return true;
++        }
++        case 0x34: // IAND
++        case 0x35: // IOR
++            if (id != 0u)
++                out += fmt("        S.vi[%u] = S.vi[%u] %c S.vi[%u];\n", id, is, funct == 0x34u ? '&' : '|', it);
++            return true;
++        default:
++            break;
++        }
++        if (funct < 0x3Cu)
++            return false;
++        const uint8_t f2 = static_cast<uint8_t>((l & 3u) | ((l >> 4) & 0x7Cu));
++        switch (f2)
++        {
++        case 0x30: // MOVE
++            if (ft != 0u && dest != 0u)
++                out += "        " + emitStore(dest, fmt("S.vf[%u]", ft), fmt("_mm_loadu_ps(S.vf[%u])", fs).c_str()) + "\n";
++            return true;
++        case 0x31: // MR32
++            if (ft != 0u && dest != 0u)
++                out += fmt("        { const __m128 t = _mm_loadu_ps(S.vf[%u]); %s }\n", fs,
++                           emitStore(dest, fmt("S.vf[%u]", ft), "_mm_shuffle_ps(t, t, _MM_SHUFFLE(0, 3, 2, 1))").c_str());
++            return true;
++        case 0x34: // LQI
++            out += fmt("        { const uint32_t a = vu1c::A(S.vi[%u]); ", is);
++            if (ft != 0u && dest != 0u)
++                out += emitStore(dest, fmt("S.vf[%u]", ft), "_mm_loadu_ps(reinterpret_cast<const float *>(M + a))");
++            if (is != 0u)
++                out += fmt(" S.vi[%u] = static_cast<int16_t>(S.vi[%u] + 1);", is, is);
++            out += " (void)a; }\n";
++            return true;
++        case 0x35: // SQI
++            out += fmt("        { const uint32_t a = vu1c::A(S.vi[%u]); ", it);
++            if (dest != 0u)
++                out += fmt("%svu1c::StW<%u>(M + a, S.vf[%u]);", sync, dest, fs);
++            if (it != 0u)
++                out += fmt(" S.vi[%u] = static_cast<int16_t>(S.vi[%u] + 1);", it, it);
++            out += " (void)a; }\n";
++            return true;
++        case 0x36: // LQD
++            out += "        { ";
++            if (is != 0u)
++                out += fmt("S.vi[%u] = static_cast<int16_t>(S.vi[%u] - 1); ", is, is);
++            out += fmt("const uint32_t a = vu1c::A(S.vi[%u]); ", is);
++            if (ft != 0u && dest != 0u)
++                out += emitStore(dest, fmt("S.vf[%u]", ft), "_mm_loadu_ps(reinterpret_cast<const float *>(M + a))");
++            out += " (void)a; }\n";
++            return true;
++        case 0x37: // SQD
++            out += "        { ";
++            if (it != 0u)
++                out += fmt("S.vi[%u] = static_cast<int16_t>(S.vi[%u] - 1); ", it, it);
++            out += fmt("const uint32_t a = vu1c::A(S.vi[%u]); ", it);
++            if (dest != 0u)
++                out += fmt("%svu1c::StW<%u>(M + a, S.vf[%u]);", sync, dest, fs);
++            out += " (void)a; }\n";
++            return true;
++        case 0x38: // DIV
++            out += fmt("        { const float num = vu1c::N1(S.vf[%u][%u]); const float den = vu1c::N1(S.vf[%u][%u]); uint32_t di = 0u; float q;\n"
++                       "          if (den == 0.0f) { di = num == 0.0f ? 0x10u : 0x20u; q = std::signbit(num) != std::signbit(den) ? "
++                       "-std::numeric_limits<float>::max() : std::numeric_limits<float>::max(); }\n"
++                       "          else q = num / den;\n"
++                       "          uint32_t ig = 0u; q = v.normalizeResult(q, ig); v.queueQ(q, 7u, di); }\n",
++                       fs, (l >> 21) & 3u, ft, (l >> 23) & 3u);
++            return true;
++        case 0x39: // SQRT
++            out += fmt("        { const float x = vu1c::N1(S.vf[%u][%u]); v.queueQ(std::sqrt(std::fabs(x)), 7u, x < 0.0f ? 0x10u : 0u); }\n",
++                       ft, (l >> 23) & 3u);
++            return true;
++        case 0x3A: // RSQRT
++            out += fmt("        { const float num = vu1c::N1(S.vf[%u][%u]); const float rad = vu1c::N1(S.vf[%u][%u]);\n"
++                       "          const float den = std::sqrt(std::fabs(rad)); uint32_t di = rad < 0.0f ? 0x10u : 0u; float q = 0.0f;\n"
++                       "          if (den != 0.0f) q = num / den;\n"
++                       "          else { di = num == 0.0f ? 0x10u : 0x20u; q = std::signbit(num) ? -std::numeric_limits<float>::max() : "
++                       "std::numeric_limits<float>::max(); }\n"
++                       "          uint32_t ig = 0u; q = v.normalizeResult(q, ig); v.queueQ(q, 13u, di); }\n",
++                       fs, (l >> 21) & 3u, ft, (l >> 23) & 3u);
++            return true;
++        case 0x3B: // WAITQ
++        case 0x7B: // WAITP
++            return true;
++        case 0x3C: // MTIR
++            if (it != 0u)
++                out += fmt("        { uint32_t b; std::memcpy(&b, &S.vf[%u][%u], 4); S.vi[%u] = static_cast<int32_t>(static_cast<int16_t>(b & 0xFFFFu)); }\n",
++                           fs, (l >> 21) & 3u, it);
++            return true;
++        case 0x3D: // MFIR
++            if (ft != 0u && dest != 0u)
++                out += "        " + emitStore(dest, fmt("S.vf[%u]", ft),
++                                              fmt("_mm_castsi128_ps(_mm_set1_epi32(static_cast<int32_t>(static_cast<int16_t>(S.vi[%u] & 0xFFFF))))", is).c_str()) + "\n";
++            return true;
++        case 0x3E: // ILWR
++        {
++            const int comp = (dest & 8u) ? 0 : (dest & 4u) ? 1 : (dest & 2u) ? 2 : 3;
++            if (it != 0u)
++                out += fmt("        { const uint32_t a = vu1c::A(S.vi[%u]); uint32_t w; std::memcpy(&w, M + a + %d, 4); "
++                           "S.vi[%u] = static_cast<int32_t>(static_cast<int16_t>(w & 0xFFFFu)); }\n",
++                           is, comp * 4, it);
++            return true;
++        }
++        case 0x3F: // ISWR
++            if (dest != 0u)
++                out += fmt("        { const uint32_t a = vu1c::A(S.vi[%u]); %svu1c::StI<%u>(M + a, "
++                           "static_cast<uint32_t>(static_cast<uint16_t>(S.vi[%u] & 0xFFFF))); }\n",
++                           is, sync, dest, it);
++            return true;
++        case 0x64: // MFP
++            if (ft != 0u && dest != 0u)
++                out += "        " + emitStore(dest, fmt("S.vf[%u]", ft), "_mm_set1_ps(S.p)") + "\n";
++            return true;
++        case 0x68: // XTOP
++        case 0x69: // XITOP
++            if (it != 0u)
++                out += fmt("        S.vi[%u] = static_cast<int32_t>(S.%s & 0x3FFu);\n", it, f2 == 0x68u ? "top" : "itop");
++            return true;
++        case 0x6C: // XGKICK (the stall is cKick)
++            out += fmt("        S.pc = 0x%04Xu; v.startXgkick(static_cast<uint32_t>(static_cast<uint16_t>(S.vi[%u]))); v.m_xgkickCycle = v.m_cycle;\n", pc, is);
++            return true;
++        default:
++            return false;
++        }
++    };
++
++    auto emitUpper = [&](const PairInfo &p, std::string &out)
++    {
++        const UpperOp &o = p.up;
++        const uint32_t u = p.d->upper;
++        if (p.upperInterp)
++        {
++            out += fmt("        v.execUpper(0x%08Xu);\n", u);
++            if (o.writesVf0())
++                out += "        S.vf[0][0] = 0.0f; S.vf[0][1] = 0.0f; S.vf[0][2] = 0.0f; S.vf[0][3] = 1.0f;\n";
++            ++interpUppers;
++            return;
++        }
++        if (o.dest == 0u)
++            return;
++        switch (o.kind)
++        {
++        case UpperOp::Arith:
++        {
++            if (!o.toAcc && o.dst == 0u)
++                return; // writes vf0 only; its flags are dead
++            std::string b;
++            switch (o.src)
++            {
++            case UpperOp::Vec: b = fmt("vu1c::N(S.vf[%u])", o.ft); break;
++            case UpperOp::Bc: b = fmt("vu1c::B<%u>(S.vf[%u])", o.bc, o.ft); break;
++            case UpperOp::Q: b = "_mm_set1_ps(vu1c::N1(S.q))"; break;
++            case UpperOp::I: b = "_mm_set1_ps(vu1c::N1(S.i))"; break;
++            }
++            out += fmt("        { const __m128 a = vu1c::N(S.vf[%u]); const __m128 b = %s;", o.fs, b.c_str());
++            const bool acc = o.arith == UpperOp::Madd || o.arith == UpperOp::Msub || o.arith == UpperOp::OpMsub;
++            if (acc)
++                out += " const __m128 c = vu1c::N(S.acc);";
++            const char *expr = "";
++            switch (o.arith)
++            {
++            case UpperOp::Add: expr = "_mm_add_ps(a, b)"; break;
++            case UpperOp::Sub: expr = "_mm_sub_ps(a, b)"; break;
++            case UpperOp::Mul: expr = "_mm_mul_ps(a, b)"; break;
++            case UpperOp::Madd: expr = "_mm_add_ps(c, _mm_mul_ps(a, b))"; break;
++            case UpperOp::Msub: expr = "_mm_sub_ps(c, _mm_mul_ps(a, b))"; break;
++            case UpperOp::Max: expr = "_mm_max_ps(a, b)"; break;
++            case UpperOp::Min: expr = "_mm_min_ps(a, b)"; break;
++            case UpperOp::OpMula: expr = "vu1c::OpMul(a, b)"; break;
++            case UpperOp::OpMsub: expr = "vu1c::OpMsub(c, a, b)"; break;
++            }
++            out += fmt("\n          __m128 r = %s;", expr);
++            if (o.arith != UpperOp::Max && o.arith != UpperOp::Min)
++                out += fmt(" if (vu1c::Bad<%u>(r)) r = VU1Compiled::fix(v, r, 0x%08Xu, %u);", laneMask(o.dest), u, o.dest);
++            out += fmt(" vu1c::St<%u>(%s, r); }\n", o.dest, o.toAcc ? "S.acc" : fmt("S.vf[%u]", o.dst).c_str());
++            return;
++        }
++        case UpperOp::Itof:
++        {
++            if (o.dst == 0u)
++                return;
++            static const char *kDiv[4] = {"", "16.0f", "4096.0f", "32768.0f"};
++            out += fmt("        { __m128 r = _mm_cvtepi32_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(S.vf[%u])));", o.fs);
++            if (o.scale != 0u)
++                out += fmt(" r = _mm_div_ps(r, _mm_set1_ps(%s));", kDiv[o.scale]);
++            out += fmt(" vu1c::St<%u>(S.vf[%u], r); }\n", o.dest, o.dst);
++            return;
++        }
++        case UpperOp::Ftoi:
++        {
++            if (o.dst == 0u)
++                return;
++            static const char *kScale[4] = {"1.0f", "16.0f", "4096.0f", "32768.0f"};
++            out += fmt("        { alignas(16) float t[4]; _mm_store_ps(t, vu1c::N(S.vf[%u]));", o.fs);
++            for (uint32_t c = 0; c < 4u; ++c)
++                if ((o.dest & (8u >> c)) != 0u)
++                    out += fmt(" { const int32_t iv = vu1c::F2I(t[%u], %s); std::memcpy(&S.vf[%u][%u], &iv, 4); }", c, kScale[o.scale], o.dst, c);
++            out += " }\n";
++            return;
++        }
++        case UpperOp::Abs:
++            if (o.dst == 0u)
++                return;
++            out += fmt("        vu1c::St<%u>(S.vf[%u], _mm_and_ps(vu1c::N(S.vf[%u]), _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF))));\n",
++                       o.dest, o.dst, o.fs);
++            return;
++        default:
++            return;
++        }
++    };
++
++    // Emit each block.
++    std::vector<std::string> blockCode(blocks.size());
++    for (size_t bi = 0; bi < blocks.size(); ++bi)
++    {
++        const Block &b = blocks[bi];
++        std::string &out = blockCode[bi];
++        out += fmt("int VU1Compiled::b%04X(VU1Interpreter &v)\n{\n    VU1State &S = v.m_state;\n    uint8_t *const M = v.m_activeVuData;\n"
++                   "    bool tk = false;\n    uint32_t jt = 0u;\n    int32_t ob = 0;\n    (void)M; (void)tk; (void)jt; (void)ob;\n",
++                   b.start * 8u);
++        const size_t n = b.pairs.size();
++        for (size_t k = 0; k < n; ++k)
++        {
++            const uint32_t i = b.pairs[k];
++            const PairInfo &p = P[i];
++            const DecodedInstructionPair &d = *p.d;
++            const uint32_t pc = i * 8u;
++            const bool last = k + 1u == n;
++            const bool prevFallback = k > 0u && P[b.pairs[k - 1u]].fallback;
++            const bool nextFallback = !last && P[b.pairs[k + 1u]].fallback;
++            out += fmt("    // %04X: %08X %08X%s\n", pc, d.lower, d.upper, p.fallback ? " (interpreter)" : "");
++            if (p.fallback)
++            {
++                ++fallbackPairs;
++                out += fmt("    if (const int rc = v.cFallback(0x%04Xu); rc != 0) return rc;\n", pc);
++                continue;
++            }
++            ++compiledPairs;
++            out += "    {\n";
++
++            // Stall: reads a write with latency > distance can reach.
++            LaneSet hazards;
++            bool entryNear = false;
++            uint32_t shadow = 0;
++            backward(i, hazards, entryNear, shadow);
++            const LaneSet checks = entryNear ? p.reads : (p.reads & hazards);
++            checksTotal += p.reads.count();
++            checksEmitted += checks.count();
++            std::string stall;
++            for (uint32_t lane = 0; lane < 128u; ++lane)
++                if (checks.test(lane))
++                    stall += fmt(" r = std::max(r, v.m_vfReady[%u][%u]);", lane >> 2, lane & 3u);
++            for (uint32_t reg = 1; reg < 16u; ++reg)
++                if (checks.test(128u + reg))
++                    stall += fmt(" r = std::max(r, v.m_viReady[%u]);", reg);
++            const Pipeline pipe = d.lowerUsage.pipeline;
++            if (pipe == PipelineFdiv || d.lowerUsage.waitQ)
++                stall += " if (v.m_fdiv.valid) r = std::max(r, v.m_fdiv.readyCycle);";
++            if (pipe == PipelineEfu)
++                stall += " r = std::max(r, v.m_efuResourceReady);";
++            if (d.lowerUsage.waitP)
++                stall += " for (const auto &e : v.m_efu) if (e.valid) r = std::max(r, e.readyCycle);";
++            const bool kick = !d.iBit && pipe == PipelineXgkick;
++            if (kick)
++                out += fmt("        { uint64_t r = v.m_cycle;%s v.cKick(r); }\n", stall.c_str());
++            else if (!stall.empty())
++                out += fmt("        { uint64_t r = v.m_cycle;%s if (r > v.m_cycle) v.cStall(r); }\n", stall.c_str());
++
++            // Branch-read backup: a VI written by this pair with delaysNextBranchRead, read by the next branch.
++            const uint8_t wvi = d.writtenVi;
++            const bool delays = wvi != 0u && d.lowerUsage.delaysNextBranchRead;
++            bool nextReadsOld = false;
++            if (delays && !last && !nextFallback)
++            {
++                const PairInfo &np = P[b.pairs[k + 1u]];
++                if (np.branch && np.cond && ((VIS(np.d->lower) == wvi) || (VIT(np.d->lower) == wvi)))
++                    nextReadsOld = true;
++            }
++            const bool recordBackup = delays && (last || nextFallback);
++            if (nextReadsOld || recordBackup)
++                out += fmt("        ob = S.vi[%u];\n", wvi);
++
++            emitUpper(p, out);
++            if (d.iBit)
++            {
++                float imm = 0.0f;
++                std::memcpy(&imm, &d.lower, sizeof(imm));
++                uint32_t bits = 0;
++                const float normalized = normalizeOperand(imm);
++                std::memcpy(&bits, &normalized, sizeof(bits));
++                out += fmt("        S.i = vu1c::FB(0x%08Xu);\n", bits);
++            }
++            else
++            {
++                // Branch operands: the previous pair's old VI where the hardware reads it.
++                auto branchVi = [&](uint8_t reg) -> std::string
++                {
++                    if (reg == 0u)
++                        return "0";
++                    if (k == 0u || prevFallback)
++                        return fmt("v.readBranchVi(%u)", reg);
++                    const PairInfo &pp = P[b.pairs[k - 1u]];
++                    if (pp.d->writtenVi == reg && pp.d->lowerUsage.delaysNextBranchRead)
++                        return "ob";
++                    return fmt("S.vi[%u]", reg);
++                };
++                std::string lowerCode;
++                if (emitLower(p, pc, branchVi(VIS(d.lower)), branchVi(VIT(d.lower)), lowerCode))
++                    out += lowerCode;
++                else
++                {
++                    ++interpLowers;
++                    out += fmt("        S.pc = 0x%04Xu; v.execLower(0x%08Xu, M, 0x4000u, *v.m_activeGs, v.m_activeMemory, 0x%08Xu);\n",
++                               pc, d.lower, d.upper);
++                    out += "        S.vf[0][0] = 0.0f; S.vf[0][1] = 0.0f; S.vf[0][2] = 0.0f; S.vf[0][3] = 1.0f;\n";
++                }
++            }
++            if (k == 0u || prevFallback)
++                out += "        v.m_viBranchBackupValid = false;\n";
++
++            // Ready marks: VF lanes a reader (or an unknown successor) can reach in time; VI writes always.
++            LaneSet reach;
++            bool unknownNear = false;
++            forward(i, reach, unknownNear);
++            std::string marks;
++            for (uint32_t s = 0; s < d.vfWriteSlotCount; ++s)
++            {
++                const uint8_t slot = d.vfWriteSlots[s];
++                ++marksTotal;
++                if (unknownNear || reach.test(slot))
++                {
++                    ++marksEmitted;
++                    marks += fmt(" v.m_vfReady[%u][%u] = v.m_cycle + %u;", slot >> 2, slot & 3u, d.vfWriteLatency[s]);
++                }
++                if (entryNear || (shadow & (1u << (slot >> 2))) != 0u)
++                    marks += fmt(" v.m_vfLatestWrite[%u][%u] = ++v.m_nextWriteSequence;", slot >> 2, slot & 3u);
++            }
++            if (d.lowerUsage.viWrite & 0xFFFEu)
++                for (uint32_t reg = 1; reg < 16u; ++reg)
++                    if ((d.lowerUsage.viWrite & (1u << reg)) != 0u)
++                        marks += fmt(" v.m_viReady[%u] = v.m_cycle + %u;", reg, d.viLatency);
++            if (!marks.empty())
++                out += "       " + marks + "\n";
++            if (recordBackup)
++                out += fmt("        v.recordViWriteForBranch(%u, ob);\n", wvi);
++            out += "        VU1C_TICK();\n    }\n";
++        }
++
++        // Block exit.
++        const uint32_t lastPair = b.pairs.back();
++        const uint32_t nextPc = ((lastPair + 1u) & kPairMask) * 8u;
++        if (b.end == Block::Branch)
++        {
++            const PairInfo &bp = P[b.pairs[n - 2u]];
++            if (bp.fallback)
++                out += fmt("    return %d;\n", bp.indirect ? 3 : 0);
++            else if (bp.indirect)
++                out += "    S.pc = jt;\n    return 3;\n";
++            else if (bp.cond)
++                out += fmt("    S.pc = tk ? 0x%04Xu : 0x%04Xu;\n    return 0;\n", static_cast<uint32_t>(bp.target) * 8u, nextPc);
++            else
++                out += fmt("    S.pc = 0x%04Xu;\n    return 0;\n", static_cast<uint32_t>(bp.target) * 8u);
++        }
++        else if (b.end == Block::Ebit)
++            out += fmt("    S.pc = 0x%04Xu;\n    return 2;\n", nextPc);
++        else
++            out += fmt("    S.pc = 0x%04Xu;\n    return 0;\n", nextPc);
++        out += "}\n\n";
++    }
++
++    // Write the files.
++    char name[128];
++    std::snprintf(name, sizeof(name), "zz_vu1c_%016llx.h", h);
++    {
++        std::FILE *f = std::fopen(name, "w");
++        if (!f)
++            return;
++        std::fputs(kGeneratedHeader, f);
++        std::fprintf(f, "\nstruct VU1Compiled\n{\n    static __m128 fix(VU1Interpreter &v, __m128 r, uint32_t instr, uint8_t dest);\n");
++        for (const Block &b : blocks)
++            std::fprintf(f, "    static int b%04X(VU1Interpreter &v);\n", b.start * 8u);
++        std::fprintf(f, "};\n");
++        std::fclose(f);
++    }
++    constexpr uint32_t kParts = 8u;
++    for (uint32_t part = 0; part < kParts; ++part)
++    {
++        std::snprintf(name, sizeof(name), "zz_vu1c_%016llx_p%u.cpp", h, part);
++        std::FILE *f = std::fopen(name, "w");
++        if (!f)
++            return;
++        std::fprintf(f, "// GENERATED by PS2X_VU1_EMIT=1 from the game's VU1 microcode (image %016llx). Never commit or publish.\n"
++                        "#include \"zz_vu1c_%016llx.h\"\n\n",
++                     h, h);
++        for (size_t bi = part; bi < blocks.size(); bi += kParts)
++            std::fputs(blockCode[bi].c_str(), f);
++        std::fclose(f);
++    }
++    std::snprintf(name, sizeof(name), "zz_vu1c_%016llx.cpp", h);
++    {
++        std::FILE *f = std::fopen(name, "w");
++        if (!f)
++            return;
++        std::fprintf(f, "// GENERATED by PS2X_VU1_EMIT=1 from the game's VU1 microcode (image %016llx). Never commit or publish.\n"
++                        "// %zu blocks, %u compiled pairs, %u interpreter pairs, %u/%u FMACs with live flags%s, %llu/%llu stall checks,\n"
++                        "// %llu/%llu VF ready marks, %u interpreted uppers, %u interpreted lowers, %zu recorded entries.\n"
++                        "#include \"zz_vu1c_%016llx.h\"\n\n",
++                     h, blocks.size(), compiledPairs, fallbackPairs, liveFmacs, fmacs, allFlags ? " (all: unknown predecessor)" : "",
++                     static_cast<unsigned long long>(checksEmitted), static_cast<unsigned long long>(checksTotal),
++                     static_cast<unsigned long long>(marksEmitted), static_cast<unsigned long long>(marksTotal), interpUppers,
++                     interpLowers, rec.entries.size(), h);
++        std::fprintf(f, "__m128 VU1Compiled::fix(VU1Interpreter &v, __m128 r, uint32_t instr, uint8_t dest)\n{\n"
++                        "    alignas(16) float t[4];\n    _mm_store_ps(t, r);\n    v.cFmacFix(instr, t, dest);\n    return _mm_load_ps(t);\n}\n\n");
++        std::fprintf(f, "namespace\n{\n    const VU1Interpreter::CompiledBlockFn kBlocks[2048] = {\n");
++        for (uint32_t i = 0; i < kPairs; ++i)
++        {
++            if (blockAt[i] >= 0)
++                std::fprintf(f, "        &VU1Compiled::b%04X,\n", i * 8u);
++            else
++                std::fprintf(f, "        nullptr,\n");
++        }
++        std::fprintf(f, "    };\n    const uint8_t kEntryOk[2048] = {");
++        for (uint32_t i = 0; i < kPairs; ++i)
++            std::fprintf(f, "%s%d,", (i % 64u) == 0u ? "\n        " : "", P[i].unknownPred ? 1 : 0);
++        std::fprintf(f, "};\n    const VU1Interpreter::CompiledImage kImage{0x%016llxull, kBlocks, kEntryOk};\n"
++                        "    const bool s_registered = VU1Interpreter::registerCompiled(&kImage);\n}\n",
++                     h);
++        std::fclose(f);
++    }
++    {
++        std::snprintf(name, sizeof(name), "vu1c_entries_%016llx.txt", h);
++        if (std::FILE *f = std::fopen(name, "w"))
++        {
++            for (uint32_t pc : rec.entries)
++                std::fprintf(f, "%04X\n", pc);
++            std::fclose(f);
++        }
++    }
++    std::fprintf(stderr, "[vu1c] wrote zz_vu1c_%016llx.* : %zu blocks, %u compiled + %u interpreter pairs, %u/%u live-flag FMACs%s, "
++                         "checks %llu/%llu, marks %llu/%llu, %zu entries\n",
++                 h, blocks.size(), compiledPairs, fallbackPairs, liveFmacs, fmacs, allFlags ? " (ALL)" : "",
++                 static_cast<unsigned long long>(checksEmitted), static_cast<unsigned long long>(checksTotal),
++                 static_cast<unsigned long long>(marksEmitted), static_cast<unsigned long long>(marksTotal), rec.entries.size());
++}
 diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
-index f19e281..75894d0 100644
+index f19e281..32a4566 100644
 --- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 +++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 @@ -1,4 +1,7 @@
@@ -8367,194 +9916,18 @@ index f19e281..75894d0 100644
      RUNTIME_ERROR(
          "[VU" << (m_unit == Unit::VU1 ? "1" : "0")
                << " reserved " << (upper ? "upper" : "lower")
-@@ -1620,6 +1747,177 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
-     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
- }
- 
-+namespace
-+{
-+    std::vector<std::pair<uint64_t, VU1Interpreter::AotRunFn>> &aotRegistry()
-+    {
-+        static std::vector<std::pair<uint64_t, VU1Interpreter::AotRunFn>> registry;
-+        return registry;
-+    }
-+
-+    uint64_t hashVuCode(const uint8_t *code, uint32_t size)
-+    {
-+        uint64_t hash = 1469598103934665603ull;
-+        for (uint32_t i = 0; i < size; ++i)
-+            hash = (hash ^ code[i]) * 1099511628211ull;
-+        return hash;
-+    }
-+}
-+
-+bool VU1Interpreter::registerAot(uint64_t hash, AotRunFn fn)
-+{
-+    aotRegistry().emplace_back(hash, fn);
-+    return true;
-+}
-+
-+void VU1Interpreter::selectAot(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory)
-+{
-+    static const bool s_aotOn = []() { const char *e = std::getenv("PS2X_VU1_AOT"); return !(e && e[0] == '0'); }();
-+    static const bool s_emit = []() { const char *e = std::getenv("PS2X_VU1_EMIT"); return e && e[0] == '1'; }();
-+    if (!memory || m_unit != Unit::VU1 || vuCode != memory->getVU1Code())
-+    {
-+        m_aotFn = nullptr;
-+        m_aotGeneration = UINT64_MAX;
-+        return;
-+    }
-+    const uint64_t generation = memory->getVU1CodeGeneration();
-+    if (generation == m_aotGeneration && vuCode == m_aotCode)
-+        return;
-+    m_aotGeneration = generation;
-+    m_aotCode = vuCode;
-+    m_aotFn = nullptr;
-+    const uint64_t hash = hashVuCode(vuCode, codeSize);
-+    for (const auto &[entryHash, fn] : aotRegistry())
-+        if (entryHash == hash)
-+            m_aotFn = s_aotOn ? fn : nullptr;
-+    static std::vector<uint64_t> s_reported;
-+    if (std::find(s_reported.begin(), s_reported.end(), hash) == s_reported.end())
-+    {
-+        s_reported.push_back(hash);
-+        std::fprintf(stderr, "[vu1-aot] code image %016llx: %s\n", static_cast<unsigned long long>(hash),
-+                     m_aotFn ? "ahead-of-time code" : "interpreted (no generated code)");
-+        if (s_emit)
-+            emitAotSource(vuCode, codeSize, memory, hash);
-+    }
-+}
-+
-+void VU1Interpreter::emitAotSource(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint64_t hash)
-+{
-+    // Writes zz_vu1_aot_<hash>.cpp (the run loop + registration) and zz_vu1_aot_<hash>_pNN.cpp (kAotParts files of
-+    // per-pair functions) to the working directory. Every used pair is a constant DecodedInstructionPair (taken from
-+    // the decoder itself) and its own function stepPairT<true, upper, lower>: the instruction words as template
-+    // arguments fold the upper/lower instruction switches. (Switches with the pairs inlined made MSVC inline unevenly,
-+    // up to ~80 KB of unfolded code per pair, and one switch over all pairs ran it out of heap.)
-+    constexpr uint32_t kAotParts = 8u;
-+    (void)getDecodedInstructionPairForPc(const_cast<uint8_t *>(vuCode), codeSize, memory, 0u);
-+    const uint32_t pairCount = std::min<uint32_t>(codeSize / 8u, kMaxDecodedPairs);
-+    uint32_t used = 0;
-+    for (uint32_t i = 0; i < pairCount; ++i)
-+    {
-+        uint32_t words[2];
-+        std::memcpy(words, vuCode + i * 8u, sizeof(words));
-+        if (words[0] != 0u || words[1] != 0u)
-+            used = i + 1u;
-+    }
-+    const unsigned long long h = static_cast<unsigned long long>(hash);
-+    const uint32_t perPart = (used + kAotParts - 1u) / kAotParts;
-+    auto header = [&](std::FILE *f)
-+    {
-+        std::fprintf(f, "// GENERATED by PS2X_VU1_EMIT=1 from the game's VU1 microcode (image %016llx). Built from game data:\n"
-+                        "// never commit or publish. Same semantics as the interpreter (stepPairT), with constant decoded pairs.\n"
-+                        "#include \"runtime/ps2_vu1.h\"\n#include \"runtime/gs/ps2_gif_arbiter.h\"\n#include \"runtime/gs/gs_frontend.h\"\n"
-+                        "#include \"runtime/ps2_memory.h\"\n#include \"../lib/vu/ps2_vu1_detail.h\"\n\n#include <algorithm>\n#include <cfenv>\n"
-+                        "#include <cmath>\n#include <cstdio>\n#include <cstring>\n#include <emmintrin.h>\n#include <limits>\n#if defined(_MSC_VER)\n#include <intrin.h>\n#endif\n\n"
-+                        "#include \"../lib/vu/ps2_vu1_upper.inl\"\n#include \"../lib/vu/ps2_vu1_lower.inl\"\n#include \"../lib/vu/ps2_vu1_step.inl\"\n\n",
-+                     h);
-+    };
-+    auto usage = [&](std::FILE *f, const InstructionUsage &u)
-+    {
-+        std::fprintf(f, "{{{{%u,%u},{%u,%u}}},{%u,%u},%u,%u,%u,%u,%u,%u,%u,%u,static_cast<Pipeline>(%u),%d,%d,%d,%d,%d,%d}",
-+                     u.vfRead[0].reg, u.vfRead[0].lanes, u.vfRead[1].reg, u.vfRead[1].lanes, u.vfWrite.reg, u.vfWrite.lanes,
-+                     u.vfReadCount, u.viRead, u.viWrite, u.accRead, u.accWrite, u.latency, u.vfLatency, u.viLatency,
-+                     static_cast<unsigned>(u.pipeline), u.waitQ, u.waitP, u.readsClip, u.writesClip, u.delaysNextBranchRead,
-+                     u.reserved);
-+    };
-+    auto bytes = [&](std::FILE *f, const uint8_t *values, size_t count)
-+    {
-+        std::fputc('{', f);
-+        for (size_t i = 0; i < count; ++i)
-+            std::fprintf(f, i ? ",%u" : "%u", values[i]);
-+        std::fputc('}', f);
-+    };
-+    char name[96];
-+    for (uint32_t part = 0; part < kAotParts; ++part)
-+    {
-+        const uint32_t lo = std::min(used, part * perPart), hi = std::min(used, lo + perPart);
-+        std::snprintf(name, sizeof(name), "zz_vu1_aot_%016llx_p%02u.cpp", h, part);
-+        std::FILE *f = std::fopen(name, "w");
-+        if (!f)
-+            return;
-+        header(f);
-+        std::fprintf(f, "template <>\nvoid VU1Interpreter::aotPartT<0x%016llxull, %uu>(AotStep *steps, const DecodedInstructionPair **pairs)\n{\n",
-+                     h, part);
-+        if (hi > lo)
-+        {
-+            std::fprintf(f, "    static constexpr DecodedInstructionPair kPairs[%u] = {\n", hi - lo);
-+            for (uint32_t i = lo; i < hi; ++i)
-+            {
-+                const DecodedInstructionPair &d = m_decodedCodeCache[i];
-+                std::fprintf(f, "        {0x%08Xu,0x%08Xu,", d.lower, d.upper);
-+                usage(f, d.lowerUsage);
-+                std::fputc(',', f);
-+                usage(f, d.upperUsage);
-+                std::fprintf(f, ",%d,%d,%d,%d,%d,%u,%u,", d.iBit, d.eBit, d.mBit, d.dBit, d.tBit, d.upperVfShadowReg, d.suppressedLowerVf);
-+                bytes(f, d.vfReadSlots.data(), d.vfReadSlots.size());
-+                std::fprintf(f, ",%u,%u,%u,", d.vfReadSlotCount, d.viReadMask, d.accReadComponents);
-+                bytes(f, d.vfWriteSlots.data(), d.vfWriteSlots.size());
-+                std::fputc(',', f);
-+                bytes(f, d.vfWriteLatency.data(), d.vfWriteLatency.size());
-+                std::fprintf(f, ",%u,%u,%u,%u},\n", d.vfWriteSlotCount, d.writtenVi, d.viLatency, d.accWriteComponents);
-+            }
-+            std::fprintf(f, "    };\n    for (uint32_t i = 0; i < %uu; ++i)\n        pairs[%uu + i] = &kPairs[i];\n", hi - lo, lo);
-+            for (uint32_t i = lo; i < hi; ++i)
-+                std::fprintf(f, "    steps[%u] = &VU1Interpreter::stepPairT<true, 0x%08Xu, 0x%08Xu>;\n", i,
-+                             m_decodedCodeCache[i].upper, m_decodedCodeCache[i].lower);
-+        }
-+        else
-+        {
-+            std::fprintf(f, "    (void)steps;\n    (void)pairs;\n");
-+        }
-+        std::fprintf(f, "}\n");
-+        std::fclose(f);
-+    }
-+    std::snprintf(name, sizeof(name), "zz_vu1_aot_%016llx.cpp", h);
-+    std::FILE *f = std::fopen(name, "w");
-+    if (!f)
-+        return;
-+    header(f);
-+    for (uint32_t part = 0; part < kAotParts; ++part)
-+        std::fprintf(f, "template <>\nvoid VU1Interpreter::aotPartT<0x%016llxull, %uu>(AotStep *steps, const DecodedInstructionPair **pairs);\n",
-+                     h, part);
-+    std::fprintf(f, "\ntemplate <>\nint VU1Interpreter::runAotT<0x%016llxull>(uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize,\n"
-+                    "    GS &gs, PS2Memory *memory, uint64_t budgetEnd)\n{\n"
-+                    "    static AotStep s_steps[%u];\n    static const DecodedInstructionPair *s_pairs[%u];\n"
-+                    "    static const bool s_filled = []()\n    {\n",
-+                 h, used, used);
-+    for (uint32_t part = 0; part < kAotParts; ++part)
-+        std::fprintf(f, "        aotPartT<0x%016llxull, %uu>(s_steps, s_pairs);\n", h, part);
-+    std::fprintf(f, "        return true;\n    }();\n    (void)s_filled;\n"
-+                    "    while (m_cycle < budgetEnd && !m_stopRequested)\n    {\n"
-+                    "        if (m_cycle >= m_nextCommitCycle)\n            commitReadyPipelines();\n"
-+                    "        if (m_state.pc + 8u > codeSize)\n            return 1;\n"
-+                    "        const uint32_t index = m_state.pc >> 3;\n"
-+                    "        const int result = ((m_state.pc & 7u) == 0u && index < %uu)\n"
-+                    "            ? (this->*s_steps[index])(*s_pairs[index], vuData, dataSize, gs, memory, codeSize, budgetEnd)\n"
-+                    "            : stepPairT<false>(getDecodedInstructionPairForPc(vuCode, codeSize, memory, m_state.pc), vuData, dataSize, gs,\n"
-+                    "                               memory, codeSize, budgetEnd);\n"
-+                    "        if (result != 0)\n            return result;\n    }\n    return 1;\n}\n\n"
-+                    "namespace\n{\n    const bool s_registered = VU1Interpreter::registerAot(0x%016llxull, &VU1Interpreter::runAotT<0x%016llxull>);\n}\n",
-+                 used, h, h);
-+    std::fclose(f);
-+    std::fprintf(stderr, "[vu1-aot] wrote zz_vu1_aot_%016llx.cpp + %u part files (%u pairs)\n", h, kAotParts, used);
-+}
-+
- void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
-                          uint8_t *vuData, uint32_t dataSize,
-                          GS &gs, PS2Memory *memory, uint32_t maxCycles)
-@@ -1633,195 +1931,29 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1633,195 +1760,31 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
      const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
      const uint64_t budgetEnd = m_cycle + maxCycles;
      bool programEnded = false;
 +    selectAot(vuCode, codeSize, memory);
-+    if (m_aotFn && !m_forceQueuedWrites)
++    if (m_recordEntries)
++        noteEntry(m_state.pc);
++    if (m_compiled && !m_forceQueuedWrites && dataSize == 0x4000u && codeSize == 0x4000u)
 +    {
-+        // Keeps the decode cache (and m_flagsObservable) current for this image, as the interpreter would.
++        // Keeps the decode cache (fallback pairs) current for this image.
 +        (void)getDecodedInstructionPairForPc(vuCode, codeSize, memory, 0u);
-+        programEnded = (this->*m_aotFn)(vuCode, codeSize, vuData, dataSize, gs, memory, budgetEnd) == 2;
++        programEnded = runCompiled(vuCode, codeSize, vuData, dataSize, gs, memory, budgetEnd) == 2;
 +    }
 +    else
      while (m_cycle < budgetEnd && !m_stopRequested)
@@ -8567,16 +9940,12 @@ index f19e281..75894d0 100644
 -        if (decoded.upperUsage.reserved || decoded.lowerUsage.reserved)
 -        {
 -            reportReservedInstruction(decoded.upperUsage.reserved, decoded.upperUsage.reserved ? decoded.upper : decoded.lower);
-+        const DecodedInstructionPair &decoded = getDecodedInstructionPairForPc(vuCode, codeSize, memory, m_state.pc);
-+        const int stepResult = stepPairT<false>(decoded, vuData, dataSize, gs, memory, codeSize, budgetEnd);
-+        if (stepResult == 1)
-             break;
+-            break;
 -        }
 -
 -        uint64_t readyCycle = calculatePairReadyCycle(decoded);
 -        while (readyCycle > m_cycle)
-+        if (stepResult == 2)
-         {
+-        {
 -            if (readyCycle >= budgetEnd)
 -            {
 -                advanceTo(budgetEnd);
@@ -8586,7 +9955,10 @@ index f19e281..75894d0 100644
 -            readyCycle = calculatePairReadyCycle(decoded);
 -        }
 -        if (m_cycle >= budgetEnd)
--            break;
++        const DecodedInstructionPair &decoded = getDecodedInstructionPairForPc(vuCode, codeSize, memory, m_state.pc);
++        const int stepResult = stepPairT<false>(decoded, vuData, dataSize, gs, memory, codeSize, budgetEnd);
++        if (stepResult == 1)
+             break;
 -
 -        uint8_t writtenVi = 0u;
 -        int32_t oldVi = 0;
@@ -8681,7 +10053,8 @@ index f19e281..75894d0 100644
 -                          kAccForwardLatency);
 -        }
 -        if (writtenVi != 0u)
--        {
++        if (stepResult == 2)
+         {
 -            const int32_t newVi = m_state.vi[writtenVi];
 -            m_state.vi[writtenVi] = oldVi;
 -            const uint32_t latency =
@@ -8728,10 +10101,10 @@ index f19e281..75894d0 100644
 -        {
 -            m_state.stoppedByD = m_pendingHaltD;
 -            m_state.stoppedByT = m_pendingHaltT;
--            programEnded = true;
+             programEnded = true;
 -        }
 -        else if (m_state.ebit)
-             programEnded = true;
+-            programEnded = true;
 -        else if (haltBit && !haltBranch)
 -        {
 -            m_state.stoppedByD = dHalt;
@@ -8754,7 +10127,7 @@ index f19e281..75894d0 100644
      }
  
      if (programEnded)
-@@ -1832,6 +1964,18 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1832,7 +1795,21 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
          m_pendingHaltD = false;
          m_pendingHaltT = false;
      }
@@ -8771,8 +10144,11 @@ index f19e281..75894d0 100644
 +        }
 +    }
      m_state.cycles = m_cycle;
++    if (m_recordEntries)
++        maybeEmitCompiled(vuCode, codeSize, memory);
      if (useVuRounding && previousRoundingMode != -1)
          std::fesetround(previousRoundingMode);
+ }
 diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_detail.h b/ps2xRuntime/src/lib/vu/ps2_vu1_detail.h
 index ed0ee71..b975720 100644
 --- a/ps2xRuntime/src/lib/vu/ps2_vu1_detail.h
@@ -9581,10 +10957,10 @@ index 94be789..13338e5 100644
  }
 diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_lower.inl b/ps2xRuntime/src/lib/vu/ps2_vu1_lower.inl
 new file mode 100644
-index 0000000..ac380d4
+index 0000000..a73347f
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/vu/ps2_vu1_lower.inl
-@@ -0,0 +1,784 @@
+@@ -0,0 +1,788 @@
 +// Split out of ps2_vu1_lower.cpp (RAIDOU) so the ahead-of-time VU1 code can inline it with constant
 +// instructions. Included by ps2_vu1_lower.cpp and the generated zz_vu1_aot_*.cpp.
 +#pragma once
@@ -9867,6 +11243,8 @@ index 0000000..ac380d4
 +    {
 +        uint8_t is = VIS(instr);
 +        uint32_t target = ((uint32_t)(uint16_t)m_state.vi[is] * 8u) & pcMask; // jumps read the current VI (see NOTES 6)
++        if (m_recordEntries)
++            noteEntry(target); // RAIDOU: indirect jump targets for the VU1 compiler
 +        m_state.branchPending = true;
 +        m_state.branchTarget = target;
 +        m_state.branchDelay = 1;
@@ -9877,6 +11255,8 @@ index 0000000..ac380d4
 +        uint8_t it = VIT(instr);
 +        uint8_t is = VIS(instr);
 +        uint32_t target = ((uint32_t)(uint16_t)m_state.vi[is] * 8u) & pcMask; // jumps read the current VI (see NOTES 6)
++        if (m_recordEntries)
++            noteEntry(target); // RAIDOU: indirect jump targets for the VU1 compiler
 +        if (it != 0)
 +            m_state.vi[it] = (int32_t)((m_state.pc + 16) / 8);
 +        m_state.branchPending = true;

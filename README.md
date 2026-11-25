@@ -11,8 +11,9 @@ Status: early bring-up. See [NOTES.md](NOTES.md).
 ## Playing
 
 Run `PLAY_RAIDOU.bat` (after building). Saves go to `saves\mc0`; the log is `logs\play_err.txt` (include it with
-bug reports). 3D scenes run at about 33-45 frames per second for now (the game slows down rather than skipping),
-menus, movies and 2D at the full 60.
+bug reports). Field, battles, menus and movies run at the full 60 frames per second when the build includes the
+compiled VU1 code (see "VU1 compiler" in NOTES.md: generated locally from your own disc with `PS2X_VU1_EMIT=1`);
+a few heavy event scenes still drop to 20-45 (the game slows down rather than skipping).
 
 | PS2 | Keyboard |
 |---|---|
@@ -27,7 +28,7 @@ A game pad also works (Xbox layout: A = Cross, B = Circle, X = Square, Y = Trian
 the window can be resized (the picture stays 4:3).
 
 Known issues: see "What's missing" in [NOTES.md](NOTES.md) (in-game music, a garbled strip in the dialogue box,
-3D below full speed).
+some event scenes below full speed).
 
 ## Layout
 
