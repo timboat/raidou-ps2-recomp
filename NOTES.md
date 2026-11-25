@@ -255,6 +255,15 @@ which looks like a VIF parse desync.
     EE thread, the GS thread ~70-100% busy (triangle rasteriser). Next big step: recompile Raidou's VU1 microcode
     ahead of time (it is fixed, loaded from the ELF) instead of interpreting it.
 
+- **Movie choppy after the GS thread (fixed):** with GS work off the EE, the title movie fell from ~23 to ~14
+  pictures/s (it should be 30). Cause: when every EE thread waits, the scheduler slept until the next deadline
+  (usually the vblank) and then ran the IOP for that whole stretch at once, so each EE <-> IOP exchange (movie audio
+  and stream RPCs) took a full idle period. Inline GS work had kept the EE busy and hid it. The idle wait now runs in
+  250 us slices and gives the IOP the elapsed time after each (`PS2X_IDLE_SLICE_US`, 0 = old behaviour): the movie
+  runs at a steady 30.0 pictures/s, better than before the GS thread. Found with `[ipu-gaps]` (pictures came in
+  bursts then 7+ empty vblanks), `[cdst-rate]` (the stream buffer was always full: the game, not the drive, was
+  slow) and `PS2X_GS_ASYNC_MASK` (1 GIF packets, 2 native packed, 4 uploads, 8 register writes, 16 clears).
+
 ## What's missing to be playable (next steps)
 
 1. **Opening event: text and 3D now render** (fixed 2026-11-24; X advances the dialogue: "Elderly voice: As the
