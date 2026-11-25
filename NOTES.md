@@ -296,6 +296,12 @@ which looks like a VIF parse desync.
   - **Saves:** `PS2X_MC_ROOT` sets the memory card folder (default `game\mc0`). `PLAY_RAIDOU.bat` uses
     `saves\mc0`; `tools\test_run.ps1` uses `run\mc0_test`.
   - Name entry: X types, Start moves First -> Last, Start again = Done, then "Is this okay?" defaults to No (Up, X).
+  - **Black screen after the name entry (fixed):** the DMA chain walker stopped after 4096 tags. The next event's
+    VIF1 chain is longer (815 KB), so CHCR showed a REF tag instead of END, and the game (render thread 0x35BED0)
+    took its "chain stopped on a tag interrupt" path: restart the channel, then spin on CSR FINISH forever (6 M CSR
+    reads/s, the game logic thread starved). Cap now 1M tags. Found with `PS2X_PROFILE=1` (`[csr]`, `[ee-threads]`),
+    `PS2X_SAMPLE=1` and `[dma-chain]` logs (VIF1 chains that stop before END). The game now reaches the Kuzunoha
+    Training Hall with player control (field ~32 vblanks/s).
 
 ## What's missing to be playable (next steps)
 
