@@ -264,6 +264,24 @@ which looks like a VIF parse desync.
   bursts then 7+ empty vblanks), `[cdst-rate]` (the stream buffer was always full: the game, not the drive, was
   slow) and `PS2X_GS_ASYNC_MASK` (1 GIF packets, 2 native packed, 4 uploads, 8 register writes, 16 clears).
 
+- **VU1 ahead-of-time code (tried 2026-11-24, correct but slower; shelved, off by default):** Raidou loads one fixed
+  VU1 code image (hash 5b052fb121990f94, 1,884 pairs). The interpreter's per-pair step is now one template,
+  `stepPairT<Aot, Upper, Lower>` (`src/lib/vu/ps2_vu1_step.inl`; `execUpperT` / `execLowerT` bodies in
+  `ps2_vu1_upper.inl` / `ps2_vu1_lower.inl`), used by `run()` as `stepPairT<false>` (same speed as before).
+  `PS2X_VU1_EMIT=1` writes generated C++ for the loaded image to `run/` (`zz_vu1_aot_<hash>.cpp` + 8 part files: each
+  pair as a constant DecodedInstructionPair and its own `stepPairT<true, upper, lower>`, called from a table by
+  pc / 8). Copying them into `deps/PS2Recomp/ps2xRuntime/src/runner/` (kept out of the unity build by CMake) makes
+  `run()` use them while that image is loaded (`[vu1-aot] code image ...: ahead-of-time code`; `PS2X_VU1_AOT=0`
+  interprets anyway). They are built from game data: never commit them (the working copy is in git-ignored
+  `recompiled/vu1/`).
+  - Verified: `PS2X_VU1_VERIFY=1` 60,000 VU1 programs, 0 mismatches; `PS2X_GS_VERIFY=1` 18,000 primitives, 0.
+  - Speed: opening 3D at 15-20 vblanks/s vs 33-45 interpreted (same build). One switch over all pairs ran MSVC
+    out of heap; 64-pair switches made it inline unevenly (up to ~80 KB of unfolded code per pair, 220 MB exe, 5.5
+    vblanks/s); one function per pair is ~10 KB each and the hot loop no longer fits the caches. Samples spread over
+    hundreds of pair functions plus the same pipeline / FMAC helpers. The interpreter's cost is the per-pair hazard
+    and pipeline bookkeeping, which this still does; a real win needs a compiler that schedules stalls, pipelines
+    and flags at generation time (a larger project).
+
 ## What's missing to be playable (next steps)
 
 1. **Opening event: text and 3D now render** (fixed 2026-11-24; X advances the dialogue: "Elderly voice: As the
