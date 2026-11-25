@@ -66,7 +66,25 @@ namespace
         if (s_repeats % 50 == 0)
             std::fprintf(stderr, "[raidou] load %s -> 0x%08X (0x%X bytes)%s\n", name.c_str(), getRegU32(ctx, 4), getRegU32(ctx, 5),
                          s_repeats ? " (repeat)" : "");
+        const uint32_t dest = getRegU32(ctx, 4), size = getRegU32(ctx, 5);
         g_dbgFileRead(rdram, ctx, runtime);
+        // DEBUG: PS2X_DUMP_LOAD=<substring> saves the first chunk of each matching file as run/load_<n>.bin.
+        static const char *s_dumpMatch = std::getenv("PS2X_DUMP_LOAD");
+        if (s_dumpMatch && s_repeats == 0 && name.find(s_dumpMatch) != std::string::npos)
+        {
+            static int s_dumped = 0;
+            if (const uint8_t *p = getConstMemPtr(rdram, dest); p && size <= 0x100000u && s_dumped < 8)
+            {
+                char file[64];
+                std::snprintf(file, sizeof(file), "load_%d.bin", s_dumped++);
+                if (std::FILE *f = std::fopen(file, "wb"))
+                {
+                    std::fwrite(p, 1, size, f);
+                    std::fclose(f);
+                    std::fprintf(stderr, "[raidou] dumped %s to %s\n", name.c_str(), file);
+                }
+            }
+        }
     }
 
     // DEBUG: the readiness check main waits on (0x001D3B70): object type byte [0], state byte [1] (6 = done).

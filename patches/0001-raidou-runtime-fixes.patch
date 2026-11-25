@@ -512,10 +512,10 @@ index a932a5d..de1d3a0 100644
  }
 diff --git a/ps2xIOP/src/emulator/core/iop_spu2.cpp b/ps2xIOP/src/emulator/core/iop_spu2.cpp
 new file mode 100644
-index 0000000..6be662f
+index 0000000..92e1736
 --- /dev/null
 +++ b/ps2xIOP/src/emulator/core/iop_spu2.cpp
-@@ -0,0 +1,666 @@
+@@ -0,0 +1,671 @@
 +#include "iop_spu2.h"
 +
 +#include <algorithm>
@@ -841,9 +841,10 @@ index 0000000..6be662f
 +            v.nax = v.lsa & kAddressMask & ~7u;
 +            if ((flags & kFlagLoopRepeat) == 0u)
 +            {
-+                // A one-shot end: the voice goes silent (ENVX 0).
++                // A one-shot end: the voice goes silent (ENVX 0) but, as on the real SPU2, keeps fetching from LSA:
++                // silent voices still cross loop points and IRQA (RAIDOU: the music streamer waits for that IRQ
++                // after a track is keyed off; with the voice stopped, no later track ever started).
 +                ++g_dbgOneShotEnds;
-+                v.active = false;
 +                v.envelope = Envelope::Off;
 +                v.level = 0;
 +            }
@@ -932,8 +933,9 @@ index 0000000..6be662f
 +        case Envelope::Release:
 +            if (v.level <= 0)
 +            {
++                // Released to zero: silent, but the voice keeps fetching (loop points, IRQA) like the hardware.
 +                v.envelope = Envelope::Off;
-+                v.active = false;
++                v.level = 0;
 +            }
 +            break;
 +        default:
@@ -1059,8 +1061,8 @@ index 0000000..6be662f
 +                for (int core = 0; core < 2; ++core)
 +                {
 +                    const uint32_t cb = static_cast<uint32_t>(core) * kCoreStride;
-+                    std::fprintf(stderr, "[spu2-voices] core%d attr=%04X vmixL=%04X%04X vmixR=%04X%04X mvol=%04X/%04X avol=%04X/%04X\n",
-+                                 core, reg(cb + kAttr), reg(cb + kVmixL + 2u), reg(cb + kVmixL), reg(cb + kVmixR + 2u), reg(cb + kVmixR),
++                    std::fprintf(stderr, "[spu2-voices] core%d attr=%04X irqa=0x%X vmixL=%04X%04X vmixR=%04X%04X mvol=%04X/%04X avol=%04X/%04X\n",
++                                 core, reg(cb + kAttr), address(cb + kIrqa) & kAddressMask, reg(cb + kVmixL + 2u), reg(cb + kVmixL), reg(cb + kVmixR + 2u), reg(cb + kVmixR),
 +                                 reg(kCoreVolumes + core * 0x28u), reg(kCoreVolumes + core * 0x28u + 2u),
 +                                 reg(kCoreVolumes + core * 0x28u + kAvol), reg(kCoreVolumes + core * 0x28u + kAvol + 2u));
 +                    for (int i = 0; i < 24; ++i)
@@ -1069,9 +1071,12 @@ index 0000000..6be662f
 +                        if (!v.active)
 +                            continue;
 +                        const uint32_t p = cb + static_cast<uint32_t>(i) * 0x10u;
-+                        std::fprintf(stderr, "[spu2-voices]   v%d ssa=0x%X lsa=0x%X nax=0x%X pitch=0x%X vol=%04X/%04X adsr=%04X/%04X env=%d level=0x%X\n",
++                        int peak = 0; // RAIDOU-DEBUG: loudest sample of the voice's current ADPCM block
++                        for (int k = 0; k < 28; ++k)
++                            peak = std::max(peak, std::abs(static_cast<int>(v.decoded[k])));
++                        std::fprintf(stderr, "[spu2-voices]   v%d ssa=0x%X lsa=0x%X nax=0x%X pitch=0x%X vol=%04X/%04X adsr=%04X/%04X env=%d level=0x%X blockpeak=%d\n",
 +                                     i, v.ssa, v.lsa, v.nax, reg(p + kPitch), reg(p + kVolL), reg(p + kVolR), reg(p + kAdsr1),
-+                                     reg(p + kAdsr2), static_cast<int>(v.envelope), v.level);
++                                     reg(p + kAdsr2), static_cast<int>(v.envelope), v.level, peak);
 +                    }
 +                }
 +            }
@@ -1597,6 +1602,44 @@ index eed2b61..5861a04 100644
          case 5: // getchar
          case 10:
              setV0(0xFFFFFFFFu);
+diff --git a/ps2xIOP/src/emulator/imports/iop_timrman.cpp b/ps2xIOP/src/emulator/imports/iop_timrman.cpp
+index 3d80897..7334068 100644
+--- a/ps2xIOP/src/emulator/imports/iop_timrman.cpp
++++ b/ps2xIOP/src/emulator/imports/iop_timrman.cpp
+@@ -5,6 +5,8 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cstdio>
++#include <iterator>
+ #include <limits>
+ 
+ namespace ps2x::iop::detail
+@@ -436,6 +438,24 @@ namespace ps2x::iop::detail
+                 continue;
+ 
+             const Callback callback = compareDue ? timer.compareCallback : timer.overflowCallback;
++            {
++                // RAIDOU-DEBUG: hard timer handler calls per timer every ~5 s of IOP time (36.864 MHz).
++                static uint64_t s_calls[8]{};
++                static uint64_t s_windowStart = 0u;
++                const size_t index = static_cast<size_t>(&timer - m_timers.data());
++                if (index < 8u)
++                    ++s_calls[index];
++                if (currentCycle - s_windowStart > 36864000ull * 5u)
++                {
++                    for (size_t t = 0; t < m_timers.size() && t < 8u; ++t)
++                        if (m_timers[t].running || s_calls[t] != 0u)
++                            std::fprintf(stderr, "[iop-timer] timer %zu: %llu calls/5s compare=%u prescale=%u source=%u fn=0x%X\n", t,
++                                         static_cast<unsigned long long>(s_calls[t]), m_timers[t].compare, m_timers[t].prescale,
++                                         m_timers[t].source, m_timers[t].compareCallback.function);
++                    std::fill(std::begin(s_calls), std::end(s_calls), 0u);
++                    s_windowStart = currentCycle;
++                }
++            }
+             timer.compareCycle = UINT64_MAX;
+             timer.overflowCycle = UINT64_MAX;
+             const uint32_t result = callback.function != 0u
 diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
 index e5f63a9..3068534 100644
 --- a/ps2xIOP/src/emulator/iop_emulator.cpp
@@ -6920,7 +6963,7 @@ index 37b6a4d..fecfaa8 100644
  
      if (address == 0x10003020u) // GIF_STAT
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index 45cb9d2..dc87588 100644
+index 45cb9d2..35b488f 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -26,6 +26,9 @@
@@ -7165,7 +7208,7 @@ index 45cb9d2..dc87588 100644
          m_iopSubsystem.reset();
          m_iopHost.reset();
  #if defined(PLATFORM_VITA)
-@@ -605,8 +782,15 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
+@@ -605,9 +782,40 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
      m_iopSubsystem->onSifTransfer(transfer);
  }
  
@@ -7177,11 +7220,37 @@ index 45cb9d2..dc87588 100644
 +
  void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
  {
+-    m_iopSubsystem->runEeCycles(eeCycles);
 +    RaidouProfScope prof{7}; // RAIDOU-DEBUG: IOP emulation time
-     m_iopSubsystem->runEeCycles(eeCycles);
++    // RAIDOU: IOP time never falls behind real time. The SPU2 plays in real time, but the IOP advanced only with
++    // emulated EE time; in 3D scenes (EE at ~50% of real time) the sound driver refilled the music stream rings
++    // (two ~28 ms ADPCM rings on voices 0/1) at half rate and the music came out as near-silence. When the EE
++    // keeps up (menus, movies) this adds nothing. Opt in with PS2X_IOP_REALTIME=1 (not yet shown to fix the music).
++    static const bool s_realTimeFloor = []() { const char *e = std::getenv("PS2X_IOP_REALTIME"); return e && e[0] == '1'; }();
++    uint64_t grant = eeCycles;
++    if (s_realTimeFloor)
++    {
++        static std::chrono::steady_clock::time_point s_start{};
++        static uint64_t s_granted = 0u;
++        const auto now = std::chrono::steady_clock::now();
++        if (s_start == std::chrono::steady_clock::time_point{})
++            s_start = now;
++        const uint64_t elapsedNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - s_start).count());
++        const uint64_t realCycles = elapsedNs / 1000u * 294912u / 1000u; // EE cycles at 294.912 MHz
++        constexpr uint64_t kSlack = 294912u * 4u;   // 4 ms behind is fine
++        constexpr uint64_t kMaxExtra = 294912u * 2u; // catch up at most 2 ms per call
++        if (s_granted + grant + kSlack < realCycles)
++            grant += std::min<uint64_t>(realCycles - kSlack - s_granted - grant, kMaxExtra);
++        // Never bank more than 50 ms of credit (a long stall must not make the IOP sprint afterwards).
++        if (realCycles > s_granted + grant + 294912u * 50u)
++            s_granted = realCycles - grant - 294912u * 50u;
++        s_granted += grant;
++    }
++    m_iopSubsystem->runEeCycles(grant);
  }
  
-@@ -666,7 +850,7 @@ bool PS2Runtime::syncCoreSubsystems()
+ void PS2Runtime::resetIop()
+@@ -666,7 +874,7 @@ bool PS2Runtime::syncCoreSubsystems()
  
      m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
      m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
@@ -7190,7 +7259,7 @@ index 45cb9d2..dc87588 100644
      m_memory.setGifArbiter(&m_gifArbiter);
      m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                   {
-@@ -679,9 +863,75 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -679,9 +887,75 @@ bool PS2Runtime::syncCoreSubsystems()
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
@@ -7269,7 +7338,7 @@ index 45cb9d2..dc87588 100644
                                       cpuContext->vu0_vpu_stat =
                                           (cpuContext->vu0_vpu_stat & ~0x0600u) |
                                           (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-@@ -735,6 +985,7 @@ bool PS2Runtime::initialize(const char *title)
+@@ -735,6 +1009,7 @@ bool PS2Runtime::initialize(const char *title)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
          InitAudioDevice();
          m_audioBackend.setAudioReady(IsAudioDeviceReady());
@@ -7277,7 +7346,7 @@ index 45cb9d2..dc87588 100644
  #endif
          SetTargetFPS(60);
          if (m_debugUiInitCallback)
-@@ -962,7 +1213,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -962,7 +1237,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
          std::lock_guard<std::mutex> lock(m_guestHeapMutex);
          if (!m_guestHeapConfigured)
          {
@@ -7286,7 +7355,7 @@ index 45cb9d2..dc87588 100644
              m_guestHeapSuggestedBase = std::min(suggestedHeapBase, hardLimit);
              m_guestHeapBase = m_guestHeapSuggestedBase;
              m_guestHeapEnd = m_guestHeapSuggestedBase;
-@@ -971,9 +1222,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -971,9 +1246,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
      }
      {
          std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
@@ -7298,7 +7367,7 @@ index 45cb9d2..dc87588 100644
      }
  
      LoadedModule module;
-@@ -1064,6 +1314,13 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+@@ -1064,6 +1338,13 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
          paths.cdRoot = paths.elfDirectory;
          paths.mcRoot = paths.elfDirectory / "mc0";
      }
@@ -7312,7 +7381,7 @@ index 45cb9d2..dc87588 100644
  
      setIoPaths(paths);
  }
-@@ -1622,13 +1879,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
+@@ -1622,13 +1903,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
      {
          normalized &= PS2_RAM_MASK;
      }
@@ -7328,7 +7397,7 @@ index 45cb9d2..dc87588 100644
      if (guestLimit == 0u || guestLimit > hardLimit)
      {
          return hardLimit;
-@@ -1804,6 +2061,16 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
+@@ -1804,6 +2085,16 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
      coalesceGuestHeapLocked();
  }
  
@@ -7345,7 +7414,7 @@ index 45cb9d2..dc87588 100644
  void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
  {
      std::lock_guard<std::mutex> lock(m_guestHeapMutex);
-@@ -2361,6 +2628,11 @@ void PS2Runtime::run()
+@@ -2361,6 +2652,11 @@ void PS2Runtime::run()
      Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
      Texture2D frameTex = LoadTextureFromImage(blank);
      UnloadImage(blank);
@@ -7357,7 +7426,7 @@ index 45cb9d2..dc87588 100644
  
      std::atomic<bool> gameThreadFinished{false};
  
-@@ -2410,6 +2682,10 @@ void PS2Runtime::run()
+@@ -2410,6 +2706,10 @@ void PS2Runtime::run()
                                                 << " gp=0x" << dbgGp
                                                 << " dispfb1=0x" << gs.dispfb1
                                                 << " display1=0x" << gs.display1
@@ -7368,7 +7437,7 @@ index 45cb9d2..dc87588 100644
                                                 << std::dec
                                                 << " activeThreads=" << eeSnapshot.threads.size()
                                                 << " dma=" << curDma
-@@ -2417,6 +2693,19 @@ void PS2Runtime::run()
+@@ -2417,6 +2717,19 @@ void PS2Runtime::run()
                                                 << " gsw=" << curGs
                                                 << " vif=" << curVif
                                                 << std::endl);
@@ -7388,7 +7457,7 @@ index 45cb9d2..dc87588 100644
  
              }
          });
-@@ -2428,11 +2717,19 @@ void PS2Runtime::run()
+@@ -2428,11 +2741,19 @@ void PS2Runtime::run()
          ClearBackground(BLACK);
          const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));

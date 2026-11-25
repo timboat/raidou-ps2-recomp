@@ -302,6 +302,21 @@ which looks like a VIF parse desync.
     reads/s, the game logic thread starved). Cap now 1M tags. Found with `PS2X_PROFILE=1` (`[csr]`, `[ee-threads]`),
     `PS2X_SAMPLE=1` and `[dma-chain]` logs (VIF1 chains that stop before END). The game now reaches the Kuzunoha
     Training Hall with player control (field ~32 vblanks/s).
+  - Walking (left stick) and the first battle (Undead Zombies, sword / gun / guard tutorial) work; battles run at
+    ~42 vblanks/s. The memory card is seen (LOAD GAME: "save data was not found on memory card (8MB) ... slot 1").
+  - Window: 1280x960, 4:3 picture, bilinear scaling (`PS2X_FILTER=nearest`), F11 borderless fullscreen.
+  - **In-game music missing (open):** music is streamed by the IOP driver SDFSDMAN ("sdf_sound_driver": MODMIDI /
+    MODHSYN / MODMSIN, a 240 Hz hard timer at fn 0x619A0 - that timer runs). Tracks are `/soundat3/*.at3`, read by
+    the EE with the sceCdSt API. The title track (op_title.at3) plays: core0 voices 0/1 (SSA 0xF0000 / 0xF0180,
+    pitch 0x1000, hard-panned) loop two ~28 ms ADPCM rings that the driver refills with 0x100-byte DMAs, paced by
+    IRQA moving through the ring. After the title no later track (ayashii.at3, battle01.at3) ever starts: no ring
+    DMAs, no stream voices, IRQA parked at 0xF0080 - the driver looks idle, so the play request (EE SIF cmd 0,
+    0x30 bytes, right after the first 0x8000-byte read) or the IOP-side file read for the new track is the place to
+    look next. Sound effects play. Done meanwhile: SPU2 voices keep fetching after key-off / one-shot ends (as the
+    hardware does; IRQA hits from silent voices), and `PS2X_IOP_REALTIME=1` (opt-in) keeps IOP time from falling
+    behind real time while 3D runs below 60 (the ~28 ms rings would starve). Debug: `[spu2-voices]` now shows irqa
+    and each voice's block peak, `[iop-timer]` hard timer calls per 5 s, `PS2X_DUMP_LOAD=<name>` (override hook; it
+    did not catch the .at3 data, the hooked call is only the request).
 
 ## What's missing to be playable (next steps)
 
