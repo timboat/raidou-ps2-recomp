@@ -4782,7 +4782,7 @@ index 9614016..6da59d1 100644
  
          if (heapSize != 0u && heapSize != 0xFFFFFFFFu)
 diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
-index f0ad507..04197a6 100644
+index f0ad507..ef64f33 100644
 --- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
 +++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
 @@ -1,4 +1,4 @@
@@ -4791,7 +4791,7 @@ index f0ad507..04197a6 100644
  #include "runtime/gs/ps2_gs_common.h"
  #include "runtime/gs/ps2_gs_psmct16.h"
  #include "runtime/gs/ps2_gs_psmct32.h"
-@@ -7,6 +7,13 @@
+@@ -7,16 +7,245 @@
  #include "runtime/gs/ps2_gs_memory.h"
  #include "ps2_log.h"
  #include <atomic>
@@ -4805,7 +4805,8 @@ index f0ad507..04197a6 100644
  #include <algorithm>
  #include <cmath>
  #include <cstdio>
-@@ -14,9 +21,206 @@
+ #include <cstring>
++#include <emmintrin.h>
  #include <fstream>
  #include <iostream>
  #include <stdexcept>
@@ -4897,13 +4898,23 @@ index f0ad507..04197a6 100644
 +                m_rows = rows;
 +                m_bands = bands;
 +                m_nextBand.store(0, std::memory_order_relaxed);
-+                m_remaining = bands;
++                m_remaining.store(bands, std::memory_order_relaxed);
 +                ++m_job;
++                m_jobSeq.store(m_job, std::memory_order_release);
 +            }
-+            m_wake.notify_all();
++            if (m_sleepers.load(std::memory_order_acquire) != 0)
++                m_wake.notify_all();
 +            workBands();
-+            std::unique_lock<std::mutex> lock(m_mutex);
-+            m_done.wait(lock, [this] { return m_remaining == 0; });
++            // RAIDOU: wait for the other bands spinning briefly first (primitives come back to back in heavy scenes;
++            // a condition-variable round trip per primitive cost ~13% of the GS thread), then sleep.
++            for (int spin = 0; spin < kSpinIterations && m_remaining.load(std::memory_order_acquire) != 0; ++spin)
++                _mm_pause();
++            if (m_remaining.load(std::memory_order_acquire) != 0)
++            {
++                std::unique_lock<std::mutex> lock(m_mutex);
++                m_done.wait(lock, [this] { return m_remaining.load(std::memory_order_acquire) == 0; });
++            }
++            std::lock_guard<std::mutex> lock(m_mutex);
 +            m_fn = nullptr;
 +        }
 +
@@ -4941,9 +4952,11 @@ index f0ad507..04197a6 100644
 +                const int last = m_y0 + (m_rows * (band + 1)) / m_bands - 1;
 +                if (first <= last)
 +                    (*m_fn)(first, last);
-+                std::lock_guard<std::mutex> lock(m_mutex);
-+                if (--m_remaining == 0)
++                if (m_remaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
++                {
++                    std::lock_guard<std::mutex> lock(m_mutex);
 +                    m_done.notify_all();
++                }
 +            }
 +        }
 +
@@ -4952,9 +4965,17 @@ index f0ad507..04197a6 100644
 +            uint64_t seen = 0u;
 +            for (;;)
 +            {
++                // Spin a little for the next job before sleeping (bounded: ~50 us of pause instructions).
++                for (int spin = 0; spin < kSpinIterations && m_jobSeq.load(std::memory_order_acquire) == seen; ++spin)
++                    _mm_pause();
 +                {
 +                    std::unique_lock<std::mutex> lock(m_mutex);
-+                    m_wake.wait(lock, [&] { return m_job != seen; });
++                    if (m_job == seen)
++                    {
++                        m_sleepers.fetch_add(1, std::memory_order_acq_rel);
++                        m_wake.wait(lock, [&] { return m_job != seen; });
++                        m_sleepers.fetch_sub(1, std::memory_order_acq_rel);
++                    }
 +                    seen = m_job;
 +                    if (m_stop)
 +                        return;
@@ -4965,6 +4986,8 @@ index f0ad507..04197a6 100644
 +            }
 +        }
 +
++        static constexpr int kSpinIterations = 2000;
++
 +        std::vector<std::thread> m_threads;
 +        std::mutex m_mutex;
 +        std::condition_variable m_wake;
@@ -4974,7 +4997,9 @@ index f0ad507..04197a6 100644
 +        int m_rows = 0;
 +        int m_bands = 0;
 +        std::atomic<int> m_nextBand{0};
-+        int m_remaining = 0;
++        std::atomic<int> m_remaining{0};
++        std::atomic<uint64_t> m_jobSeq{0u};
++        std::atomic<int> m_sleepers{0};
 +        uint64_t m_job = 0u;
 +        bool m_stop = false;
 +    };
@@ -5012,7 +5037,19 @@ index f0ad507..04197a6 100644
  namespace
  {
      float fabsQ(float q)
-@@ -535,6 +739,7 @@ void GSCpuBackend::ResetUnlocked()
+@@ -225,6 +454,11 @@ namespace
+         uint8_t a;
+     };
+ 
++#if defined(_MSC_VER)
++    __forceinline
++#else
++    inline __attribute__((always_inline))
++#endif
+     TextureCombineResult combineTexture(const GSTex0Reg &tex,
+                                         uint8_t vr,
+                                         uint8_t vg,
+@@ -535,6 +769,7 @@ void GSCpuBackend::ResetUnlocked()
      m_clut.fill(0u);
      m_clutCbp.fill(0u);
      m_texturePageCache.Invalidate();
@@ -5020,7 +5057,7 @@ index f0ad507..04197a6 100644
      m_transfer = {};
      m_transfer.direction = 3u;
      m_transferState = {};
-@@ -557,6 +762,14 @@ void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+@@ -557,6 +792,14 @@ void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
      if (!m_vram || (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm)))
          return;
  
@@ -5035,7 +5072,7 @@ index f0ad507..04197a6 100644
      switch (tex0.cld)
      {
      case 0u:
-@@ -645,6 +858,7 @@ void GSCpuBackend::TextureFlush()
+@@ -645,6 +888,7 @@ void GSCpuBackend::TextureFlush()
  {
      std::lock_guard<std::mutex> lock(m_mutex);
      m_texturePageCache.Invalidate();
@@ -5043,7 +5080,7 @@ index f0ad507..04197a6 100644
  }
  
  void GSCpuBackend::Sync(GSSyncReason)
-@@ -670,7 +884,16 @@ uint32_t GSCpuBackend::ReadTextureVramUnlocked(uint32_t psm, uint32_t base, uint
+@@ -670,7 +914,16 @@ uint32_t GSCpuBackend::ReadTextureVramUnlocked(uint32_t psm, uint32_t base, uint
      if (!m_vram)
          return 0u;
  
@@ -5061,7 +5098,7 @@ index f0ad507..04197a6 100644
  }
  
  void GSCpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
-@@ -818,6 +1041,214 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
+@@ -818,6 +1071,231 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
          }
      });
  
@@ -5258,14 +5295,31 @@ index f0ad507..04197a6 100644
 +                ++differing;
 +            }
 +        ++s_checked;
++        // Per texture format (untextured = 63): checked / mismatched, printed every 20,000 primitives.
++        static uint64_t s_checkedBy[64] = {}, s_mismatchedBy[64] = {};
++        const uint32_t formatKey = state.prim.tme ? (ctx.tex0.psm & 0x3Fu) : 63u;
++        ++s_checkedBy[formatKey];
++        if (differing != 0)
++            ++s_mismatchedBy[formatKey];
++        if ((s_checked % 20000u) == 0u)
++        {
++            std::fprintf(stderr, "[gs-verify] by texture format:");
++            for (uint32_t k = 0; k < 64u; ++k)
++                if (s_checkedBy[k] != 0u)
++                    std::fprintf(stderr, " %s%02X=%llu/%llu", k == 63u ? "none" : "psm", k == 63u ? 0u : k,
++                                 static_cast<unsigned long long>(s_mismatchedBy[k]), static_cast<unsigned long long>(s_checkedBy[k]));
++            std::fprintf(stderr, "\n");
++        }
 +        if (differing != 0)
 +        {
 +            ++s_mismatched;
 +            if (s_mismatched <= 30)
-+                std::fprintf(stderr, "[gs-verify] MISMATCH prim type=%u tme=%u abe=%u tpsm=0x%X fpsm=0x%X zpsm=0x%X test=0x%llX alpha=0x%llX: %zu bytes differ, first at 0x%zX (fast %02X generic %02X)\n",
++                std::fprintf(stderr, "[gs-verify] MISMATCH prim type=%u tme=%u abe=%u tpsm=0x%X fpsm=0x%X zpsm=0x%X test=0x%llX alpha=0x%llX: %zu bytes differ, first at 0x%zX (fast %02X generic %02X) tbp=0x%X tbw=%u tw=%u th=%u fbp=0x%X fbw=%u overlap=%d\n",
 +                             static_cast<unsigned>(state.prim.type), state.prim.tme ? 1u : 0u, state.prim.abe ? 1u : 0u,
 +                             ctx.tex0.psm, ctx.frame.psm, ctx.zbuf.psm, static_cast<unsigned long long>(ctx.test),
-+                             static_cast<unsigned long long>(ctx.alpha), differing, first, fastResult[first], m_vram[first]);
++                             static_cast<unsigned long long>(ctx.alpha), differing, first, fastResult[first], m_vram[first],
++                             ctx.tex0.tbp0, ctx.tex0.tbw, ctx.tex0.tw, ctx.tex0.th, ctx.frame.fbp, ctx.frame.fbw,
++                             textureOverlapsTarget(state) ? 1 : 0);
 +        }
 +        if ((s_checked % 2000u) == 0u)
 +            std::fprintf(stderr, "[gs-verify] %llu primitives checked, %llu mismatched\n",
@@ -5276,7 +5330,7 @@ index f0ad507..04197a6 100644
      switch (state.prim.type)
      {
      case GS_PRIM_SPRITE:
-@@ -846,6 +1277,354 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
+@@ -846,6 +1324,444 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
      }
  }
  
@@ -5285,6 +5339,11 @@ index f0ad507..04197a6 100644
 +// through per-pixel function pointers for every VRAM access. For the common 32-bit layouts (frame CT32/CT24, depth
 +// Z32/Z24, texture CT32/CT24) the state is decoded once per primitive and addresses are computed inline from the page
 +// tables, once per pixel for read-modify-write. Results match the generic path bit for bit; PS2X_GS_FAST=0 disables it.
++namespace GSMem
++{
++    const u16 *PageTable4(); // ps2_gs_memory.cpp (RAIDOU)
++}
++
 +namespace
 +{
 +    constexpr uint32_t kVramMask32 = 4u * 1024u * 1024u - 4u;
@@ -5313,6 +5372,17 @@ index f0ad507..04197a6 100644
 +    inline void store32(uint8_t *vram, uint32_t offset, uint32_t value)
 +    {
 +        std::memcpy(vram + offset, &value, 4);
++    }
++
++    // RAIDOU: PS2X_GS_NEWTEX=0 turns off the 2026-11-25 texture fast paths (PSMT4, decoded palette, SSE bilinear).
++    bool newTexEnabled()
++    {
++        static const bool enabled = []
++        {
++            const char *setting = std::getenv("PS2X_GS_NEWTEX");
++            return !(setting && setting[0] == '0');
++        }();
++        return enabled;
 +    }
 +
 +    bool fastPathEnabled()
@@ -5492,9 +5562,13 @@ index f0ad507..04197a6 100644
 +    {
 +        bool enabled = false;
 +        bool indexed8 = false;
++        bool indexed4 = false; // PSMT4 (RAIDOU)
++        bool paletteReady = false;
 +        const uint8_t *vram = nullptr;
 +        const uint16_t *table = nullptr;
 +        const uint16_t *clut = nullptr;
++        // Decoded CLUT (lookupClut / lookupClut4 results) for large primitives: built once instead of per texel.
++        uint32_t palette[256];
 +        uint8_t cpsm = 0, csm = 0, csa = 0;
 +        uint32_t tbp = 0, tbw = 1;
 +        uint8_t psm = 0;
@@ -5510,17 +5584,19 @@ index f0ad507..04197a6 100644
 +            const auto &ctx = state.context;
 +            psm = ctx.tex0.psm;
 +            indexed8 = psm == GS_PSM_T8;
++            indexed4 = psm == GS_PSM_T4 && newTexEnabled();
++            paletteReady = false;
 +            cpsm = ctx.tex0.cpsm;
 +            csm = ctx.tex0.csm;
 +            csa = ctx.tex0.csa;
 +            const bool clutOk = cpsm == GS_PSM_CT32 || cpsm == GS_PSM_CT24 || cpsm == GS_PSM_CT16 || cpsm == GS_PSM_CT16S;
 +            enabled = fastPathEnabled() && vramBase && state.prim.tme &&
-+                      (psm == GS_PSM_CT32 || psm == GS_PSM_CT24 || (indexed8 && clutOk && clutBase));
++                      (psm == GS_PSM_CT32 || psm == GS_PSM_CT24 || ((indexed8 || indexed4) && clutOk && clutBase));
 +            if (!enabled)
 +                return;
 +            vram = vramBase;
 +            clut = clutBase;
-+            table = indexed8 ? GSMem::PageTable8() : GSMem::PageTable32(false);
++            table = indexed8 ? GSMem::PageTable8() : indexed4 ? GSMem::PageTable4() : GSMem::PageTable32(false);
 +            tbp = ctx.tex0.tbp0;
 +            tbw = ctx.tex0.tbw;
 +            texa = state.texa;
@@ -5537,16 +5613,41 @@ index f0ad507..04197a6 100644
 +            fst = state.prim.fst;
 +        }
 +
++        // Large primitives decode the CLUT once (RAIDOU): area = pixels the primitive may cover.
++        void prepare(int64_t area)
++        {
++            if (!enabled || !(indexed8 || indexed4) || area < 1024 || !newTexEnabled())
++                return;
++            const uint32_t count = indexed4 ? 16u : 256u;
++            for (uint32_t i = 0; i < count; ++i)
++                palette[i] = indexed4 ? lookupClut4(static_cast<uint8_t>(i)) : lookupClut(static_cast<uint8_t>(i));
++            paletteReady = true;
++        }
++
 +        inline uint32_t texel(int u, int v) const
 +        {
-+            u = wrapTextureCoordinate(u, texW, wrapU, minU, maxU);
-+            v = wrapTextureCoordinate(v, texH, wrapV, minV, maxV);
++            return texelWrapped(wrapTextureCoordinate(u, texW, wrapU, minU, maxU), wrapTextureCoordinate(v, texH, wrapV, minV, maxV));
++        }
++
++        // A texel at already wrapped coordinates.
++        inline uint32_t texelWrapped(int u, int v) const
++        {
++            if (indexed4)
++            {
++                // PSMT4: 128x128-pixel pages of 32 blocks, 4 bits per pixel; a page row spans tbw / 2 pages.
++                const uint32_t page = (tbp >> 5) + (static_cast<uint32_t>(v) >> 7) * ((tbw * 64u) / 128u) + (static_cast<uint32_t>(u) >> 7);
++                const uint32_t pixel = page * 16384u + table[((tbp & 31u) * 128u + (static_cast<uint32_t>(v) & 127u)) * 128u + (static_cast<uint32_t>(u) & 127u)];
++                const uint32_t bits = pixel * 4u;
++                const uint8_t index = static_cast<uint8_t>((vram[(bits >> 3) & (4u * 1024u * 1024u - 1u)] >> (bits & 7u)) & 0x0Fu);
++                return paletteReady ? palette[index] : lookupClut4(index);
++            }
 +            if (indexed8)
 +            {
 +                // PSMT8: 128x64-pixel pages of 32 blocks; a page row spans tbw / 2 pages.
 +                const uint32_t page = (tbp >> 5) + (static_cast<uint32_t>(v) >> 6) * ((tbw * 64u) / 128u) + (static_cast<uint32_t>(u) >> 7);
 +                const uint32_t pixel = page * 8192u + table[((tbp & 31u) * 64u + (static_cast<uint32_t>(v) & 63u)) * 128u + (static_cast<uint32_t>(u) & 127u)];
-+                return lookupClut(vram[pixel & (4u * 1024u * 1024u - 1u)]);
++                const uint8_t index = vram[pixel & (4u * 1024u * 1024u - 1u)];
++                return paletteReady ? palette[index] : lookupClut(index);
 +            }
 +            // ReadTexture passes tbw straight to the layout (tbw 0 addresses as width 0).
 +            const uint32_t page = (tbp >> 5) + (static_cast<uint32_t>(v) >> 5) * tbw + (static_cast<uint32_t>(u) >> 6);
@@ -5578,6 +5679,42 @@ index f0ad507..04197a6 100644
 +            default:
 +                return applyTexa(texa, cpsm, Rgba5551ToRgba8888(clut[clutIndex]));
 +            }
++        }
++
++        // Same as GSCpuBackend::LookupCLUT for a 4-bit index (no CSM1 block remap).
++        inline uint32_t lookupClut4(uint8_t index) const
++        {
++            const bool sixteenBit = cpsm == GS_PSM_CT16 || cpsm == GS_PSM_CT16S;
++            const uint32_t clutBase = (static_cast<uint32_t>(csa) & (sixteenBit ? 0x1Fu : 0x0Fu)) << 4u;
++            const uint32_t clutIndex = (clutBase + (static_cast<uint32_t>(index) & 0x0Fu)) & (sixteenBit ? 0x1FFu : 0x0FFu);
++            switch (cpsm)
++            {
++            case GS_PSM_CT32:
++                return applyTexa(texa, cpsm, static_cast<uint32_t>(clut[clutIndex]) | (static_cast<uint32_t>(clut[clutIndex + 256u]) << 16u));
++            case GS_PSM_CT24:
++                return applyTexa(texa, cpsm, (static_cast<uint32_t>(clut[clutIndex]) | (static_cast<uint32_t>(clut[clutIndex + 256u]) << 16u)) & 0x00FFFFFFu);
++            default:
++                return applyTexa(texa, cpsm, Rgba5551ToRgba8888(clut[clutIndex]));
++            }
++        }
++
++        // lerp() on all four channels at once (RAIDOU): the same float operations per lane, so the same bytes.
++        static inline uint32_t lerp4(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, float fx, float fy)
++        {
++            const __m128i zero = _mm_setzero_si128();
++            auto widen = [&](uint32_t c)
++            {
++                return _mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(c)), zero), zero));
++            };
++            const __m128 a = widen(c00), b = widen(c10), c = widen(c01), d = widen(c11);
++            const __m128 vx = _mm_set1_ps(fx), vy = _mm_set1_ps(fy);
++            const __m128 top = _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), vx));
++            const __m128 bottom = _mm_add_ps(c, _mm_mul_ps(_mm_sub_ps(d, c), vx));
++            const __m128 value = _mm_add_ps(_mm_add_ps(top, _mm_mul_ps(_mm_sub_ps(bottom, top), vy)), _mm_set1_ps(0.5f));
++            // fastFloor for value >= 0 is truncation; clampU8 is the saturating packs.
++            const __m128i i32 = _mm_cvttps_epi32(value);
++            const __m128i i16 = _mm_packs_epi32(i32, i32);
++            return static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(i16, i16)));
 +        }
 +
 +        static inline uint8_t lerp(uint8_t c00, uint8_t c10, uint8_t c01, uint8_t c11, float fx, float fy)
@@ -5612,12 +5749,19 @@ index f0ad507..04197a6 100644
 +            const int v0 = fastFloor(sampleV);
 +            const float fx = sampleU - static_cast<float>(u0);
 +            const float fy = sampleV - static_cast<float>(v0);
-+            const uint32_t c00 = texel(u0, v0);
++            // Each coordinate wraps once (RAIDOU): the same four texels as texel(u0..u0+1, v0..v0+1).
++            const int wu0 = wrapTextureCoordinate(u0, texW, wrapU, minU, maxU);
++            const int wv0 = wrapTextureCoordinate(v0, texH, wrapV, minV, maxV);
++            const uint32_t c00 = texelWrapped(wu0, wv0);
 +            if (fx == 0.0f && fy == 0.0f)
 +                return c00;
-+            const uint32_t c10 = texel(u0 + 1, v0);
-+            const uint32_t c01 = texel(u0, v0 + 1);
-+            const uint32_t c11 = texel(u0 + 1, v0 + 1);
++            const int wu1 = wrapTextureCoordinate(u0 + 1, texW, wrapU, minU, maxU);
++            const int wv1 = wrapTextureCoordinate(v0 + 1, texH, wrapV, minV, maxV);
++            const uint32_t c10 = texelWrapped(wu1, wv0);
++            const uint32_t c01 = texelWrapped(wu0, wv1);
++            const uint32_t c11 = texelWrapped(wu1, wv1);
++            if (newTexEnabled())
++                return lerp4(c00, c10, c01, c11, fx, fy);
 +            uint32_t out = 0u;
 +            for (int shift = 0; shift < 32; shift += 8)
 +                out |= static_cast<uint32_t>(lerp(static_cast<uint8_t>(c00 >> shift), static_cast<uint8_t>(c10 >> shift),
@@ -5631,7 +5775,7 @@ index f0ad507..04197a6 100644
  void GSCpuBackend::WritePixel(const GSDrawState &state, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog)
  {
      const auto &ctx = state.context;
-@@ -1161,6 +1940,7 @@ uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t,
+@@ -1161,6 +2077,7 @@ uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t,
  
  void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
  {
@@ -5639,7 +5783,7 @@ index f0ad507..04197a6 100644
      const GSDrawState &state = batch.state;
      const GSVertex &v0 = batch.vertices[0];
      const GSVertex &v1 = batch.vertices[1];
-@@ -1175,9 +1955,13 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1175,9 +2092,13 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
      int y1 = static_cast<int>(v1.y) - ofy;
      u32 z1 = static_cast<u32>(v1.z);
  
@@ -5655,7 +5799,7 @@ index f0ad507..04197a6 100644
          std::swap(y0, y1);
  
      const int unclippedX0 = x0;
-@@ -1203,6 +1987,11 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1203,6 +2124,12 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
  
      uint8_t r = v1.r, g = v1.g, b = v1.b, a = v1.a;
  
@@ -5663,11 +5807,12 @@ index f0ad507..04197a6 100644
 +    fastPipe.init(state, m_vram);
 +    FastTexture fastTex;
 +    fastTex.init(state, m_vram, m_clut.data());
++    fastTex.prepare(static_cast<int64_t>(drawX1 - drawX0 + 1) * (drawY1 - drawY0 + 1));
 +
      if (state.prim.tme)
      {
          const auto &tex = ctx.tex0;
-@@ -1227,6 +2016,11 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1227,6 +2154,11 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
              v1f = (v1.t / q1) * static_cast<float>(texH);
          }
  
@@ -5679,7 +5824,7 @@ index f0ad507..04197a6 100644
          float spriteW = static_cast<float>(spanX);
          float spriteH = static_cast<float>(spanY);
          if (spriteW < 1.0f)
-@@ -1234,7 +2028,8 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1234,7 +2166,8 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
          if (spriteH < 1.0f)
              spriteH = 1.0f;
  
@@ -5689,7 +5834,7 @@ index f0ad507..04197a6 100644
          {
              float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
              float texVf = v0f + (v1f - v0f) * ty;
-@@ -1250,11 +2045,14 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1250,11 +2183,14 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
                      const int fixedV = static_cast<int>((texVf * 16.0f) + 0.5f);
                      const uint16_t sampleU = static_cast<uint16_t>(clampInt(fixedU, 0, 0xFFFF));
                      const uint16_t sampleV = static_cast<uint16_t>(clampInt(fixedV, 0, 0xFFFF));
@@ -5706,7 +5851,7 @@ index f0ad507..04197a6 100644
                  }
  
                  uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
-@@ -1263,20 +2061,32 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1263,20 +2199,32 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
                  uint8_t ta = static_cast<uint8_t>((texel >> 24) & 0xFF);
  
                  const TextureCombineResult color = combineTexture(tex, r, g, b, a, tr, tg, tb, ta);
@@ -5743,7 +5888,7 @@ index f0ad507..04197a6 100644
      const GSDrawState &state = batch.state;
      const GSVertex &v0 = batch.vertices[0];
      const GSVertex &v1 = batch.vertices[1];
-@@ -1311,10 +2121,48 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+@@ -1311,10 +2259,49 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
      const float invAbsDenom = 1.0f / std::fabs(denom);
      constexpr float kEdgeEpsilon = 1.0e-4f;
  
@@ -5752,6 +5897,7 @@ index f0ad507..04197a6 100644
 +    fastPipe.init(state, m_vram);
 +    FastTexture fastTex;
 +    fastTex.init(state, m_vram, m_clut.data());
++    fastTex.prepare(static_cast<int64_t>(maxX - minX + 1) * (maxY - minY + 1));
 +
 +    runRows(state, minY, maxY, maxX - minX + 1, [&](int rowFirst, int rowLast) {
 +    for (int y = rowFirst; y <= rowLast; ++y)
@@ -5794,7 +5940,7 @@ index f0ad507..04197a6 100644
          {
              float px = static_cast<float>(x) + 0.5f;
  
-@@ -1367,7 +2215,7 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+@@ -1367,7 +2354,7 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
                      iv = 0;
                  }
  
@@ -5803,11 +5949,14 @@ index f0ad507..04197a6 100644
  
                  uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
                  uint8_t tg = static_cast<uint8_t>((texel >> 8) & 0xFF);
-@@ -1388,9 +2236,13 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+@@ -1387,10 +2374,15 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+                 a = color.a;
              }
  
-             const uint8_t fog = clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
+-            const uint8_t fog = clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
 -            WritePixel(state, x, y, static_cast<u32>(z + 0.5), r, g, b, a, fog);
++            // The fog value is only used with FGE (RAIDOU: skip the interpolation otherwise).
++            const uint8_t fog = state.prim.fge ? clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2)) : 0u;
 +            if (fastPipe.enabled)
 +                fastPipe.write(x, y, static_cast<u32>(z + 0.5), r, g, b, a, fog);
 +            else
@@ -5818,7 +5967,7 @@ index f0ad507..04197a6 100644
  }
  
  void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
-@@ -1463,6 +2315,17 @@ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
+@@ -1463,6 +2455,17 @@ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
  void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
  {
      std::lock_guard<std::mutex> lock(m_mutex);
@@ -5836,7 +5985,7 @@ index f0ad507..04197a6 100644
      m_transfer = command;
      m_transferState.x = command.trxpos.dsax;
      m_transferState.y = command.trxpos.dsay;
-@@ -1479,6 +2342,27 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
+@@ -1479,6 +2482,27 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
  
  void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
  {
@@ -6604,10 +6753,10 @@ index 9281d5f..aa3d4d2 100644
      const GSContext &ctx = state.context;
      if (m_hasPreferredDisplaySource && ctx.frame.fbp == m_preferredDisplayDestFbp)
 diff --git a/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp b/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp
-index a8f9fa8..12edf9e 100644
+index a8f9fa8..0e670dc 100644
 --- a/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp
 +++ b/ps2xRuntime/src/lib/gs/ps2_gs_memory.cpp
-@@ -255,6 +255,16 @@ namespace GSMem
+@@ -255,6 +255,22 @@ namespace GSMem
          }
      }
  
@@ -6619,6 +6768,12 @@ index a8f9fa8..12edf9e 100644
 +    const u16* PageTable8()
 +    {
 +        return &PageTableP8[0][0][0];
++    }
++
++    // RAIDOU: PSMT4 [block 0-31][y 0-127][x 0-127] -> pixel index in the page (declared where used).
++    const u16* PageTable4()
++    {
++        return &PageTableP4[0][0][0];
 +    }
 +
      void WriteCT32(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value)
