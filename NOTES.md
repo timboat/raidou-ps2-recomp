@@ -333,6 +333,21 @@ which looks like a VIF parse desync.
 
 ## What's missing to be playable (next steps)
 
+**State 2026-11-25 (f3cf10a): playable from NEW GAME through the opening, name entry and into the Kuzunoha Training
+Hall tutorial battle** (`PLAY_RAIDOU.bat`). Open items, most important first:
+
+- **In-game music:** the title track plays, later tracks (event / battle streams) never start; MIDI and sound
+  effects work. See "In-game music missing" above: the stream is fed by EE code via SDRDRV, start there.
+- **Speed:** 3D runs below 60 vblanks/s (opening event ~25-33, field ~32, battle ~42; the game slows down rather
+  than skipping). The EE thread is ~80% VU1 interpreter in the field (run loop 29%, execute 18%, pipeline commits
+  9%, exact FMAC flags ~17%). Ideas: VU1 on its own thread (VIF1 DMA is copied at kick, so the EE could run on),
+  MAC-flag liveness (only 3 FMAND readers in the image, no status readers), inlining the FMAC helpers.
+- **Garbled strip** along the bottom of the dialogue box (dark vertical bars; GS verify shows the rasteriser is
+  consistent, so it's the texture data / CLUT; `PS2X_PRIMDUMP=1` to dump the box's primitives).
+- Saving untested (the card is seen as formatted and empty; saves go to `saves\mc0`).
+
+Older history of this section:
+
 1. **Opening event: text and 3D now render** (fixed 2026-11-24; X advances the dialogue: "Elderly voice: As the
    sun shines above, it casts shadows ..."). Three bugs:
    - **VF0 per thread:** `R5900Context()` zeroed VU0 VF0, and only the main context set it to (0,0,0,1). Game
