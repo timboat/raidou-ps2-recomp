@@ -324,6 +324,21 @@ which looks like a VIF parse desync.
     target), never reached by earlier verify runs. Likely the generic path's thread-local 8 KB texture page cache
     (refreshed only on TEXFLUSH) reading a texture the game redraws; the fast path reads VRAM directly. Unexplained.
 
+- **GS rasteriser, round 5 (2026-11-25):**
+  - **Triangle loop, four pixels at a time** (`drawTriangleSpanSse`): barycentric weights, the edge test, z (double),
+    colours, fog, S/T/Q (or U/V), 1/Q and the bilinear coordinate / fraction maths in SSE, with the same float /
+    double operations in the same order as the scalar loop (no FMA), so the output is identical; texel fetch,
+    combine and the pixel write stay per pixel. Used when FastPipe (and FastTexture, if textured) apply;
+    `PS2X_GS_NEWTRI=0` = old scalar loop. Verify: 0 mismatches in CT32 / CT24 / T4 / untextured,
+    T8 still the pre-existing ~2% (837/40,801).
+  - **Row pool race (fixed):** bands were handed out by a counter that the next primitive reset after setting its
+    band count, so a worker still leaving the previous primitive could take a band of the next one before the reset
+    (drawn twice, `remaining` decremented once too often or into the old counter). One test run (177) hung at
+    ~20 s with frames stopped and the process alive; most likely this. Bands are now claimed by a compare-exchange on
+    a (job number, next band) ticket, job parameters in two parity slots. No hang in the next 4 runs.
+  - A/B on the same build (runs 180 / 181, NEWTRI=0): opening explosion 41-57 -> 48-60 (mostly 60), fire scene
+    25-38 (avg ~31) -> 31-45 (avg ~37) vblanks/s. The GS thread is still ~90% busy there.
+
 - **Toward playable (2026-11-25):**
   - **Name entry flickered** between the menu and its light-ray background. The host window thread latched the
     displayed frame whenever it saw a new vblank, at an arbitrary point in the EE's next frame; with the GS thread a
@@ -386,10 +401,10 @@ Hall tutorial battle** (`PLAY_RAIDOU.bat`). Open items, most important first:
 - **In-game music:** the title track plays, later tracks (event / battle streams) never start; MIDI and sound
   effects work. See "In-game music missing" above: the stream is fed by EE code via SDRDRV, start there.
 - **Speed:** with the VU1 compiler (see "VU1 compiler" above) the Training Hall field and the tutorial battle run at
-  a steady 60 vblanks/s. Still below 60: the opening event's fire scene (~30-46 for ~45 s; the early explosion is
-  41-60), **GS-bound** (see "GS rasteriser, round 4"): ~50 M bilinear-filtered, blended, depth-tested pixels/s of
+  a steady 60 vblanks/s. Still below 60: the opening event's fire scene (~31-45 for ~45 s; the early explosion is
+  48-60), **GS-bound** (see "GS rasteriser, round 4 / 5"): ~50 M bilinear-filtered, blended, depth-tested pixels/s of
   8/4-bit palette trifans on 4 threads. Next: more band threads (`PS2X_GS_THREADS`, default 3 extra; not raised by
-  default because of this PC's power cuts), a specialised triangle loop, or a GPU GS path.
+  default because of this PC's power cuts), templated span loops per draw mode, or a GPU GS path.
 - **Garbled strip** along the bottom of the dialogue box (dark vertical bars; GS verify shows the rasteriser is
   consistent, so it's the texture data / CLUT; `PS2X_PRIMDUMP=1` to dump the box's primitives).
 - Saving untested (the card is seen as formatted and empty; saves go to `saves\mc0`).

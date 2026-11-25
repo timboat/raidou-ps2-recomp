@@ -13,7 +13,7 @@ Status: early bring-up. See [NOTES.md](NOTES.md).
 Run `PLAY_RAIDOU.bat` (after building). Saves go to `saves\mc0`; the log is `logs\play_err.txt` (include it with
 bug reports). Field, battles, menus and movies run at the full 60 frames per second when the build includes the
 compiled VU1 code (see "VU1 compiler" in NOTES.md: generated locally from your own disc with `PS2X_VU1_EMIT=1`);
-one heavy event scene still drops to 30-46 (the game slows down rather than skipping).
+one heavy event scene still drops to 31-45 (the game slows down rather than skipping).
 
 | PS2 | Keyboard |
 |---|---|

@@ -4782,7 +4782,7 @@ index 9614016..6da59d1 100644
  
          if (heapSize != 0u && heapSize != 0xFFFFFFFFu)
 diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
-index f0ad507..ef64f33 100644
+index f0ad507..2fe7191 100644
 --- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
 +++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
 @@ -1,4 +1,4 @@
@@ -4791,7 +4791,7 @@ index f0ad507..ef64f33 100644
  #include "runtime/gs/ps2_gs_common.h"
  #include "runtime/gs/ps2_gs_psmct16.h"
  #include "runtime/gs/ps2_gs_psmct32.h"
-@@ -7,16 +7,245 @@
+@@ -7,16 +7,258 @@
  #include "runtime/gs/ps2_gs_memory.h"
  #include "ps2_log.h"
  #include <atomic>
@@ -4893,13 +4893,15 @@ index f0ad507..ef64f33 100644
 +            }
 +            {
 +                std::lock_guard<std::mutex> lock(m_mutex);
-+                m_fn = &fn;
-+                m_y0 = y0;
-+                m_rows = rows;
-+                m_bands = bands;
-+                m_nextBand.store(0, std::memory_order_relaxed);
-+                m_remaining.store(bands, std::memory_order_relaxed);
 +                ++m_job;
++                Job &job = m_slots[m_job & 1u];
++                job.fn = &fn;
++                job.y0 = y0;
++                job.rows = rows;
++                job.bands = bands;
++                m_remaining.store(bands, std::memory_order_relaxed);
++                // Publish: job number in the high half, next band 0 in the low half.
++                m_ticket.store(m_job << 32, std::memory_order_release);
 +                m_jobSeq.store(m_job, std::memory_order_release);
 +            }
 +            if (m_sleepers.load(std::memory_order_acquire) != 0)
@@ -4914,8 +4916,6 @@ index f0ad507..ef64f33 100644
 +                std::unique_lock<std::mutex> lock(m_mutex);
 +                m_done.wait(lock, [this] { return m_remaining.load(std::memory_order_acquire) == 0; });
 +            }
-+            std::lock_guard<std::mutex> lock(m_mutex);
-+            m_fn = nullptr;
 +        }
 +
 +    private:
@@ -4941,17 +4941,28 @@ index f0ad507..ef64f33 100644
 +                    thread.join();
 +        }
 +
++        // RAIDOU: a band is claimed by a compare-exchange on (job number, next band), so a worker still finishing the
++        // previous primitive can never take a band of the next one with the old one's parameters, or count a band of a
++        // job before its counter is set (the old separate band counter / reset allowed both: a GS thread hang).
++        // Job parameters live in two slots by job parity; a slot is only rewritten two jobs later, after the ticket
++        // moved on, so a claim that succeeds read its own job's parameters.
 +        void workBands()
 +        {
 +            for (;;)
 +            {
-+                const int band = m_nextBand.fetch_add(1, std::memory_order_relaxed);
-+                if (band >= m_bands)
++                uint64_t ticket = m_ticket.load(std::memory_order_acquire);
++                const Job &job = m_slots[(ticket >> 32) & 1u];
++                const std::function<void(int, int)> *fn = job.fn;
++                const int y0 = job.y0, rows = job.rows, bands = job.bands;
++                const int band = static_cast<int>(static_cast<uint32_t>(ticket));
++                if (fn == nullptr || band >= bands)
 +                    return;
-+                const int first = m_y0 + (m_rows * band) / m_bands;
-+                const int last = m_y0 + (m_rows * (band + 1)) / m_bands - 1;
++                if (!m_ticket.compare_exchange_weak(ticket, ticket + 1u, std::memory_order_acq_rel, std::memory_order_acquire))
++                    continue;
++                const int first = y0 + (rows * band) / bands;
++                const int last = y0 + (rows * (band + 1)) / bands - 1;
 +                if (first <= last)
-+                    (*m_fn)(first, last);
++                    (*fn)(first, last);
 +                if (m_remaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
 +                {
 +                    std::lock_guard<std::mutex> lock(m_mutex);
@@ -4979,8 +4990,6 @@ index f0ad507..ef64f33 100644
 +                    seen = m_job;
 +                    if (m_stop)
 +                        return;
-+                    if (!m_fn)
-+                        continue;
 +                }
 +                workBands();
 +            }
@@ -4992,11 +5001,15 @@ index f0ad507..ef64f33 100644
 +        std::mutex m_mutex;
 +        std::condition_variable m_wake;
 +        std::condition_variable m_done;
-+        const std::function<void(int, int)> *m_fn = nullptr;
-+        int m_y0 = 0;
-+        int m_rows = 0;
-+        int m_bands = 0;
-+        std::atomic<int> m_nextBand{0};
++        struct Job
++        {
++            const std::function<void(int, int)> *fn = nullptr;
++            int y0 = 0;
++            int rows = 0;
++            int bands = 0;
++        };
++        Job m_slots[2];
++        std::atomic<uint64_t> m_ticket{0u};
 +        std::atomic<int> m_remaining{0};
 +        std::atomic<uint64_t> m_jobSeq{0u};
 +        std::atomic<int> m_sleepers{0};
@@ -5037,7 +5050,7 @@ index f0ad507..ef64f33 100644
  namespace
  {
      float fabsQ(float q)
-@@ -225,6 +454,11 @@ namespace
+@@ -225,6 +467,11 @@ namespace
          uint8_t a;
      };
  
@@ -5049,7 +5062,7 @@ index f0ad507..ef64f33 100644
      TextureCombineResult combineTexture(const GSTex0Reg &tex,
                                          uint8_t vr,
                                          uint8_t vg,
-@@ -535,6 +769,7 @@ void GSCpuBackend::ResetUnlocked()
+@@ -535,6 +782,7 @@ void GSCpuBackend::ResetUnlocked()
      m_clut.fill(0u);
      m_clutCbp.fill(0u);
      m_texturePageCache.Invalidate();
@@ -5057,7 +5070,7 @@ index f0ad507..ef64f33 100644
      m_transfer = {};
      m_transfer.direction = 3u;
      m_transferState = {};
-@@ -557,6 +792,14 @@ void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+@@ -557,6 +805,14 @@ void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
      if (!m_vram || (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm)))
          return;
  
@@ -5072,7 +5085,7 @@ index f0ad507..ef64f33 100644
      switch (tex0.cld)
      {
      case 0u:
-@@ -645,6 +888,7 @@ void GSCpuBackend::TextureFlush()
+@@ -645,6 +901,7 @@ void GSCpuBackend::TextureFlush()
  {
      std::lock_guard<std::mutex> lock(m_mutex);
      m_texturePageCache.Invalidate();
@@ -5080,7 +5093,7 @@ index f0ad507..ef64f33 100644
  }
  
  void GSCpuBackend::Sync(GSSyncReason)
-@@ -670,7 +914,16 @@ uint32_t GSCpuBackend::ReadTextureVramUnlocked(uint32_t psm, uint32_t base, uint
+@@ -670,7 +927,16 @@ uint32_t GSCpuBackend::ReadTextureVramUnlocked(uint32_t psm, uint32_t base, uint
      if (!m_vram)
          return 0u;
  
@@ -5098,7 +5111,7 @@ index f0ad507..ef64f33 100644
  }
  
  void GSCpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
-@@ -818,6 +1071,231 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
+@@ -818,6 +1084,231 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
          }
      });
  
@@ -5330,7 +5343,7 @@ index f0ad507..ef64f33 100644
      switch (state.prim.type)
      {
      case GS_PRIM_SPRITE:
-@@ -846,6 +1324,444 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
+@@ -846,6 +1337,632 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
      }
  }
  
@@ -5747,8 +5760,12 @@ index f0ad507..ef64f33 100644
 +            const float sampleV = texVf - 0.5f;
 +            const int u0 = fastFloor(sampleU);
 +            const int v0 = fastFloor(sampleV);
-+            const float fx = sampleU - static_cast<float>(u0);
-+            const float fy = sampleV - static_cast<float>(v0);
++            return bilinearAt(u0, v0, sampleU - static_cast<float>(u0), sampleV - static_cast<float>(v0));
++        }
++
++        // The bilinear part of sample() from the floored texel coordinate and the fractions.
++        inline uint32_t bilinearAt(int u0, int v0, float fx, float fy) const
++        {
 +            // Each coordinate wraps once (RAIDOU): the same four texels as texel(u0..u0+1, v0..v0+1).
 +            const int wu0 = wrapTextureCoordinate(u0, texW, wrapU, minU, maxU);
 +            const int wv0 = wrapTextureCoordinate(v0, texH, wrapV, minV, maxV);
@@ -5770,12 +5787,196 @@ index f0ad507..ef64f33 100644
 +            return out;
 +        }
 +    };
++
++    bool newTriEnabled()
++    {
++        static const bool enabled = []
++        {
++            const char *setting = std::getenv("PS2X_GS_NEWTRI");
++            return !(setting && setting[0] == '0');
++        }();
++        return enabled;
++    }
++
++    // One triangle's constants for drawTriangleSpanSse.
++    struct TriSpanSetup
++    {
++        float fx0, fy0, fx1, fy1, fx2, fy2;
++        float winding, invAbsDenom;
++        const GSVertex *v0, *v1, *v2;
++        bool iip, tme, fst, fge;
++        GSTex0Reg tex;
++    };
++
++    // fastFloor on four lanes: truncate, minus one where that went up (same results, overflow included).
++    inline __m128i floor4(__m128 value)
++    {
++        const __m128i truncated = _mm_cvttps_epi32(value);
++        return _mm_add_epi32(truncated, _mm_castps_si128(_mm_cmplt_ps(value, _mm_cvtepi32_ps(truncated))));
++    }
++
++    // Three-vertex interpolation a0 * w0 + a1 * w1 + a2 * w2 in the scalar loop's order.
++    inline __m128 interp3(float a0, float a1, float a2, __m128 w0, __m128 w1, __m128 w2)
++    {
++        return _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(a0), w0), _mm_mul_ps(_mm_set1_ps(a1), w1)), _mm_mul_ps(_mm_set1_ps(a2), w2));
++    }
++
++    // clampU8(static_cast<int>(value)) for four lanes, stored as four bytes.
++    inline void toBytes4(__m128 value, uint8_t out[4])
++    {
++        const __m128i i32 = _mm_cvttps_epi32(value);
++        const __m128i i16 = _mm_packs_epi32(i32, i32);
++        const int packed = _mm_cvtsi128_si32(_mm_packus_epi16(i16, i16));
++        std::memcpy(out, &packed, 4);
++    }
++
++    // DrawTriangle's per-pixel loop for four pixels at a time (RAIDOU). Every value is computed with the same float /
++    // double operations in the same order as the scalar loop (no FMA), so the pixels are identical; PS2X_GS_VERIFY
++    // compares against the generic path and PS2X_GS_NEWTRI=0 turns this off. Texel fetch, combine and the pixel write
++    // stay per pixel.
++    void drawTriangleSpanSse(const TriSpanSetup &t, const FastTexture &fastTex, const FastPipe &fastPipe, int y, int xFirst, int xLast)
++    {
++        constexpr float kEdgeEpsilon = 1.0e-4f;
++        const float py = static_cast<float>(y) + 0.5f;
++        const GSVertex &v0 = *t.v0;
++        const GSVertex &v1 = *t.v1;
++        const GSVertex &v2 = *t.v2;
++        const __m128 a0 = _mm_set1_ps(t.fy1 - t.fy2);
++        const __m128 c0 = _mm_set1_ps((t.fx2 - t.fx1) * (py - t.fy2));
++        const __m128 a1 = _mm_set1_ps(t.fy2 - t.fy0);
++        const __m128 c1 = _mm_set1_ps((t.fx0 - t.fx2) * (py - t.fy2));
++        const __m128 fx2 = _mm_set1_ps(t.fx2);
++        const __m128 winding = _mm_set1_ps(t.winding);
++        const __m128 invAbsDenom = _mm_set1_ps(t.invAbsDenom);
++        const __m128 one = _mm_set1_ps(1.0f);
++        const __m128 half = _mm_set1_ps(0.5f);
++        const __m128 negEps = _mm_set1_ps(-kEdgeEpsilon);
++        const __m128i laneIndex = _mm_setr_epi32(0, 1, 2, 3);
++        const __m128d z0 = _mm_set1_pd(v0.z), z1 = _mm_set1_pd(v1.z), z2 = _mm_set1_pd(v2.z);
++        const __m128 texW = _mm_set1_ps(static_cast<float>(fastTex.texW));
++        const __m128 texH = _mm_set1_ps(static_cast<float>(fastTex.texH));
++        const __m128 absMask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF));
++        const __m128 qMin = _mm_set1_ps(1.0e-8f);
++        const __m128 sixteen = _mm_set1_ps(16.0f);
++
++        alignas(16) double zs[4];
++        alignas(16) int ui[4], vi[4];
++        alignas(16) float fxs[4], fys[4];
++        uint8_t rs[4], gs[4], bs[4], as[4], fogs[4];
++
++        for (int x = xFirst; x <= xLast; x += 4)
++        {
++            const int count = std::min(4, xLast - x + 1);
++            const __m128 px = _mm_add_ps(_mm_cvtepi32_ps(_mm_add_epi32(_mm_set1_epi32(x), laneIndex)), half);
++            const __m128 dx = _mm_sub_ps(px, fx2);
++            const __m128 w0 = _mm_mul_ps(_mm_mul_ps(_mm_add_ps(_mm_mul_ps(a0, dx), c0), winding), invAbsDenom);
++            const __m128 w1 = _mm_mul_ps(_mm_mul_ps(_mm_add_ps(_mm_mul_ps(a1, dx), c1), winding), invAbsDenom);
++            const __m128 w2 = _mm_sub_ps(_mm_sub_ps(one, w0), w1);
++            const __m128 outside = _mm_or_ps(_mm_or_ps(_mm_cmplt_ps(w0, negEps), _mm_cmplt_ps(w1, negEps)), _mm_cmplt_ps(w2, negEps));
++            const int live = ~_mm_movemask_ps(outside) & ((1 << count) - 1);
++            if (live == 0)
++                continue;
++
++            // z in double: v.z * (double)w, summed in the same order.
++            {
++                const __m128d w0lo = _mm_cvtps_pd(w0), w0hi = _mm_cvtps_pd(_mm_movehl_ps(w0, w0));
++                const __m128d w1lo = _mm_cvtps_pd(w1), w1hi = _mm_cvtps_pd(_mm_movehl_ps(w1, w1));
++                const __m128d w2lo = _mm_cvtps_pd(w2), w2hi = _mm_cvtps_pd(_mm_movehl_ps(w2, w2));
++                _mm_store_pd(zs, _mm_add_pd(_mm_add_pd(_mm_mul_pd(z0, w0lo), _mm_mul_pd(z1, w1lo)), _mm_mul_pd(z2, w2lo)));
++                _mm_store_pd(zs + 2, _mm_add_pd(_mm_add_pd(_mm_mul_pd(z0, w0hi), _mm_mul_pd(z1, w1hi)), _mm_mul_pd(z2, w2hi)));
++            }
++            if (t.iip)
++            {
++                toBytes4(interp3(v0.r, v1.r, v2.r, w0, w1, w2), rs);
++                toBytes4(interp3(v0.g, v1.g, v2.g, w0, w1, w2), gs);
++                toBytes4(interp3(v0.b, v1.b, v2.b, w0, w1, w2), bs);
++                toBytes4(interp3(v0.a, v1.a, v2.a, w0, w1, w2), as);
++            }
++            if (t.fge)
++                toBytes4(interp3(v0.fog, v1.fog, v2.fog, w0, w1, w2), fogs);
++            if (t.tme)
++            {
++                __m128 texU, texV;
++                if (t.fst)
++                {
++                    // static_cast<uint16_t>(float), then / 16.
++                    const __m128i low16 = _mm_set1_epi32(0xFFFF);
++                    const __m128i iu = _mm_and_si128(_mm_cvttps_epi32(interp3(v0.u, v1.u, v2.u, w0, w1, w2)), low16);
++                    const __m128i iv = _mm_and_si128(_mm_cvttps_epi32(interp3(v0.v, v1.v, v2.v, w0, w1, w2)), low16);
++                    texU = _mm_div_ps(_mm_cvtepi32_ps(iu), sixteen);
++                    texV = _mm_div_ps(_mm_cvtepi32_ps(iv), sixteen);
++                }
++                else
++                {
++                    const __m128 s = interp3(v0.s, v1.s, v2.s, w0, w1, w2);
++                    const __m128 tt = interp3(v0.t, v1.t, v2.t, w0, w1, w2);
++                    const __m128 q = interp3(v0.q, v1.q, v2.q, w0, w1, w2);
++                    // fabsQ: q unless |q| <= 1e-8 (or NaN), then 1.
++                    const __m128 qOk = _mm_cmpgt_ps(_mm_and_ps(q, absMask), qMin);
++                    const __m128 qSafe = _mm_or_ps(_mm_and_ps(qOk, q), _mm_andnot_ps(qOk, one));
++                    const __m128 invQ = _mm_div_ps(one, qSafe);
++                    texU = _mm_mul_ps(_mm_mul_ps(s, invQ), texW);
++                    texV = _mm_mul_ps(_mm_mul_ps(tt, invQ), texH);
++                }
++                if (fastTex.linear)
++                {
++                    const __m128 sampleU = _mm_sub_ps(texU, half);
++                    const __m128 sampleV = _mm_sub_ps(texV, half);
++                    const __m128i u0 = floor4(sampleU);
++                    const __m128i vv0 = floor4(sampleV);
++                    _mm_store_si128(reinterpret_cast<__m128i *>(ui), u0);
++                    _mm_store_si128(reinterpret_cast<__m128i *>(vi), vv0);
++                    _mm_store_ps(fxs, _mm_sub_ps(sampleU, _mm_cvtepi32_ps(u0)));
++                    _mm_store_ps(fys, _mm_sub_ps(sampleV, _mm_cvtepi32_ps(vv0)));
++                }
++                else
++                {
++                    _mm_store_si128(reinterpret_cast<__m128i *>(ui), _mm_cvttps_epi32(texU));
++                    _mm_store_si128(reinterpret_cast<__m128i *>(vi), _mm_cvttps_epi32(texV));
++                }
++            }
++
++            for (int lane = 0; lane < count; ++lane)
++            {
++                if ((live & (1 << lane)) == 0)
++                    continue;
++                uint8_t r, g, b, a;
++                if (t.iip)
++                {
++                    r = rs[lane];
++                    g = gs[lane];
++                    b = bs[lane];
++                    a = as[lane];
++                }
++                else
++                {
++                    r = v2.r;
++                    g = v2.g;
++                    b = v2.b;
++                    a = v2.a;
++                }
++                if (t.tme)
++                {
++                    const uint32_t texel = fastTex.linear ? fastTex.bilinearAt(ui[lane], vi[lane], fxs[lane], fys[lane])
++                                                          : fastTex.texel(ui[lane], vi[lane]);
++                    const TextureCombineResult color =
++                        combineTexture(t.tex, r, g, b, a, static_cast<uint8_t>(texel), static_cast<uint8_t>(texel >> 8),
++                                       static_cast<uint8_t>(texel >> 16), static_cast<uint8_t>(texel >> 24));
++                    r = color.r;
++                    g = color.g;
++                    b = color.b;
++                    a = color.a;
++                }
++                fastPipe.write(x + lane, y, static_cast<u32>(zs[lane] + 0.5), r, g, b, a, t.fge ? fogs[lane] : 0u);
++            }
++        }
++    }
 +}
 +
  void GSCpuBackend::WritePixel(const GSDrawState &state, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog)
  {
      const auto &ctx = state.context;
-@@ -1161,6 +2077,7 @@ uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t,
+@@ -1161,6 +2278,7 @@ uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t,
  
  void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
  {
@@ -5783,7 +5984,7 @@ index f0ad507..ef64f33 100644
      const GSDrawState &state = batch.state;
      const GSVertex &v0 = batch.vertices[0];
      const GSVertex &v1 = batch.vertices[1];
-@@ -1175,9 +2092,13 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1175,9 +2293,13 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
      int y1 = static_cast<int>(v1.y) - ofy;
      u32 z1 = static_cast<u32>(v1.z);
  
@@ -5799,7 +6000,7 @@ index f0ad507..ef64f33 100644
          std::swap(y0, y1);
  
      const int unclippedX0 = x0;
-@@ -1203,6 +2124,12 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1203,6 +2325,12 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
  
      uint8_t r = v1.r, g = v1.g, b = v1.b, a = v1.a;
  
@@ -5812,7 +6013,7 @@ index f0ad507..ef64f33 100644
      if (state.prim.tme)
      {
          const auto &tex = ctx.tex0;
-@@ -1227,6 +2154,11 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1227,6 +2355,11 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
              v1f = (v1.t / q1) * static_cast<float>(texH);
          }
  
@@ -5824,7 +6025,7 @@ index f0ad507..ef64f33 100644
          float spriteW = static_cast<float>(spanX);
          float spriteH = static_cast<float>(spanY);
          if (spriteW < 1.0f)
-@@ -1234,7 +2166,8 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1234,7 +2367,8 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
          if (spriteH < 1.0f)
              spriteH = 1.0f;
  
@@ -5834,7 +6035,7 @@ index f0ad507..ef64f33 100644
          {
              float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
              float texVf = v0f + (v1f - v0f) * ty;
-@@ -1250,11 +2183,14 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1250,11 +2384,14 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
                      const int fixedV = static_cast<int>((texVf * 16.0f) + 0.5f);
                      const uint16_t sampleU = static_cast<uint16_t>(clampInt(fixedU, 0, 0xFFFF));
                      const uint16_t sampleV = static_cast<uint16_t>(clampInt(fixedV, 0, 0xFFFF));
@@ -5851,7 +6052,7 @@ index f0ad507..ef64f33 100644
                  }
  
                  uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
-@@ -1263,20 +2199,32 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1263,20 +2400,32 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
                  uint8_t ta = static_cast<uint8_t>((texel >> 24) & 0xFF);
  
                  const TextureCombineResult color = combineTexture(tex, r, g, b, a, tr, tg, tb, ta);
@@ -5888,7 +6089,7 @@ index f0ad507..ef64f33 100644
      const GSDrawState &state = batch.state;
      const GSVertex &v0 = batch.vertices[0];
      const GSVertex &v1 = batch.vertices[1];
-@@ -1311,10 +2259,49 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+@@ -1311,10 +2460,59 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
      const float invAbsDenom = 1.0f / std::fabs(denom);
      constexpr float kEdgeEpsilon = 1.0e-4f;
  
@@ -5898,6 +6099,11 @@ index f0ad507..ef64f33 100644
 +    FastTexture fastTex;
 +    fastTex.init(state, m_vram, m_clut.data());
 +    fastTex.prepare(static_cast<int64_t>(maxX - minX + 1) * (maxY - minY + 1));
++
++    // Four pixels at a time when the fast pixel write and (if textured) the fast sampler are used (RAIDOU).
++    const bool simdSpans = fastPipe.enabled && (!state.prim.tme || fastTex.enabled) && !g_gsForceGeneric && newTriEnabled();
++    TriSpanSetup spanSetup{fx0, fy0, fx1, fy1, fx2, fy2, winding, invAbsDenom, &v0, &v1, &v2,
++                           state.prim.iip != 0, state.prim.tme != 0, state.prim.fst != 0, state.prim.fge != 0, ctx.tex0};
 +
 +    runRows(state, minY, maxY, maxX - minX + 1, [&](int rowFirst, int rowLast) {
 +    for (int y = rowFirst; y <= rowLast; ++y)
@@ -5936,11 +6142,16 @@ index f0ad507..ef64f33 100644
 +            if (hi < 1.0e29)
 +                spanX1 = std::min(maxX, static_cast<int>(std::ceil(hi - 0.5)) + 1);
 +        }
++        if (simdSpans)
++        {
++            drawTriangleSpanSse(spanSetup, fastTex, fastPipe, y, spanX0, spanX1);
++            continue;
++        }
 +        for (int x = spanX0; x <= spanX1; ++x)
          {
              float px = static_cast<float>(x) + 0.5f;
  
-@@ -1367,7 +2354,7 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+@@ -1367,7 +2565,7 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
                      iv = 0;
                  }
  
@@ -5949,7 +6160,7 @@ index f0ad507..ef64f33 100644
  
                  uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
                  uint8_t tg = static_cast<uint8_t>((texel >> 8) & 0xFF);
-@@ -1387,10 +2374,15 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+@@ -1387,10 +2585,15 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
                  a = color.a;
              }
  
@@ -5967,7 +6178,7 @@ index f0ad507..ef64f33 100644
  }
  
  void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
-@@ -1463,6 +2455,17 @@ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
+@@ -1463,6 +2666,17 @@ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
  void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
  {
      std::lock_guard<std::mutex> lock(m_mutex);
@@ -5985,7 +6196,7 @@ index f0ad507..ef64f33 100644
      m_transfer = command;
      m_transferState.x = command.trxpos.dsax;
      m_transferState.y = command.trxpos.dsay;
-@@ -1479,6 +2482,27 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
+@@ -1479,6 +2693,27 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
  
  void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
  {
