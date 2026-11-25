@@ -64,7 +64,8 @@ namespace
         s_repeats = name == s_last ? s_repeats + 1 : 0;
         s_last = name;
         if (s_repeats % 50 == 0)
-            std::fprintf(stderr, "[raidou] load %s -> 0x%08X (0x%X bytes)%s\n", name.c_str(), getRegU32(ctx, 4), getRegU32(ctx, 5),
+            std::fprintf(stderr, "[raidou] load %s -> 0x%08X (0x%X bytes) thread=%d ra=0x%08X%s\n", name.c_str(), getRegU32(ctx, 4),
+                         getRegU32(ctx, 5), runtime->eeScheduler().currentThreadId(), getRegU32(ctx, 31),
                          s_repeats ? " (repeat)" : "");
         const uint32_t dest = getRegU32(ctx, 4), size = getRegU32(ctx, 5);
         g_dbgFileRead(rdram, ctx, runtime);

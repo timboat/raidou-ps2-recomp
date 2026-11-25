@@ -330,6 +330,11 @@ which looks like a VIF parse desync.
       0x184D80) therefore come from the EE driving libsd through SDRDRV (sceSdRemote): the stream is fed by EE game
       code reading the .at3 with sceCdSt. So the battle/event stream most likely stalls on the EE side (the
       streaming code after the first 0x8000-byte read) - look there first.
+    - The feeder is **EE thread 6** (every .at3 read: thread=6, ra=0x0036D5B4; the load log now prints both). In
+      battle it gets ~1% / 8-30 dispatches/s, then 0 (render thread 3 takes ~89%: VU1 runs inside it). With
+      `PS2X_IOP_REALTIME=1` thread 6 keeps ~1% but the battle stream still doesn't start (only the old title
+      voices, silent, IRQA still 0xF0080) - so not only starvation. Next: break on thread 6 after its first read
+      (what it waits for: an IOP reply, a semaphore, the sceCdSt buffer?) and compare with the title run.
 
 ## What's missing to be playable (next steps)
 
