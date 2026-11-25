@@ -9,6 +9,8 @@ param([string]$Name = "x", [int]$Seconds = 90, [string]$Shots = "", [string]$Key
 $r = Split-Path -Parent $PSScriptRoot
 if (-not $Sound) { $env:PS2X_AUDIO_MUTE = "1" } else { Remove-Item Env:PS2X_AUDIO_MUTE -ErrorAction SilentlyContinue }
 $env:PS2X_AUDIO_DUMP = "$r\logs\run${Name}_audio.wav"
+# Test runs use their own memory card folder, never the player's saves\mc0.
+if (-not $env:PS2X_MC_ROOT) { $env:PS2X_MC_ROOT = "$r\run\mc0_test" }
 if (Get-Process ps2EntryRunner -ErrorAction SilentlyContinue) { "a copy is already running; not starting another"; exit 1 }
 $exe = "$r\build\runtime\ps2xRuntime\Release\ps2EntryRunner.exe"
 New-Item -ItemType Directory -Force "$r\run", "$r\logs" | Out-Null

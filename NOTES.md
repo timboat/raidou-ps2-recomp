@@ -282,6 +282,21 @@ which looks like a VIF parse desync.
     and pipeline bookkeeping, which this still does; a real win needs a compiler that schedules stalls, pipelines
     and flags at generation time (a larger project).
 
+- **Toward playable (2026-11-25):**
+  - **Name entry flickered** between the menu and its light-ray background. The host window thread latched the
+    displayed frame whenever it saw a new vblank, at an arbitrary point in the EE's next frame; with the GS thread a
+    frame behind, that wasn't what the vblank showed. Now `GS::asyncVsync` (called at the EE's vblank) queues a
+    present-latch entry carrying that vblank's display registers; the GS thread latches the frame when it reaches
+    it, in order with the drawing (inline GS: latched directly at the vblank). `PS2X_VBLANK_LATCH=0`: old way.
+  - Also off by default now: upstream's "preferred display source" heuristic (show a full-screen blend-copy's
+    source texture instead of DISPFB; `PS2X_GS_PREFERRED_SOURCE=1`), which made one swap buffer show only the
+    light rays.
+  - **Vblank debt:** each vblank was due at the previous due time + 16.7 ms, so after slow 3D the game ran fast
+    (up to ~79 vblanks/s, then ~62 for minutes) to catch up. At most one period of debt is kept now.
+  - **Saves:** `PS2X_MC_ROOT` sets the memory card folder (default `game\mc0`). `PLAY_RAIDOU.bat` uses
+    `saves\mc0`; `tools\test_run.ps1` uses `run\mc0_test`.
+  - Name entry: X types, Start moves First -> Last, Start again = Done, then "Is this okay?" defaults to No (Up, X).
+
 ## What's missing to be playable (next steps)
 
 1. **Opening event: text and 3D now render** (fixed 2026-11-24; X advances the dialogue: "Elderly voice: As the

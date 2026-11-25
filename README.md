@@ -8,6 +8,23 @@ SLUS-21431), made by statically recompiling the game's code with [PS2Recomp](htt
 
 Status: early bring-up. See [NOTES.md](NOTES.md).
 
+## Playing
+
+Run `PLAY_RAIDOU.bat` (after building). Saves go to `saves\mc0`; the log is `logs\play_err.txt` (include it with
+bug reports). 3D scenes run at about 33-45 frames per second for now (the game slows down rather than skipping),
+menus, movies and 2D at the full 60.
+
+| PS2 | Keyboard |
+|---|---|
+| D-pad | Arrow keys |
+| Left stick | W A S D |
+| Cross / Circle / Square / Triangle | X / C / Z / V |
+| L1 / R1, L2 / R2 | Q / E, 1 / 3 |
+| Start / Select | Enter / Right Shift |
+| L3 / R3 | Left Ctrl / Right Ctrl |
+
+A game pad also works (Xbox layout: A = Cross, B = Circle, X = Square, Y = Triangle).
+
 ## Layout
 
 | Path | What |

@@ -1,0 +1,33 @@
+@echo off
+rem Plays Raidou Kuzunoha vs. the Soulless Army (SLUS-21431) from your own disc files in game\.
+rem Saves (memory card) go to saves\mc0. Logs go to logs\play_err.txt (send it along with bug reports).
+setlocal
+cd /d "%~dp0"
+set "EXE=%~dp0build\runtime\ps2xRuntime\Release\ps2EntryRunner.exe"
+if not exist "%EXE%" (
+    echo The game is not built yet: %EXE% is missing.
+    pause
+    exit /b 1
+)
+if not exist "%~dp0game\SLUS_214.31" (
+    echo game\SLUS_214.31 is missing: extract your disc into game\ first ^(tools\extract_iso.py^).
+    pause
+    exit /b 1
+)
+tasklist /fi "imagename eq ps2EntryRunner.exe" 2>nul | find /i "ps2EntryRunner.exe" >nul
+if not errorlevel 1 (
+    echo The game is already running.
+    pause
+    exit /b 1
+)
+set "PS2X_MC_ROOT=%~dp0saves\mc0"
+set "PS2X_AUDIO_MUTE="
+if not exist "%~dp0run" mkdir "%~dp0run"
+if not exist "%~dp0logs" mkdir "%~dp0logs"
+echo Controls (keyboard; a game pad works too):
+echo   Arrows = D-pad    WASD = left stick
+echo   X = Cross (confirm)   C = Circle   Z = Square   V = Triangle
+echo   Q / E = L1 / R1   1 / 3 = L2 / R2   Enter = Start   Right Shift = Select
+echo Saves: %PS2X_MC_ROOT%
+cd /d "%~dp0run"
+"%EXE%" "%~dp0game\SLUS_214.31" > "%~dp0logs\play_out.txt" 2> "%~dp0logs\play_err.txt"

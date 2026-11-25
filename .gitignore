@@ -16,3 +16,5 @@
 *.log
 /run/
 /recompiled_prev/
+# Player saves (memory card folder)
+/saves/
