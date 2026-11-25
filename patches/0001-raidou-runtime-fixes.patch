@@ -6920,7 +6920,7 @@ index 37b6a4d..fecfaa8 100644
  
      if (address == 0x10003020u) // GIF_STAT
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index 45cb9d2..5d4547d 100644
+index 45cb9d2..dc87588 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -26,6 +26,9 @@
@@ -6933,7 +6933,19 @@ index 45cb9d2..5d4547d 100644
  
  namespace ps2_stubs
  {
-@@ -90,7 +93,13 @@ namespace
+@@ -46,8 +49,9 @@ static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x
+ static constexpr int HOST_WINDOW_WIDTH = 960;
+ static constexpr int HOST_WINDOW_HEIGHT = 544;
+ #else
+-static constexpr int HOST_WINDOW_WIDTH = FB_WIDTH;
+-static constexpr int HOST_WINDOW_HEIGHT = DEFAULT_DISPLAY_HEIGHT;
++// RAIDOU: twice the 4:3 picture (was 640x448, tiny on modern screens); the window stays resizable, F11 = fullscreen.
++static constexpr int HOST_WINDOW_WIDTH = 1280;
++static constexpr int HOST_WINDOW_HEIGHT = 960;
+ #endif
+ struct ElfHeader
+ {
+@@ -90,7 +94,13 @@ namespace
      constexpr uint32_t kGuestHeapDefaultBase = 0x00100000u;
      constexpr uint32_t kGuestHeapDefaultAlignment = 16u;
      constexpr uint32_t kGuestHeapSafetyPad = 0x1000u;
@@ -6948,7 +6960,7 @@ index 45cb9d2..5d4547d 100644
  
      constexpr uint32_t COP0_CAUSE_EXCCODE_MASK = 0x0000007Cu;
      constexpr uint32_t COP0_CAUSE_BD = 0x80000000u;
-@@ -373,6 +382,170 @@ namespace
+@@ -373,6 +383,170 @@ namespace
      }
  }
  
@@ -7119,7 +7131,7 @@ index 45cb9d2..5d4547d 100644
  static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
  {
      static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
-@@ -390,7 +563,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -390,7 +564,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
      if (needsLatch)
      {
@@ -7129,7 +7141,7 @@ index 45cb9d2..5d4547d 100644
          s_lastPresentationTick = currentTick;
          s_hasLatchedInitialFrame = true;
      }
-@@ -500,11 +674,12 @@ PS2Runtime::PS2Runtime()
+@@ -500,11 +675,12 @@ PS2Runtime::PS2Runtime()
      m_guestHeapBlocks.clear();
      m_guestHeapBase = kGuestHeapDefaultBase;
      m_guestHeapEnd = kGuestHeapDefaultBase;
@@ -7145,7 +7157,7 @@ index 45cb9d2..5d4547d 100644
  }
  
  void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
-@@ -529,6 +704,7 @@ PS2Runtime::~PS2Runtime()
+@@ -529,6 +705,7 @@ PS2Runtime::~PS2Runtime()
      try
      {
          requestStop();
@@ -7153,7 +7165,7 @@ index 45cb9d2..5d4547d 100644
          m_iopSubsystem.reset();
          m_iopHost.reset();
  #if defined(PLATFORM_VITA)
-@@ -605,8 +781,15 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
+@@ -605,8 +782,15 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
      m_iopSubsystem->onSifTransfer(transfer);
  }
  
@@ -7169,7 +7181,7 @@ index 45cb9d2..5d4547d 100644
      m_iopSubsystem->runEeCycles(eeCycles);
  }
  
-@@ -666,7 +849,7 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -666,7 +850,7 @@ bool PS2Runtime::syncCoreSubsystems()
  
      m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
      m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
@@ -7178,7 +7190,7 @@ index 45cb9d2..5d4547d 100644
      m_memory.setGifArbiter(&m_gifArbiter);
      m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                   {
-@@ -679,9 +862,75 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -679,9 +863,75 @@ bool PS2Runtime::syncCoreSubsystems()
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
@@ -7257,7 +7269,7 @@ index 45cb9d2..5d4547d 100644
                                       cpuContext->vu0_vpu_stat =
                                           (cpuContext->vu0_vpu_stat & ~0x0600u) |
                                           (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-@@ -735,6 +984,7 @@ bool PS2Runtime::initialize(const char *title)
+@@ -735,6 +985,7 @@ bool PS2Runtime::initialize(const char *title)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
          InitAudioDevice();
          m_audioBackend.setAudioReady(IsAudioDeviceReady());
@@ -7265,7 +7277,7 @@ index 45cb9d2..5d4547d 100644
  #endif
          SetTargetFPS(60);
          if (m_debugUiInitCallback)
-@@ -962,7 +1212,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -962,7 +1213,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
          std::lock_guard<std::mutex> lock(m_guestHeapMutex);
          if (!m_guestHeapConfigured)
          {
@@ -7274,7 +7286,7 @@ index 45cb9d2..5d4547d 100644
              m_guestHeapSuggestedBase = std::min(suggestedHeapBase, hardLimit);
              m_guestHeapBase = m_guestHeapSuggestedBase;
              m_guestHeapEnd = m_guestHeapSuggestedBase;
-@@ -971,9 +1221,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -971,9 +1222,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
      }
      {
          std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
@@ -7286,7 +7298,7 @@ index 45cb9d2..5d4547d 100644
      }
  
      LoadedModule module;
-@@ -1064,6 +1313,13 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+@@ -1064,6 +1314,13 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
          paths.cdRoot = paths.elfDirectory;
          paths.mcRoot = paths.elfDirectory / "mc0";
      }
@@ -7300,7 +7312,7 @@ index 45cb9d2..5d4547d 100644
  
      setIoPaths(paths);
  }
-@@ -1622,13 +1878,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
+@@ -1622,13 +1879,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
      {
          normalized &= PS2_RAM_MASK;
      }
@@ -7316,7 +7328,7 @@ index 45cb9d2..5d4547d 100644
      if (guestLimit == 0u || guestLimit > hardLimit)
      {
          return hardLimit;
-@@ -1804,6 +2060,16 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
+@@ -1804,6 +2061,16 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
      coalesceGuestHeapLocked();
  }
  
@@ -7333,7 +7345,19 @@ index 45cb9d2..5d4547d 100644
  void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
  {
      std::lock_guard<std::mutex> lock(m_guestHeapMutex);
-@@ -2410,6 +2676,10 @@ void PS2Runtime::run()
+@@ -2361,6 +2628,11 @@ void PS2Runtime::run()
+     Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
+     Texture2D frameTex = LoadTextureFromImage(blank);
+     UnloadImage(blank);
++    // RAIDOU: smooth scaling to the window (448 -> 960 lines is not a whole multiple); PS2X_FILTER=nearest: sharp.
++    {
++        const char *filter = std::getenv("PS2X_FILTER");
++        SetTextureFilter(frameTex, (filter && std::strcmp(filter, "nearest") == 0) ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR);
++    }
+ 
+     std::atomic<bool> gameThreadFinished{false};
+ 
+@@ -2410,6 +2682,10 @@ void PS2Runtime::run()
                                                 << " gp=0x" << dbgGp
                                                 << " dispfb1=0x" << gs.dispfb1
                                                 << " display1=0x" << gs.display1
@@ -7344,7 +7368,7 @@ index 45cb9d2..5d4547d 100644
                                                 << std::dec
                                                 << " activeThreads=" << eeSnapshot.threads.size()
                                                 << " dma=" << curDma
-@@ -2417,6 +2687,19 @@ void PS2Runtime::run()
+@@ -2417,6 +2693,19 @@ void PS2Runtime::run()
                                                 << " gsw=" << curGs
                                                 << " vif=" << curVif
                                                 << std::endl);
@@ -7364,6 +7388,29 @@ index 45cb9d2..5d4547d 100644
  
              }
          });
+@@ -2428,11 +2717,19 @@ void PS2Runtime::run()
+         ClearBackground(BLACK);
+         const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
+         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
++#if !defined(PLATFORM_VITA)
++        if (IsKeyPressed(KEY_F11)) // RAIDOU: borderless fullscreen toggle
++            ToggleBorderlessWindowed();
++#endif
+         const float screenWidth = static_cast<float>(GetScreenWidth());
+         const float screenHeight = static_cast<float>(GetScreenHeight());
+-        const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
+-        const float dstWidth = srcWidth * scale;
+-        const float dstHeight = srcHeight * scale;
++        // RAIDOU: the PS2 shows its 640x448 (or 512x448...) frame on a 4:3 screen, so pixels aren't square;
++        // PS2X_ASPECT=raw keeps square pixels.
++        static const bool s_rawAspect = []() { const char *e = std::getenv("PS2X_ASPECT"); return e && std::strcmp(e, "raw") == 0; }();
++        const float displayAspect = s_rawAspect ? srcWidth / srcHeight : 4.0f / 3.0f;
++        const float scale = std::min(screenWidth / displayAspect, screenHeight);
++        const float dstWidth = scale * displayAspect;
++        const float dstHeight = scale;
+         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
+         const Rectangle dstRect{
+             (screenWidth - dstWidth) * 0.5f,
 diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
 index f872edd..08e187b 100644
 --- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
