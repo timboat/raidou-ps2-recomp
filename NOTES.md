@@ -239,6 +239,22 @@ which looks like a VIF parse desync.
     (readers interlock, branches use the recorded old value). `PS2X_VU1_VERIFY=1` keeps the queued paths for the
     reference run: 0 differences.
 
+- **Round 3 (GS fences, pacing, bands):** the opening event now plays through to the **name entry screen**
+  (60 vblanks/s there); 3D stretches run at ~32-43 vblanks/s.
+  - GS CSR reads/writes only wait for queued packets that write SIGNAL/FINISH/LABEL (checked when a packet is
+    queued). Raidou reads CSR every frame (0x357F58) only for FIELD (bit 13), which the vblank code sets.
+  - At each vblank the EE waits for the GS work queued before the previous vblank: the GS stays within one frame.
+    Without it the EE ran 16 MB of queue ahead and the window hardly updated.
+  - sceGsSwapDBuff's framebuffer clear is queued instead of fenced.
+  - GS row bands: 4 bands per thread taken dynamically (triangle rows differ in width), split only from 8192 px.
+  - VU1 skips FMAC flag computation when the loaded microcode has no MAC/status reader (FSEQ/FSAND/FSOR/FMEQ/FMAND/
+    FMOR). Raidou's 3D microcode has one, so this doesn't help there.
+  - Profiling: `PS2X_PROFILE=1` prints `[gs-async]` fence / vblank-wait / GS-busy shares and the call stacks that
+    fence; `PS2X_SAMPLE=2` samples the GS thread instead of the EE.
+  - What's left in 3D: the VU1 interpreter's per-pair work (run loop, hazard checks, pipelines, flags) is ~65% of the
+    EE thread, the GS thread ~70-100% busy (triangle rasteriser). Next big step: recompile Raidou's VU1 microcode
+    ahead of time (it is fixed, loaded from the ELF) instead of interpreting it.
+
 ## What's missing to be playable (next steps)
 
 1. **Opening event: text and 3D now render** (fixed 2026-11-24; X advances the dialogue: "Elderly voice: As the
