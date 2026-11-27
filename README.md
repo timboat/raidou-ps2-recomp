@@ -27,8 +27,7 @@ one heavy event scene still drops to 31-45 (the game slows down rather than skip
 A game pad also works (Xbox layout: A = Cross, B = Circle, X = Square, Y = Triangle). F11 toggles fullscreen;
 the window can be resized (the picture stays 4:3).
 
-Known issues: see "What's missing" in [NOTES.md](NOTES.md) (battle music unchecked, one event scene below full
-speed).
+Known issues: see "What's missing" in [NOTES.md](NOTES.md) (one event scene below full speed; saving untested).
 
 ## Layout
 

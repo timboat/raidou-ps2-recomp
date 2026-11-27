@@ -368,8 +368,13 @@ which looks like a VIF parse desync.
        `git -C deps/PS2Recomp diff -- ps2xIOP ps2xRecomp ps2xRuntime/include ps2xRuntime/src/lib ps2xRuntime/CMakeLists.txt`
        (`git add -N` new files first), and after a recompile run `tools/sync_recompiled.py`.
   - Result: the opening event's music plays (run 191: smooth stereo PCM, the spectrogram shows notes with vibrato;
-    before, the core input was silent). Not yet checked: the battle stream (`21 B0`, IOP path; the scripted route
-    no longer reaches the battle - the opening now runs faster, so the key timings are off).
+    before, the core input was silent). **The battle music plays too** (run 202): `battle01.at3` goes through the
+    same EE decoder + block transfer path (loaded, `[spu2] core1 block trans` right after). The EE command
+    `21 B0 011CBC00 .. 0010289C` sent just after it is not the battle music (no SNRT request follows it);
+    what it is remains unknown.
+  - Test route: `tools/test_route.py <seconds>` prints the `-Keys` list for `tools/test_run.ps1` (dialogue X
+    presses, name entry at ~262 s: X, Start, X, Start, Up, X; then X + W in the field). Training Hall ~480 s, the
+    tutorial battle ("Undead Zombie appeared!") ~530 s.
   - **Dialogue box bars (fixed):** the box body sprites use TEST = 0x4101B: ZTE = 0 (depth test off) with ZTST =
     GEQUAL. The rasteriser ignored ZTE and depth-tested the box against the 3D scene, so it was only drawn where the
     railing behind was farther away: vertical bars below the text (and hidden text lines). `effectiveZtest()`: ZTE
@@ -437,8 +442,8 @@ which looks like a VIF parse desync.
 **State 2026-11-25 (f3cf10a): playable from NEW GAME through the opening, name entry and into the Kuzunoha Training
 Hall tutorial battle** (`PLAY_RAIDOU.bat`). Open items, most important first:
 
-- **In-game music:** the title track and (since 2026-11-27) the event music play; MIDI and sound effects work.
-  Unchecked: the battle stream (`21 B0`, IOP SNRT path). See "Event music + MMI recompiler fix" above.
+- **In-game music:** works (title, event and battle tracks, MIDI, sound effects) since 2026-11-27; see "Event
+  music + MMI recompiler fix" above. Unknown: what EE sound command `21 B0` (sent at battle start) is for.
 - **Speed:** with the VU1 compiler (see "VU1 compiler" above) the Training Hall field and the tutorial battle run at
   a steady 60 vblanks/s. Still below 60: the opening event's fire scene (~31-45 for ~45 s; the early explosion is
   48-60), **GS-bound** (see "GS rasteriser, round 4 / 5"): ~50 M bilinear-filtered, blended, depth-tested pixels/s of
