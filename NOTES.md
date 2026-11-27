@@ -339,6 +339,45 @@ which looks like a VIF parse desync.
   - A/B on the same build (runs 180 / 181, NEWTRI=0): opening explosion 41-57 -> 48-60 (mostly 60), fire scene
     25-38 (avg ~31) -> 31-45 (avg ~37) vblanks/s. The GS thread is still ~90% busy there.
 
+- **Event music + MMI recompiler fix + dialogue box bars (2026-11-27):**
+  - **How the event music is played:** not by the IOP driver (that is the title / battle stream path: EE SIF cmd
+    `21 xx`, then SDFSDMAN fetches 0x200-byte blocks from the EE server "SNRT", fno 6 / 7 / 8). Event tracks
+    (`/soundat3/ayashii.at3` etc., raw ATRAC3: frames start 0xA2) are loaded whole into EE RAM and **decoded on the
+    EE** (thread 12, decoder library at 0x37Exxx-0x381xxx, MMI fixed-point), 4 KB halves DMA'd (0x1D0030 =
+    sceSifSetDma wrapper) into an 8 KB IOP ring at 0x18A480, played with `sceSdBlockTrans(core 1, LOOP)` through
+    `sceSdRemote` and paced by `sceSdBlockTransStatus`. Three bugs, all needed:
+    1. `sceSdRemote` is HLE (Stubs/Audio.cpp) and its BlockTrans only faked a position. Now it drives the IOP's SPU2:
+       `IopSubsystem::sdBlockTrans / sdBlockTransStatus` -> `Spu2::startBlockTrans`: core 1's PCM input pulls the
+       next 0x400-byte block (256 L + 256 R) from IOP RAM when it runs dry; the status is (half << 24) | address of
+       the block playing, so the game refills the other half. `raidouIopSubsystem()` (ps2_runtime.cpp) is the
+       stub's way to the IOP (same host thread as the EE).
+    2. **AVOL** (core input volume) was decoded like a voice volume (15-bit), so 0x7FFF read as -2: PCM input silent
+       for every game. AVOL is a plain signed 16-bit register.
+    3. **MMI HI/LO in the recompiler were wrong** (the decoder output was a 16-sample repeating pattern, every sample
+       doubled): HI / LO are 128 bits on the R5900 (`ctx->hi/hi1`, `lo/lo1`), but PMADDH / PMULTH / PHMADH /
+       PMSUBH / PHMSBH / PMADDW / PMSUBW / PMULTW / PMULTUW / PMADDUW / PDIV* summed all lanes into one 64-bit
+       value, and PMFHI / PMFLO / PMTHI / PMTLO / PMFHL / PMTHL moved 32 or 64 bits. Also wrong: PEXEH / PEXCH /
+       PEXEW / PEXCW / PROT3W / PREVH (shuffle orders), PINTH / PINTEH, PABSW / PABSH (read rs, no saturation),
+       PADDUH / PSUBUH (no saturation), PSLLVW / PSRLVW / PSRAVW (operands swapped, all 4 words, no sign
+       extension), PSLLH / PSRLH / PSRAH (sa not masked). New runtime header `include/ps2_mmi.h` (lane-by-lane,
+       from the EE Core Instruction Set Manual); the generator (ps2xRecomp mmi_translation_helpers.cpp /
+       mmi_translator.cpp) emits calls to it. `tools/mmi_test/build.bat` checks 45 hand-worked cases plus 200k
+       random PADDSW / PSUBSW / QFSRV against scalar references (all pass). Regenerating the game changed 16 files:
+       the ATRAC3 decoder and 5 game functions that used the shuffles (0x108730, 0x108D40, 0x11E588, 0x1B8BC8,
+       0x2292D8). **The patch now includes ps2xRecomp**: regenerate it with
+       `git -C deps/PS2Recomp diff -- ps2xIOP ps2xRecomp ps2xRuntime/include ps2xRuntime/src/lib ps2xRuntime/CMakeLists.txt`
+       (`git add -N` new files first), and after a recompile run `tools/sync_recompiled.py`.
+  - Result: the opening event's music plays (run 191: smooth stereo PCM, the spectrogram shows notes with vibrato;
+    before, the core input was silent). Not yet checked: the battle stream (`21 B0`, IOP path; the scripted route
+    no longer reaches the battle - the opening now runs faster, so the key timings are off).
+  - **Dialogue box bars (fixed):** the box body sprites use TEST = 0x4101B: ZTE = 0 (depth test off) with ZTST =
+    GEQUAL. The rasteriser ignored ZTE and depth-tested the box against the 3D scene, so it was only drawn where the
+    railing behind was farther away: vertical bars below the text (and hidden text lines). `effectiveZtest()`: ZTE
+    off = ALWAYS. Found with `PS2X_RECTDUMP=<s>,x0,y0,x1,y1` (primitives meeting a field-coordinate rectangle, with
+    the row-205 "stripiness" before each one, and their textures as PPM) and `PS2X_FBDUMP=<s>,<fbp>,...` (frame
+    buffers as PPM). Times count from the first primitive (~5 s after launch); the frame buffers are 512x224 fields.
+  - Debug kept (rate-limited): `[snrt]` stream-server calls, `[sdremote]` libsd transfers, `[spu2] block trans`.
+
 - **Toward playable (2026-11-25):**
   - **Name entry flickered** between the menu and its light-ray background. The host window thread latched the
     displayed frame whenever it saw a new vblank, at an arbitrary point in the EE's next frame; with the GS thread a
@@ -398,15 +437,13 @@ which looks like a VIF parse desync.
 **State 2026-11-25 (f3cf10a): playable from NEW GAME through the opening, name entry and into the Kuzunoha Training
 Hall tutorial battle** (`PLAY_RAIDOU.bat`). Open items, most important first:
 
-- **In-game music:** the title track plays, later tracks (event / battle streams) never start; MIDI and sound
-  effects work. See "In-game music missing" above: the stream is fed by EE code via SDRDRV, start there.
+- **In-game music:** the title track and (since 2026-11-27) the event music play; MIDI and sound effects work.
+  Unchecked: the battle stream (`21 B0`, IOP SNRT path). See "Event music + MMI recompiler fix" above.
 - **Speed:** with the VU1 compiler (see "VU1 compiler" above) the Training Hall field and the tutorial battle run at
   a steady 60 vblanks/s. Still below 60: the opening event's fire scene (~31-45 for ~45 s; the early explosion is
   48-60), **GS-bound** (see "GS rasteriser, round 4 / 5"): ~50 M bilinear-filtered, blended, depth-tested pixels/s of
   8/4-bit palette trifans on 4 threads. Next: more band threads (`PS2X_GS_THREADS`, default 3 extra; not raised by
   default because of this PC's power cuts), templated span loops per draw mode, or a GPU GS path.
-- **Garbled strip** along the bottom of the dialogue box (dark vertical bars; GS verify shows the rasteriser is
-  consistent, so it's the texture data / CLUT; `PS2X_PRIMDUMP=1` to dump the box's primitives).
 - Saving untested (the card is seen as formatted and empty; saves go to `saves\mc0`).
 
 Older history of this section:

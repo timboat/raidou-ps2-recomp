@@ -54,15 +54,19 @@ index 1eceb08..66c29e5 100644
      };
  }
 diff --git a/ps2xIOP/include/ps2x/iop/iop_subsystem.h b/ps2xIOP/include/ps2x/iop/iop_subsystem.h
-index 68fec81..8e2d4b7 100644
+index 68fec81..f053f8d 100644
 --- a/ps2xIOP/include/ps2x/iop/iop_subsystem.h
 +++ b/ps2xIOP/include/ps2x/iop/iop_subsystem.h
-@@ -27,11 +27,15 @@ namespace ps2x::iop
+@@ -27,11 +27,19 @@ namespace ps2x::iop
          [[nodiscard]] ModuleLoadResult loadModuleBuffer(uint32_t guestAddress, const void *arguments = nullptr, uint32_t argumentSize = 0);
          [[nodiscard]] bool stopModule(int32_t moduleId, int32_t *result = nullptr);
          void runEeCycles(uint64_t eeCycles) noexcept;
 +        // Mixed SPU2 output, 48 kHz interleaved stereo; returns the frames written (callable from an audio thread).
 +        size_t readAudio(int16_t *stereo, size_t frames);
++        // RAIDOU: libsd sceSdBlockTrans / sceSdBlockTransStatus for the EE's HLE sceSdRemote: mode bits 0-1 = 0 write,
++        // 2 stop, 3 write from `startAddress`; 0x10 = loop. Returns libsd's value (stop: the last status; -1 unsupported).
++        uint32_t sdBlockTrans(int core, uint32_t mode, uint32_t iopAddress, uint32_t size, uint32_t startAddress);
++        [[nodiscard]] uint32_t sdBlockTransStatus(int core);
  
          [[nodiscard]] RpcAbi selectRpcAbi(const RpcAbiRequest &request) const;
          [[nodiscard]] bool canBindRpc(uint32_t sid) const noexcept;
@@ -480,7 +484,7 @@ index 25e9b36..9bb78d3 100644
  
      std::optional<IopMemory::DmaStart> IopMemory::takeDmaStart() noexcept
 diff --git a/ps2xIOP/src/emulator/core/iop_memory.h b/ps2xIOP/src/emulator/core/iop_memory.h
-index a932a5d..de1d3a0 100644
+index a932a5d..ceee75e 100644
 --- a/ps2xIOP/src/emulator/core/iop_memory.h
 +++ b/ps2xIOP/src/emulator/core/iop_memory.h
 @@ -8,6 +8,8 @@
@@ -492,7 +496,7 @@ index a932a5d..de1d3a0 100644
  namespace ps2x::iop::detail
  {
      class IopMemory
-@@ -68,6 +70,10 @@ namespace ps2x::iop::detail
+@@ -68,6 +70,17 @@ namespace ps2x::iop::detail
          void setInterruptControl(uint32_t value) noexcept { m_interruptControl = value & 1u; }
  
          [[nodiscard]] std::optional<DmaStart> takeDmaStart() noexcept;
@@ -500,10 +504,17 @@ index a932a5d..de1d3a0 100644
 +        bool advanceSpu2(uint64_t cycle) { return m_spu2.advance(cycle); }
 +        // Mixed SPU2 output (48 kHz stereo); safe to call from the host's audio thread.
 +        size_t readSpu2Output(int16_t *stereo, size_t frames) { return m_spu2.readOutput(stereo, frames); }
++        // RAIDOU: sceSdBlockTrans from the EE (see Spu2::startBlockTrans).
++        void startSpu2BlockTrans(int core, uint32_t base, uint32_t size, uint32_t start, bool loop)
++        {
++            m_spu2.startBlockTrans(core, m_ram.data(), static_cast<uint32_t>(m_ram.size()), base, size, start, loop);
++        }
++        uint32_t stopSpu2BlockTrans(int core) { return m_spu2.stopBlockTrans(core); }
++        [[nodiscard]] uint32_t spu2BlockTransStatus(int core) const { return m_spu2.blockTransStatus(core); }
          [[nodiscard]] std::span<const uint8_t> ram() const noexcept { return m_ram; }
  
          [[nodiscard]] static uint32_t physicalAddress(uint32_t address) noexcept;
-@@ -87,5 +93,6 @@ namespace ps2x::iop::detail
+@@ -87,5 +100,6 @@ namespace ps2x::iop::detail
          uint32_t m_interruptMask = 0;
          uint32_t m_interruptControl = 1;
          std::optional<DmaStart> m_dmaStart;
@@ -512,10 +523,10 @@ index a932a5d..de1d3a0 100644
  }
 diff --git a/ps2xIOP/src/emulator/core/iop_spu2.cpp b/ps2xIOP/src/emulator/core/iop_spu2.cpp
 new file mode 100644
-index 0000000..92e1736
+index 0000000..6802c9b
 --- /dev/null
 +++ b/ps2xIOP/src/emulator/core/iop_spu2.cpp
-@@ -0,0 +1,671 @@
+@@ -0,0 +1,753 @@
 +#include "iop_spu2.h"
 +
 +#include <algorithm>
@@ -608,6 +619,7 @@ index 0000000..92e1736
 +            core.endx = 0u;
 +            core.tsa = 0u;
 +            core.adma.clear();
++            core.blockActive = false;
 +        }
 +        m_cycle = 0u;
 +        m_sampleCarry = 0u;
@@ -987,11 +999,15 @@ index 0000000..92e1736
 +                coreL[core] += ((sample * volume(params + kVolL)) >> 15) * gainL / 2;
 +                coreR[core] += ((sample * volume(params + kVolR)) >> 15) * gainR / 2;
 +            }
++            if (c.adma.size() < 2u && c.blockActive)
++                fetchBlock(c);
 +            if (c.adma.size() >= 2u)
 +            {
 +                const uint32_t volumes = kCoreVolumes + static_cast<uint32_t>(core) * 0x28u;
-+                coreL[core] += (c.adma[0] * volume(volumes + kAvol)) >> 15;
-+                coreR[core] += (c.adma[1] * volume(volumes + kAvol + 2u)) >> 15;
++                // AVOL is a plain signed 16-bit volume (no sweep mode / 15-bit format like the voice and master
++                // volumes): 0x7FFF is full level (RAIDOU: volume() read it as -2, so PCM input was silent).
++                coreL[core] += (c.adma[0] * static_cast<int16_t>(reg(volumes + kAvol))) >> 15;
++                coreR[core] += (c.adma[1] * static_cast<int16_t>(reg(volumes + kAvol + 2u))) >> 15;
 +                c.adma.pop_front();
 +                c.adma.pop_front();
 +            }
@@ -1186,13 +1202,90 @@ index 0000000..92e1736
 +        }
 +        return std::max<uint64_t>(static_cast<uint64_t>(bytes / 4u) * 2u, 64u);
 +    }
++    void Spu2::startBlockTrans(int core, const uint8_t *iopRam, uint32_t iopRamSize, uint32_t base, uint32_t size, uint32_t startOffset, bool loop)
++    {
++        Core &c = m_cores[core & 1];
++        c.blockRam = iopRam;
++        c.blockRamSize = iopRamSize;
++        c.blockBase = base & 0x1FFFFFu;
++        c.blockSize = size & ~0x3FFu;
++        c.blockNext = (startOffset < c.blockSize) ? (startOffset & ~0x3FFu) : 0u;
++        c.blockPlaying = c.blockNext;
++        c.blockLoop = loop;
++        c.blockActive = c.blockSize != 0u && iopRam != nullptr;
++        c.adma.clear();
++        std::fprintf(stderr, "[spu2] core%d block trans base=0x%X size=0x%X start=0x%X loop=%d\n", core, c.blockBase, c.blockSize,
++                     c.blockNext, loop ? 1 : 0); // RAIDOU-DEBUG
++    }
++
++    uint32_t Spu2::stopBlockTrans(int core)
++    {
++        Core &c = m_cores[core & 1];
++        const uint32_t status = blockTransStatus(core);
++        c.blockActive = false;
++        c.adma.clear();
++        return status;
++    }
++
++    uint32_t Spu2::blockTransStatus(int core) const
++    {
++        const Core &c = m_cores[core & 1];
++        const uint32_t bank = (c.blockSize != 0u && c.blockPlaying >= c.blockSize / 2u) ? 1u : 0u;
++        return (bank << 24) | ((c.blockBase + c.blockPlaying) & 0x00FFFFFFu);
++    }
++
++    void Spu2::fetchBlock(Core &c)
++    {
++        const uint32_t address = c.blockBase + c.blockNext;
++        if (address + 0x400u > c.blockRamSize)
++        {
++            c.blockActive = false;
++            return;
++        }
++        const int16_t *pcm = reinterpret_cast<const int16_t *>(c.blockRam + address);
++        int peak = 0;
++        for (int i = 0; i < 256; ++i)
++        {
++            c.adma.push_back(pcm[i]);
++            c.adma.push_back(pcm[256 + i]);
++            peak = std::max({peak, std::abs(static_cast<int>(pcm[i])), std::abs(static_cast<int>(pcm[256 + i]))});
++        }
++        {
++            static uint32_t s_blocks = 0u; // RAIDOU-DEBUG
++            static int s_peak = 0;
++            static uint64_t s_nonzero = 0u, s_sumAbs = 0u;
++            s_peak = std::max(s_peak, peak);
++            for (int i = 0; i < 512; ++i)
++            {
++                s_nonzero += pcm[i] != 0;
++                s_sumAbs += static_cast<uint64_t>(std::abs(static_cast<int>(pcm[i])));
++            }
++            if ((++s_blocks % 4000u) == 0u)
++            {
++                std::fprintf(stderr, "[spu2] block trans: %u blocks, peak %d, nonzero %llu/2048000, mean |x| %llu (last 4000), at 0x%X: %d %d %d %d | %d %d %d %d\n",
++                             s_blocks, s_peak, static_cast<unsigned long long>(s_nonzero), static_cast<unsigned long long>(s_sumAbs / 2048000u),
++                             address, pcm[0], pcm[1], pcm[2], pcm[3], pcm[256], pcm[257], pcm[258], pcm[259]);
++                s_peak = 0;
++                s_nonzero = 0u;
++                s_sumAbs = 0u;
++            }
++        }
++        c.blockPlaying = c.blockNext;
++        c.blockNext += 0x400u;
++        if (c.blockNext >= c.blockSize)
++        {
++            c.blockNext = 0u;
++            if (!c.blockLoop)
++                c.blockActive = false; // the last block plays out from the queue
++        }
++    }
 +}
 diff --git a/ps2xIOP/src/emulator/core/iop_spu2.h b/ps2xIOP/src/emulator/core/iop_spu2.h
 new file mode 100644
-index 0000000..a7d63ef
+index 0000000..bbd709d
 --- /dev/null
 +++ b/ps2xIOP/src/emulator/core/iop_spu2.h
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,138 @@
 +#pragma once
 +
 +#include <array>
@@ -1232,6 +1325,15 @@ index 0000000..a7d63ef
 +        // A DMA (channel 4 = core 0, channel 7 = core 1) of `bytes` between IOP RAM and sound RAM at the core's TSA,
 +        // or into the core's PCM input in AutoDMA mode. Returns the cycles until the transfer-complete interrupt.
 +        uint64_t dma(int core, uint8_t *iopRam, uint32_t iopRamSize, uint32_t madr, uint32_t bytes, bool toSpu);
++
++        // libsd sceSdBlockTrans for a caller without an IOP-side libsd (RAIDOU: the EE's sceSdRemote is HLE): the
++        // core's PCM input plays the IOP RAM ring [base, base + size) in 0x400-byte blocks (256 left then 256 right
++        // samples), fetching the next block when the input runs dry, from `startOffset`, wrapping when `loop`.
++        void startBlockTrans(int core, const uint8_t *iopRam, uint32_t iopRamSize, uint32_t base, uint32_t size, uint32_t startOffset, bool loop);
++        // Stops it and returns the last status.
++        uint32_t stopBlockTrans(int core);
++        // sceSdBlockTransStatus: (half of the ring being played << 24) | IOP address of the block being played.
++        [[nodiscard]] uint32_t blockTransStatus(int core) const;
 +
 +        // Runs the voices up to IOP cycle `cycle`. True when the SPU2 interrupt (IRQ 9) should be raised.
 +        bool advance(uint64_t cycle);
@@ -1275,7 +1377,17 @@ index 0000000..a7d63ef
 +            uint32_t endx = 0u;
 +            uint32_t tsa = 0u;
 +            std::deque<int16_t> adma; // AutoDMA PCM input: L, R pairs
++            // startBlockTrans source (RAIDOU)
++            bool blockActive = false;
++            bool blockLoop = false;
++            const uint8_t *blockRam = nullptr;
++            uint32_t blockRamSize = 0u;
++            uint32_t blockBase = 0u;
++            uint32_t blockSize = 0u;
++            uint32_t blockNext = 0u;    // offset of the next block to fetch
++            uint32_t blockPlaying = 0u; // offset of the block being played
 +        };
++        void fetchBlock(Core &c);
 +
 +        uint16_t &reg(uint32_t offset) { return m_regs[(offset & (Size - 1u)) >> 1]; }
 +        uint32_t address(uint32_t hiOffset) { return ((static_cast<uint32_t>(reg(hiOffset)) & 0xFu) << 16) | reg(hiOffset + 2u); }
@@ -1641,7 +1753,7 @@ index 3d80897..7334068 100644
              timer.overflowCycle = UINT64_MAX;
              const uint32_t result = callback.function != 0u
 diff --git a/ps2xIOP/src/emulator/iop_emulator.cpp b/ps2xIOP/src/emulator/iop_emulator.cpp
-index e5f63a9..3068534 100644
+index e5f63a9..e712ade 100644
 --- a/ps2xIOP/src/emulator/iop_emulator.cpp
 +++ b/ps2xIOP/src/emulator/iop_emulator.cpp
 @@ -19,6 +19,7 @@
@@ -1869,7 +1981,7 @@ index e5f63a9..3068534 100644
          ModuleLoadResult loadModule(std::string_view path, const void *arguments, uint32_t argumentSize)
          {
              std::vector<uint8_t> image;
-@@ -748,6 +879,11 @@ namespace ps2x::iop::detail
+@@ -748,6 +879,29 @@ namespace ps2x::iop::detail
              m_impl->runCycles(iopCycles);
      }
  
@@ -1878,10 +1990,28 @@ index e5f63a9..3068534 100644
 +        return m_impl->memory.readSpu2Output(stereo, frames);
 +    }
 +
++    uint32_t IopEmulator::sdBlockTrans(int core, uint32_t mode, uint32_t iopAddress, uint32_t size, uint32_t startAddress)
++    {
++        const uint32_t direction = mode & 3u;
++        if (direction == 2u)
++            return m_impl->memory.stopSpu2BlockTrans(core);
++        if (direction == 1u || size < 0x400u)
++            return 0xFFFFFFFFu; // reading the output back is not supported
++        const uint32_t base = iopAddress & 0x1FFFFFu;
++        const uint32_t start = direction == 3u ? ((startAddress & 0x1FFFFFu) - base) : 0u;
++        m_impl->memory.startSpu2BlockTrans(core, base, size, start, (mode & 0x10u) != 0u);
++        return 0u;
++    }
++
++    uint32_t IopEmulator::sdBlockTransStatus(int core)
++    {
++        return m_impl->memory.spu2BlockTransStatus(core);
++    }
++
      RpcResult IopEmulator::handleRpc(const RpcRequest &request)
      {
          return m_impl->rpc.handleRpc(request, *m_impl);
-@@ -758,6 +894,11 @@ namespace ps2x::iop::detail
+@@ -758,6 +912,11 @@ namespace ps2x::iop::detail
          return m_impl->rpc.hasServer(sid);
      }
  
@@ -1894,14 +2024,17 @@ index e5f63a9..3068534 100644
      {
          m_impl->rpc.onSifTransfer(transfer);
 diff --git a/ps2xIOP/src/emulator/iop_emulator.h b/ps2xIOP/src/emulator/iop_emulator.h
-index 01b48df..8030f04 100644
+index 01b48df..9ca1d72 100644
 --- a/ps2xIOP/src/emulator/iop_emulator.h
 +++ b/ps2xIOP/src/emulator/iop_emulator.h
-@@ -25,9 +25,11 @@ namespace ps2x::iop::detail
+@@ -25,9 +25,14 @@ namespace ps2x::iop::detail
          [[nodiscard]] ModuleLoadResult loadModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize);
          [[nodiscard]] bool stopModule(int32_t moduleId, int32_t *result);
          void runEeCycles(uint64_t eeCycles) noexcept;
 +        size_t readAudio(int16_t *stereo, size_t frames);
++        // RAIDOU: libsd sceSdBlockTrans / sceSdBlockTransStatus for the EE's HLE sceSdRemote (core PCM input from IOP RAM).
++        uint32_t sdBlockTrans(int core, uint32_t mode, uint32_t iopAddress, uint32_t size, uint32_t startAddress);
++        [[nodiscard]] uint32_t sdBlockTransStatus(int core);
          [[nodiscard]] RpcResult handleRpc(const RpcRequest &request);
          [[nodiscard]] bool hasRpcServer(uint32_t sid) const noexcept;
          void onSifTransfer(const SifTransfer &transfer);
@@ -2113,10 +2246,10 @@ index a4286ba..7a34232 100644
          bool m_sifInitialized = false;
      };
 diff --git a/ps2xIOP/src/iop_subsystem.cpp b/ps2xIOP/src/iop_subsystem.cpp
-index b498155..0f76673 100644
+index b498155..f59a6ea 100644
 --- a/ps2xIOP/src/iop_subsystem.cpp
 +++ b/ps2xIOP/src/iop_subsystem.cpp
-@@ -169,6 +169,11 @@ namespace ps2x::iop
+@@ -169,6 +169,21 @@ namespace ps2x::iop
          m_impl->emulator.runEeCycles(eeCycles);
      }
  
@@ -2125,10 +2258,20 @@ index b498155..0f76673 100644
 +        return m_impl->emulator.readAudio(stereo, frames);
 +    }
 +
++    uint32_t IopSubsystem::sdBlockTrans(int core, uint32_t mode, uint32_t iopAddress, uint32_t size, uint32_t startAddress)
++    {
++        return m_impl->emulator.sdBlockTrans(core, mode, iopAddress, size, startAddress);
++    }
++
++    uint32_t IopSubsystem::sdBlockTransStatus(int core)
++    {
++        return m_impl->emulator.sdBlockTransStatus(core);
++    }
++
      RpcAbi IopSubsystem::selectRpcAbi(const RpcAbiRequest &request) const
      {
          for (const auto &service : m_impl->coreServices)
-@@ -207,6 +212,11 @@ namespace ps2x::iop
+@@ -207,6 +222,11 @@ namespace ps2x::iop
          return hle->handleRpc(request);
      }
  
@@ -2140,6 +2283,420 @@ index b498155..0f76673 100644
      void IopSubsystem::onSifTransfer(const SifTransfer &transfer)
      {
          for (auto &service : m_impl->coreServices)
+diff --git a/ps2xRecomp/src/lib/mmi_translation_helpers.cpp b/ps2xRecomp/src/lib/mmi_translation_helpers.cpp
+index a2bcb77..2c74a19 100644
+--- a/ps2xRecomp/src/lib/mmi_translation_helpers.cpp
++++ b/ps2xRecomp/src/lib/mmi_translation_helpers.cpp
+@@ -81,7 +81,7 @@ namespace ps2recomp
+         switch (subfunc)
+         {
+         case MMI1_PABSW:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PABSW(GPR_VEC(ctx, {})));", rd, rs);
++            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PABSW(GPR_VEC(ctx, {})));", rd, rt); // RAIDOU: operand is rt
+         case MMI1_PCEQW:
+             return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PCEQW(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
+         case MMI1_PMINW:
+@@ -89,7 +89,7 @@ namespace ps2recomp
+         case MMI1_PADSBH:
+             return translatePADSBH(inst);
+         case MMI1_PABSH:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PABSH(GPR_VEC(ctx, {})));", rd, rs);
++            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PABSH(GPR_VEC(ctx, {})));", rd, rt); // RAIDOU: operand is rt
+         case MMI1_PCEQH:
+             return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PCEQH(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
+         case MMI1_PMINH:
+@@ -105,9 +105,9 @@ namespace ps2recomp
+         case MMI1_PEXTUW:
+             return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PEXTUW(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
+         case MMI1_PADDUH:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_add_epi16(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
++            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_adds_epu16(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt); // RAIDOU: PADDUH saturates
+         case MMI1_PSUBUH:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_sub_epi16(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
++            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_subs_epu16(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt); // RAIDOU: PSUBUH saturates
+         case MMI1_PEXTUH:
+             return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PEXTUH(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
+         case MMI1_PADDUB:
+@@ -141,9 +141,9 @@ namespace ps2recomp
+         case MMI2_PMSUBW:
+             return translatePMSUBW(inst);
+         case MMI2_PMFHI:
+-            return fmt::format("SET_GPR_U64(ctx, {}, ctx->hi);", rd);
++            return fmt::format("SET_GPR_VEC(ctx, {}, ps2mmi::join(ctx->hi, ctx->hi1));", rd); // RAIDOU: 128-bit HI
+         case MMI2_PMFLO:
+-            return fmt::format("SET_GPR_U64(ctx, {}, ctx->lo);", rd);
++            return fmt::format("SET_GPR_VEC(ctx, {}, ps2mmi::join(ctx->lo, ctx->lo1));", rd); // RAIDOU: 128-bit LO
+         case MMI2_PINTH:
+             return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PINTH(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})));", rd, rs, rt);
+         case MMI2_PMULTW:
+@@ -228,15 +228,15 @@ namespace ps2recomp
+         switch (subfunc)
+         {
+         case PMFHL_LW:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PMFHL_LW(ctx->hi, ctx->lo));", inst.rd);
++            return fmt::format("SET_GPR_VEC(ctx, {}, ps2mmi::pmfhl(0, ps2mmi::join(ctx->lo, ctx->lo1), ps2mmi::join(ctx->hi, ctx->hi1)));", inst.rd); // RAIDOU
+         case PMFHL_UW:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PMFHL_UW(ctx->hi, ctx->lo));", inst.rd);
++            return fmt::format("SET_GPR_VEC(ctx, {}, ps2mmi::pmfhl(1, ps2mmi::join(ctx->lo, ctx->lo1), ps2mmi::join(ctx->hi, ctx->hi1)));", inst.rd); // RAIDOU
+         case PMFHL_SLW:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PMFHL_SLW(ctx->hi, ctx->lo));", inst.rd);
++            return fmt::format("SET_GPR_VEC(ctx, {}, ps2mmi::pmfhl(2, ps2mmi::join(ctx->lo, ctx->lo1), ps2mmi::join(ctx->hi, ctx->hi1)));", inst.rd); // RAIDOU
+         case PMFHL_LH:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PMFHL_LH(ctx->hi, ctx->lo));", inst.rd);
++            return fmt::format("SET_GPR_VEC(ctx, {}, ps2mmi::pmfhl(3, ps2mmi::join(ctx->lo, ctx->lo1), ps2mmi::join(ctx->hi, ctx->hi1)));", inst.rd); // RAIDOU
+         case PMFHL_SH:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PMFHL_SH(ctx->hi, ctx->lo));", inst.rd);
++            return fmt::format("SET_GPR_VEC(ctx, {}, ps2mmi::pmfhl(4, ps2mmi::join(ctx->lo, ctx->lo1), ps2mmi::join(ctx->hi, ctx->hi1)));", inst.rd); // RAIDOU
+         default:
+             return emitUnhandledInstruction(inst, fmt::format("Unhandled PMFHL instruction: function 0x{:X}", subfunc));
+         }
+@@ -249,7 +249,7 @@ namespace ps2recomp
+         switch (subfunc)
+         {
+         case PMFHL_LW:
+-            return fmt::format("{{ __m128i val = GPR_VEC(ctx, {}); ctx->lo = _mm_extract_epi32(val, 0); ctx->hi = _mm_extract_epi32(val, 1); }}", inst.rs);
++            return fmt::format("{{ __m128i mmiLo = ps2mmi::join(ctx->lo, ctx->lo1), mmiHi = ps2mmi::join(ctx->hi, ctx->hi1); ps2mmi::pmthl_lw(GPR_VEC(ctx, {}), mmiLo, mmiHi); ps2mmi::split(mmiLo, ctx->lo, ctx->lo1); ps2mmi::split(mmiHi, ctx->hi, ctx->hi1); }}", inst.rs); // RAIDOU
+         default:
+             return emitUnhandledInstruction(inst, fmt::format("Unhandled PMTHL instruction: function 0x{:X}", subfunc));
+         }
+@@ -303,74 +303,36 @@ namespace ps2recomp
+ 
+     std::string CodeGenerator::translatePMADDW(const Instruction &inst)
+     {
+-        return fmt::format("{{ __m128i p01 = _mm_mul_epu32(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})); \n"
+-                           "   __m128i p23 = _mm_mul_epu32(_mm_srli_si128(GPR_VEC(ctx, {}), 8), _mm_srli_si128(GPR_VEC(ctx, {}), 8)); \n"
+-                           "   uint64_t acc = Ps2HiLoToU64(ctx->hi, ctx->lo); \n"
+-                           "   acc += _mm_cvtsi128_si64(p01); \n"
+-                           "   acc += _mm_cvtsi128_si64(_mm_srli_si128(p01, 8)); \n"
+-                           "   acc += _mm_cvtsi128_si64(p23); \n"
+-                           "   acc += _mm_cvtsi128_si64(_mm_srli_si128(p23, 8)); \n"
+-                           "   ctx->lo = (uint32_t)acc; ctx->hi = (uint32_t)(acc >> 32); \n"
+-                           "   SET_GPR_U64(ctx, {}, acc); }}",
+-                           inst.rs, inst.rt, inst.rs, inst.rt, inst.rd);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("{{ __m128i mmiLo = ps2mmi::join(ctx->lo, ctx->lo1), mmiHi = ps2mmi::join(ctx->hi, ctx->hi1); " "__m128i mmiRd = ps2mmi::pmaddw(GPR_VEC(ctx, {}), GPR_VEC(ctx, {}), mmiLo, mmiHi); SET_GPR_VEC(ctx, {}, mmiRd); " "ps2mmi::split(mmiLo, ctx->lo, ctx->lo1); ps2mmi::split(mmiHi, ctx->hi, ctx->hi1); }}", inst.rs, inst.rt, inst.rd);
+     }
+ 
+ 
+     std::string CodeGenerator::translatePMSUBW(const Instruction &inst)
+     {
+-        return fmt::format("{{ __m128i p01 = _mm_mul_epu32(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})); \n"
+-                           "   __m128i p23 = _mm_mul_epu32(_mm_srli_si128(GPR_VEC(ctx, {}), 8), _mm_srli_si128(GPR_VEC(ctx, {}), 8)); \n"
+-                           "   uint64_t acc = Ps2HiLoToU64(ctx->hi, ctx->lo); \n"
+-                           "   acc -= _mm_cvtsi128_si64(p01); \n"
+-                           "   acc -= _mm_cvtsi128_si64(_mm_srli_si128(p01, 8)); \n"
+-                           "   acc -= _mm_cvtsi128_si64(p23); \n"
+-                           "   acc -= _mm_cvtsi128_si64(_mm_srli_si128(p23, 8)); \n"
+-                           "   ctx->lo = (uint32_t)acc; ctx->hi = (uint32_t)(acc >> 32); \n"
+-                           "   SET_GPR_U64(ctx, {}, acc); }}",
+-                           inst.rs, inst.rt, inst.rs, inst.rt, inst.rd);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("{{ __m128i mmiLo = ps2mmi::join(ctx->lo, ctx->lo1), mmiHi = ps2mmi::join(ctx->hi, ctx->hi1); " "__m128i mmiRd = ps2mmi::pmsubw(GPR_VEC(ctx, {}), GPR_VEC(ctx, {}), mmiLo, mmiHi); SET_GPR_VEC(ctx, {}, mmiRd); " "ps2mmi::split(mmiLo, ctx->lo, ctx->lo1); ps2mmi::split(mmiHi, ctx->hi, ctx->hi1); }}", inst.rs, inst.rt, inst.rd);
+     }
+ 
+ 
+     std::string CodeGenerator::translatePMULTW(const Instruction &inst)
+     {
+-        return fmt::format("{{ __m128i p01 = _mm_mul_epu32(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})); \n"
+-                           "   __m128i p23 = _mm_mul_epu32(_mm_srli_si128(GPR_VEC(ctx, {}), 8), _mm_srli_si128(GPR_VEC(ctx, {}), 8)); \n"
+-                           "   uint64_t acc = 0; \n"
+-                           "   acc += _mm_cvtsi128_si64(p01); \n"
+-                           "   acc += _mm_cvtsi128_si64(_mm_srli_si128(p01, 8)); \n"
+-                           "   acc += _mm_cvtsi128_si64(p23); \n"
+-                           "   acc += _mm_cvtsi128_si64(_mm_srli_si128(p23, 8)); \n"
+-                           "   ctx->lo = (uint32_t)acc; ctx->hi = (uint32_t)(acc >> 32); \n"
+-                           "   SET_GPR_U64(ctx, {}, acc); }}",
+-                           inst.rs, inst.rt, inst.rs, inst.rt, inst.rd);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("{{ __m128i mmiLo = ps2mmi::join(ctx->lo, ctx->lo1), mmiHi = ps2mmi::join(ctx->hi, ctx->hi1); " "__m128i mmiRd = ps2mmi::pmultw(GPR_VEC(ctx, {}), GPR_VEC(ctx, {}), mmiLo, mmiHi); SET_GPR_VEC(ctx, {}, mmiRd); " "ps2mmi::split(mmiLo, ctx->lo, ctx->lo1); ps2mmi::split(mmiHi, ctx->hi, ctx->hi1); }}", inst.rs, inst.rt, inst.rd);
+     }
+ 
+ 
+     std::string CodeGenerator::translatePMADDUW(const Instruction &inst)
+     {
+-        return fmt::format("{{ __m128i p01 = _mm_mul_epu32(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})); \n"
+-                           "   __m128i p23 = _mm_mul_epu32(_mm_srli_si128(GPR_VEC(ctx, {}), 8), _mm_srli_si128(GPR_VEC(ctx, {}), 8)); \n"
+-                           "   uint64_t acc = Ps2HiLoToU64(ctx->hi, ctx->lo); \n"
+-                           "   acc += _mm_cvtsi128_si64(p01); \n"
+-                           "   acc += _mm_cvtsi128_si64(_mm_srli_si128(p01, 8)); \n"
+-                           "   acc += _mm_cvtsi128_si64(p23); \n"
+-                           "   acc += _mm_cvtsi128_si64(_mm_srli_si128(p23, 8)); \n"
+-                           "   ctx->lo = (uint32_t)acc; ctx->hi = (uint32_t)(acc >> 32); \n"
+-                           "   SET_GPR_U64(ctx, {}, acc); }}",
+-                           inst.rs, inst.rt, inst.rs, inst.rt, inst.rd);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("{{ __m128i mmiLo = ps2mmi::join(ctx->lo, ctx->lo1), mmiHi = ps2mmi::join(ctx->hi, ctx->hi1); " "__m128i mmiRd = ps2mmi::pmadduw(GPR_VEC(ctx, {}), GPR_VEC(ctx, {}), mmiLo, mmiHi); SET_GPR_VEC(ctx, {}, mmiRd); " "ps2mmi::split(mmiLo, ctx->lo, ctx->lo1); ps2mmi::split(mmiHi, ctx->hi, ctx->hi1); }}", inst.rs, inst.rt, inst.rd);
+     }
+ 
+ 
+     std::string CodeGenerator::translatePDIVW(const Instruction &inst)
+     {
+-        // Only divides the first word element rs[0] / rt[0]
+-        return fmt::format("{{ int32_t rs0 = GPR_S32(ctx, {}); int32_t rt0 = GPR_S32(ctx, {}); \n"
+-                           "   if (rt0 != 0) {{ \n"
+-                           "       if (rt0 == -1 && rs0 == INT32_MIN) {{ ctx->lo = (uint32_t)INT32_MIN; ctx->hi = 0; }} \n"
+-                           "       else {{ ctx->lo = (uint32_t)(rs0 / rt0); ctx->hi = (uint32_t)(rs0 % rt0); }} \n"
+-                           "   }} else {{ ctx->lo = (rs0 < 0) ? 1 : -1; ctx->hi = (uint32_t)rs0; }} \n"
+-                           "   SET_GPR_U32(ctx, {}, ctx->lo); }}",
+-                           inst.rs, inst.rt, inst.rd);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("{{ __m128i mmiLo = ps2mmi::join(ctx->lo, ctx->lo1), mmiHi = ps2mmi::join(ctx->hi, ctx->hi1); " "ps2mmi::pdivw(GPR_VEC(ctx, {}), GPR_VEC(ctx, {}), mmiLo, mmiHi, false); " "ps2mmi::split(mmiLo, ctx->lo, ctx->lo1); ps2mmi::split(mmiHi, ctx->hi, ctx->hi1); }}", inst.rs, inst.rt);
+     }
+ 
+ 
+@@ -384,169 +346,85 @@ namespace ps2recomp
+ 
+     std::string CodeGenerator::translatePMADDH(const Instruction &inst)
+     {
+-        // Parallel multiply add halfword -> results to HI/LO and rd
+-        return fmt::format("{{ __m128i prod = _mm_madd_epi16(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})); \n" // Packed multiply and add adjacent pairs
+-                           "   int32_t p0 = _mm_cvtsi128_si32(prod); \n"
+-                           "   int32_t p1 = _mm_cvtsi128_si32(_mm_srli_si128(prod, 4)); \n"
+-                           "   int32_t p2 = _mm_cvtsi128_si32(_mm_srli_si128(prod, 8)); \n"
+-                           "   int32_t p3 = _mm_cvtsi128_si32(_mm_srli_si128(prod, 12)); \n"
+-                           "   int64_t acc = Ps2HiLoToU64(ctx->hi, ctx->lo); \n"
+-                           "   acc += (int64_t)p0 + (int64_t)p1 + (int64_t)p2 + (int64_t)p3; \n"
+-                           "   ctx->lo = (uint32_t)acc; ctx->hi = (uint32_t)(acc >> 32); \n"
+-                           "   SET_GPR_U64(ctx, {}, acc); }}",
+-                           inst.rs, inst.rt, inst.rd);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("{{ __m128i mmiLo = ps2mmi::join(ctx->lo, ctx->lo1), mmiHi = ps2mmi::join(ctx->hi, ctx->hi1); " "__m128i mmiRd = ps2mmi::pmaddh(GPR_VEC(ctx, {}), GPR_VEC(ctx, {}), mmiLo, mmiHi); SET_GPR_VEC(ctx, {}, mmiRd); " "ps2mmi::split(mmiLo, ctx->lo, ctx->lo1); ps2mmi::split(mmiHi, ctx->hi, ctx->hi1); }}", inst.rs, inst.rt, inst.rd);
+     }
+ 
+ 
+     std::string CodeGenerator::translatePHMADH(const Instruction &inst)
+     {
+-        // Parallel Horizontal Multiply Add Halfword -> results to HI/LO and rd
+-        return fmt::format("{{ __m128i evens = _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(2,0,2,0)); \n" // Select even halfwords
+-                           "   __m128i odds  = _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(3,1,3,1)); \n" // Select odd halfwords
+-                           "   __m128i prod_ev = _mm_mullo_epi16(evens, _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(2,0,2,0))); \n"
+-                           "   __m128i prod_od = _mm_mullo_epi16(odds,  _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(3,1,3,1))); \n"
+-                           "   __m128i sum_pairs = _mm_add_epi16(prod_ev, prod_od); \n"                            // Add rs[0]*rt[0] + rs[1]*rt[1], etc.
+-                           "   int32_t h0 = _mm_extract_epi16(sum_pairs, 0) + _mm_extract_epi16(sum_pairs, 1); \n" // Horizontal add within low 32b
+-                           "   int32_t h1 = _mm_extract_epi16(sum_pairs, 2) + _mm_extract_epi16(sum_pairs, 3); \n" // Horizontal add within next 32b
+-                           "   int32_t h2 = _mm_extract_epi16(sum_pairs, 4) + _mm_extract_epi16(sum_pairs, 5); \n"
+-                           "   int32_t h3 = _mm_extract_epi16(sum_pairs, 6) + _mm_extract_epi16(sum_pairs, 7); \n"
+-                           "   int64_t acc = Ps2HiLoToU64(ctx->hi, ctx->lo); \n"
+-                           "   acc += (int64_t)h0 + (int64_t)h1 + (int64_t)h2 + (int64_t)h3; \n"
+-                           "   ctx->lo = (uint32_t)acc; ctx->hi = (uint32_t)(acc >> 32); \n"
+-                           "   SET_GPR_U64(ctx, {}, acc); }}",
+-                           inst.rs, inst.rt, inst.rs, inst.rt, inst.rd);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("{{ __m128i mmiLo = ps2mmi::join(ctx->lo, ctx->lo1), mmiHi = ps2mmi::join(ctx->hi, ctx->hi1); " "__m128i mmiRd = ps2mmi::phmadh(GPR_VEC(ctx, {}), GPR_VEC(ctx, {}), mmiLo, mmiHi); SET_GPR_VEC(ctx, {}, mmiRd); " "ps2mmi::split(mmiLo, ctx->lo, ctx->lo1); ps2mmi::split(mmiHi, ctx->hi, ctx->hi1); }}", inst.rs, inst.rt, inst.rd);
+     }
+ 
+ 
+     std::string CodeGenerator::translatePMSUBH(const Instruction &inst)
+     {
+-        return fmt::format("{{ __m128i prod = _mm_madd_epi16(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})); \n"
+-                           "   int32_t p0 = _mm_cvtsi128_si32(prod); \n"
+-                           "   int32_t p1 = _mm_cvtsi128_si32(_mm_srli_si128(prod, 4)); \n"
+-                           "   int32_t p2 = _mm_cvtsi128_si32(_mm_srli_si128(prod, 8)); \n"
+-                           "   int32_t p3 = _mm_cvtsi128_si32(_mm_srli_si128(prod, 12)); \n"
+-                           "   int64_t acc = Ps2HiLoToU64(ctx->hi, ctx->lo); \n"
+-                           "   acc -= (int64_t)p0 + (int64_t)p1 + (int64_t)p2 + (int64_t)p3; \n"
+-                           "   ctx->lo = (uint32_t)acc; ctx->hi = (uint32_t)(acc >> 32); \n"
+-                           "   SET_GPR_U64(ctx, {}, acc); }}",
+-                           inst.rs, inst.rt, inst.rd);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("{{ __m128i mmiLo = ps2mmi::join(ctx->lo, ctx->lo1), mmiHi = ps2mmi::join(ctx->hi, ctx->hi1); " "__m128i mmiRd = ps2mmi::pmsubh(GPR_VEC(ctx, {}), GPR_VEC(ctx, {}), mmiLo, mmiHi); SET_GPR_VEC(ctx, {}, mmiRd); " "ps2mmi::split(mmiLo, ctx->lo, ctx->lo1); ps2mmi::split(mmiHi, ctx->hi, ctx->hi1); }}", inst.rs, inst.rt, inst.rd);
+     }
+ 
+ 
+     std::string CodeGenerator::translatePHMSBH(const Instruction &inst)
+     {
+-        return fmt::format("{{ __m128i evens = _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(2,0,2,0)); \n"
+-                           "   __m128i odds  = _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(3,1,3,1)); \n"
+-                           "   __m128i prod_ev = _mm_mullo_epi16(evens, _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(2,0,2,0))); \n"
+-                           "   __m128i prod_od = _mm_mullo_epi16(odds,  _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(3,1,3,1))); \n"
+-                           "   __m128i sub_pairs = _mm_sub_epi16(prod_od, prod_ev); \n"
+-                           "   int32_t h0 = _mm_extract_epi16(sub_pairs, 0) + _mm_extract_epi16(sub_pairs, 1); \n"
+-                           "   int32_t h1 = _mm_extract_epi16(sub_pairs, 2) + _mm_extract_epi16(sub_pairs, 3); \n"
+-                           "   int32_t h2 = _mm_extract_epi16(sub_pairs, 4) + _mm_extract_epi16(sub_pairs, 5); \n"
+-                           "   int32_t h3 = _mm_extract_epi16(sub_pairs, 6) + _mm_extract_epi16(sub_pairs, 7); \n"
+-                           "   int64_t acc = Ps2HiLoToU64(ctx->hi, ctx->lo); \n"
+-                           "   acc += (int64_t)h0 + (int64_t)h1 + (int64_t)h2 + (int64_t)h3; \n"
+-                           "   ctx->lo = (uint32_t)acc; ctx->hi = (uint32_t)(acc >> 32); \n"
+-                           "   SET_GPR_U64(ctx, {}, acc); }}",
+-                           inst.rs, inst.rt, inst.rs, inst.rt, inst.rd);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("{{ __m128i mmiLo = ps2mmi::join(ctx->lo, ctx->lo1), mmiHi = ps2mmi::join(ctx->hi, ctx->hi1); " "__m128i mmiRd = ps2mmi::phmsbh(GPR_VEC(ctx, {}), GPR_VEC(ctx, {}), mmiLo, mmiHi); SET_GPR_VEC(ctx, {}, mmiRd); " "ps2mmi::split(mmiLo, ctx->lo, ctx->lo1); ps2mmi::split(mmiHi, ctx->hi, ctx->hi1); }}", inst.rs, inst.rt, inst.rd);
+     }
+ 
+ 
+     std::string CodeGenerator::translatePEXEH(const Instruction &inst)
+     {
+-        // Swaps halfwords 1<->3 and 5<->7 within the 128-bit register
+-        return fmt::format("SET_GPR_VEC(ctx, {}, _mm_shufflelo_epi16(_mm_shufflehi_epi16(GPR_VEC(ctx, {}), _MM_SHUFFLE(2,3,0,1)), _MM_SHUFFLE(2,3,0,1)));",
+-                           inst.rd, inst.rt);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("SET_GPR_VEC(ctx, {}, ps2mmi::pexeh(GPR_VEC(ctx, {})));", inst.rd, inst.rt);
+     }
+ 
+ 
+     std::string CodeGenerator::translatePREVH(const Instruction &inst)
+     {
+-        // Reverses the order of the 8 halfwords
+-        return fmt::format("{{ __m128i mask = _mm_setr_epi8(14,15, 12,13, 10,11, 8,9, 6,7, 4,5, 2,3, 0,1); "
+-                           "SET_GPR_VEC(ctx, {}, PS2_SHUFFLE_EPI8(GPR_VEC(ctx, {}), mask)); }}",
+-                           inst.rd, inst.rt);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("SET_GPR_VEC(ctx, {}, ps2mmi::prevh(GPR_VEC(ctx, {})));", inst.rd, inst.rt);
+     }
+ 
+ 
+     std::string CodeGenerator::translatePMULTH(const Instruction &inst)
+     {
+-        // Parallel multiply halfword, results sum to HI/LO and rd
+-        return fmt::format("{{ __m128i prod = _mm_madd_epi16(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})); \n"
+-                           "   int32_t p0 = _mm_cvtsi128_si32(prod); \n"
+-                           "   int32_t p1 = _mm_cvtsi128_si32(_mm_srli_si128(prod, 4)); \n"
+-                           "   int32_t p2 = _mm_cvtsi128_si32(_mm_srli_si128(prod, 8)); \n"
+-                           "   int32_t p3 = _mm_cvtsi128_si32(_mm_srli_si128(prod, 12)); \n"
+-                           "   int64_t result = (int64_t)p0 + (int64_t)p1 + (int64_t)p2 + (int64_t)p3; \n"
+-                           "   ctx->lo = (uint32_t)result; ctx->hi = (uint32_t)(result >> 32); \n"
+-                           "   SET_GPR_U64(ctx, {}, result); }}",
+-                           inst.rs, inst.rt, inst.rd);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("{{ __m128i mmiLo = ps2mmi::join(ctx->lo, ctx->lo1), mmiHi = ps2mmi::join(ctx->hi, ctx->hi1); " "__m128i mmiRd = ps2mmi::pmulth(GPR_VEC(ctx, {}), GPR_VEC(ctx, {}), mmiLo, mmiHi); SET_GPR_VEC(ctx, {}, mmiRd); " "ps2mmi::split(mmiLo, ctx->lo, ctx->lo1); ps2mmi::split(mmiHi, ctx->hi, ctx->hi1); }}", inst.rs, inst.rt, inst.rd);
+     }
+ 
+ 
+     std::string CodeGenerator::translatePDIVBW(const Instruction &inst)
+     {
+-        return fmt::format(
+-            "{{\n"
+-            "    __m128i rsVec = GPR_VEC(ctx, {});\n"
+-            "    __m128i rtVec = GPR_VEC(ctx, {});\n"
+-            "    alignas(16) int32_t rsWords[4];\n"
+-            "    alignas(16) int32_t rtWords[4];\n"
+-            "    _mm_store_si128((__m128i*)rsWords, rsVec);\n"
+-            "    _mm_store_si128((__m128i*)rtWords, rtVec);\n"
+-            "    int32_t div = rtWords[0];\n"
+-            "    int32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;\n"
+-            "    if (div != 0) {{\n"
+-            "        q0 = rsWords[0] / div; ctx->lo = (uint32_t)q0; ctx->hi = (uint32_t)(rsWords[0] % div);\n"
+-            "        q1 = rsWords[1] / div;\n"
+-            "        q2 = rsWords[2] / div;\n"
+-            "        q3 = rsWords[3] / div;\n"
+-            "    }} else {{\n"
+-            "        ctx->lo = (rsWords[0] < 0) ? 1 : -1;\n"
+-            "        ctx->hi = (uint32_t)rsWords[0];\n"
+-            "    }}\n"
+-            "    SET_GPR_VEC(ctx, {}, _mm_set_epi32(q3, q2, q1, q0));\n"
+-            "}}",
+-            inst.rs, inst.rt, inst.rd);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("{{ __m128i mmiLo = ps2mmi::join(ctx->lo, ctx->lo1), mmiHi = ps2mmi::join(ctx->hi, ctx->hi1); " "ps2mmi::pdivbw(GPR_VEC(ctx, {}), GPR_VEC(ctx, {}), mmiLo, mmiHi); " "ps2mmi::split(mmiLo, ctx->lo, ctx->lo1); ps2mmi::split(mmiHi, ctx->hi, ctx->hi1); }}", inst.rs, inst.rt);
+     }
+ 
+ 
+     std::string CodeGenerator::translatePEXEW(const Instruction &inst)
+     {
+-        return fmt::format("SET_GPR_VEC(ctx, {}, PS2_PEXEW(GPR_VEC(ctx, {})));",
+-                           inst.rd, inst.rt);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("SET_GPR_VEC(ctx, {}, ps2mmi::pexew(GPR_VEC(ctx, {})));", inst.rd, inst.rt);
+     }
+ 
+ 
+     std::string CodeGenerator::translatePROT3W(const Instruction &inst)
+     {
+-        // Rotates words left by 3: [d,c,b,a] -> [a,d,c,b]
+-        return fmt::format("SET_GPR_VEC(ctx, {}, _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(0,3,2,1)));",
+-                           inst.rd, inst.rt);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("SET_GPR_VEC(ctx, {}, ps2mmi::prot3w(GPR_VEC(ctx, {})));", inst.rd, inst.rt);
+     }
+ 
+ 
+     std::string CodeGenerator::translatePMULTUW(const Instruction &inst)
+     {
+-        // Parallel multiply unsigned word -> results to HI/LO and rd (lower 32 bits)
+-        return fmt::format("{{ __m128i p01 = _mm_mul_epu32(GPR_VEC(ctx, {}), GPR_VEC(ctx, {})); \n"
+-                           "   __m128i p23 = _mm_mul_epu32(_mm_srli_si128(GPR_VEC(ctx, {}), 8), _mm_srli_si128(GPR_VEC(ctx, {}), 8)); \n"
+-                           "   uint64_t res0 = _mm_cvtsi128_si64(p01); uint64_t res1 = _mm_cvtsi128_si64(_mm_srli_si128(p01, 8)); \n"
+-                           "   uint64_t res2 = _mm_cvtsi128_si64(p23); uint64_t res3 = _mm_cvtsi128_si64(_mm_srli_si128(p23, 8)); \n"
+-                           "   ctx->lo = (uint32_t)res0; ctx->hi = (uint32_t)(res0 >> 32); \n" // HI/LO from first product only
+-                           "   SET_GPR_VEC(ctx, {}, _mm_set_epi32((uint32_t)res3, (uint32_t)res2, (uint32_t)res1, (uint32_t)res0)); }}",
+-                           inst.rs, inst.rt, inst.rs, inst.rt, inst.rd);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("{{ __m128i mmiLo = ps2mmi::join(ctx->lo, ctx->lo1), mmiHi = ps2mmi::join(ctx->hi, ctx->hi1); " "__m128i mmiRd = ps2mmi::pmultuw(GPR_VEC(ctx, {}), GPR_VEC(ctx, {}), mmiLo, mmiHi); SET_GPR_VEC(ctx, {}, mmiRd); " "ps2mmi::split(mmiLo, ctx->lo, ctx->lo1); ps2mmi::split(mmiHi, ctx->hi, ctx->hi1); }}", inst.rs, inst.rt, inst.rd);
+     }
+ 
+ 
+     std::string CodeGenerator::translatePDIVUW(const Instruction &inst)
+     {
+-        // Parallel divide unsigned word (only first element) -> results to HI/LO and rd (quotient)
+-        return fmt::format("{{ uint32_t rs0 = GPR_U32(ctx, {}); uint32_t rt0 = GPR_U32(ctx, {}); \n"
+-                           "   if (rt0 != 0) {{ ctx->lo = rs0 / rt0; ctx->hi = rs0 % rt0; }} \n"
+-                           "   else {{ ctx->lo = 0xFFFFFFFF; ctx->hi = rs0; }} \n" // Div by zero behavior
+-                           "   SET_GPR_U32(ctx, {}, ctx->lo); }}",
+-                           inst.rs, inst.rt, inst.rd);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("{{ __m128i mmiLo = ps2mmi::join(ctx->lo, ctx->lo1), mmiHi = ps2mmi::join(ctx->hi, ctx->hi1); " "ps2mmi::pdivw(GPR_VEC(ctx, {}), GPR_VEC(ctx, {}), mmiLo, mmiHi, true); " "ps2mmi::split(mmiLo, ctx->lo, ctx->lo1); ps2mmi::split(mmiHi, ctx->hi, ctx->hi1); }}", inst.rs, inst.rt);
+     }
+ 
+ 
+@@ -560,9 +438,8 @@ namespace ps2recomp
+ 
+     std::string CodeGenerator::translatePEXCH(const Instruction &inst)
+     {
+-        // Parallel Exchange Center Halfword (same as MMI2 PEXEH)
+-        return fmt::format("SET_GPR_VEC(ctx, {}, _mm_shufflelo_epi16(_mm_shufflehi_epi16(GPR_VEC(ctx, {}), _MM_SHUFFLE(2,3,0,1)), _MM_SHUFFLE(2,3,0,1)));",
+-                           inst.rd, inst.rt);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("SET_GPR_VEC(ctx, {}, ps2mmi::pexch(GPR_VEC(ctx, {})));", inst.rd, inst.rt);
+     }
+ 
+ 
+@@ -577,21 +454,22 @@ namespace ps2recomp
+ 
+     std::string CodeGenerator::translatePEXCW(const Instruction &inst)
+     {
+-        // Parallel Exchange Center Word (Swaps words 0<>2, 1<>3)
+-        return fmt::format("SET_GPR_VEC(ctx, {}, _mm_shuffle_epi32(GPR_VEC(ctx, {}), _MM_SHUFFLE(1,0,3,2)));",
+-                           inst.rd, inst.rt);
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("SET_GPR_VEC(ctx, {}, ps2mmi::pexcw(GPR_VEC(ctx, {})));", inst.rd, inst.rt);
+     }
+ 
+ 
+     std::string CodeGenerator::translatePMTHI(const Instruction &inst)
+     {
+-        return fmt::format("ctx->hi = GPR_U32(ctx, {});", inst.rs); // PMTHI uses standard HI/LO
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("{{ __m128i v = GPR_VEC(ctx, {}); ps2mmi::split(v, ctx->hi, ctx->hi1); }}", inst.rs);
+     }
+ 
+ 
+     std::string CodeGenerator::translatePMTLO(const Instruction &inst)
+     {
+-        return fmt::format("ctx->lo = GPR_U32(ctx, {});", inst.rs); // PMTLO uses standard HI/LO
++        // RAIDOU: 128-bit HI/LO and lane-exact semantics (runtime include/ps2_mmi.h).
++        return fmt::format("{{ __m128i v = GPR_VEC(ctx, {}); ps2mmi::split(v, ctx->lo, ctx->lo1); }}", inst.rs);
+     }
+ 
+ 
+diff --git a/ps2xRecomp/src/lib/mmi_translator.cpp b/ps2xRecomp/src/lib/mmi_translator.cpp
+index d8b3cbc..a3bf8d4 100644
+--- a/ps2xRecomp/src/lib/mmi_translator.cpp
++++ b/ps2xRecomp/src/lib/mmi_translator.cpp
+@@ -108,11 +108,11 @@ namespace ps2recomp
+                 "}}",
+                 rs, rd);
+         case MMI_PSLLH:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_slli_epi16(GPR_VEC(ctx, {}), {}));", rd, rt, sa);
++            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_slli_epi16(GPR_VEC(ctx, {}), {}));", rd, rt, sa & 15); // RAIDOU: halfword shifts use sa[3:0]
+         case MMI_PSRLH:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_srli_epi16(GPR_VEC(ctx, {}), {}));", rd, rt, sa);
++            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_srli_epi16(GPR_VEC(ctx, {}), {}));", rd, rt, sa & 15); // RAIDOU: halfword shifts use sa[3:0]
+         case MMI_PSRAH:
+-            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_srai_epi16(GPR_VEC(ctx, {}), {}));", rd, rt, sa);
++            return fmt::format("SET_GPR_VEC(ctx, {}, _mm_srai_epi16(GPR_VEC(ctx, {}), {}));", rd, rt, sa & 15); // RAIDOU: halfword shifts use sa[3:0]
+         case MMI_PSLLW:
+             return fmt::format("SET_GPR_VEC(ctx, {}, _mm_slli_epi32(GPR_VEC(ctx, {}), {}));", rd, rt, sa);
+         case MMI_PSRLW:
 diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
 index 589d768..f489eb2 100644
 --- a/ps2xRuntime/CMakeLists.txt
@@ -2180,6 +2737,408 @@ index 589d768..f489eb2 100644
  install(DIRECTORY include/
      DESTINATION include
  )
+diff --git a/ps2xRuntime/include/ps2_mmi.h b/ps2xRuntime/include/ps2_mmi.h
+new file mode 100644
+index 0000000..f6580b5
+--- /dev/null
++++ b/ps2xRuntime/include/ps2_mmi.h
+@@ -0,0 +1,396 @@
++#pragma once
++// RAIDOU: R5900 MMI instructions that use the 128-bit HI / LO registers, and the word / halfword shuffles, written
++// lane by lane from the EE Core Instruction Set Manual. HI and LO are 128 bits on the R5900: HI = {ctx->hi (bits
++// 0-63), ctx->hi1 (bits 64-127)}, LO likewise (MULT1 / MFLO1 & co. use the upper halves). The recompiler used to
++// treat them as one 64-bit accumulator, so PMADDH / PMULTH & co. summed all lanes into one number (the EE's
++// software ATRAC3 decoder produced noise). Each function takes the source registers and HI / LO by reference and
++// returns rd; the generated code joins / splits ctx->lo, lo1, hi, hi1 around the call. tools/mmi_test checks them.
++#include <cstdint>
++#include <cstring>
++#include <emmintrin.h>
++
++namespace ps2mmi
++{
++    struct V
++    {
++        union
++        {
++            uint32_t w[4];
++            int32_t sw[4];
++            uint16_t h[8];
++            int16_t sh[8];
++            uint64_t d[2];
++            int64_t sd[2];
++            uint8_t b[16];
++        };
++    };
++    inline V load(__m128i x)
++    {
++        V v;
++        std::memcpy(&v, &x, 16);
++        return v;
++    }
++    inline __m128i store(const V &v)
++    {
++        __m128i x;
++        std::memcpy(&x, &v, 16);
++        return x;
++    }
++    inline __m128i join(uint64_t low, uint64_t high) { return _mm_set_epi64x(static_cast<long long>(high), static_cast<long long>(low)); }
++    inline void split(__m128i x, uint64_t &low, uint64_t &high)
++    {
++        const V v = load(x);
++        low = v.d[0];
++        high = v.d[1];
++    }
++    inline uint64_t sext32(uint32_t x) { return static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(x))); }
++    inline int32_t sat32(int64_t x) { return x > INT32_MAX ? INT32_MAX : (x < INT32_MIN ? INT32_MIN : static_cast<int32_t>(x)); }
++    inline int16_t sat16(int32_t x) { return static_cast<int16_t>(x > 32767 ? 32767 : (x < -32768 ? -32768 : x)); }
++
++    // ---- halfword multiplies: 8 products, LO.w0 LO.w1 HI.w0 HI.w1 LO.w2 LO.w3 HI.w2 HI.w3 = p0..p7 ----
++    // mode 0 = PMULTH, 1 = PMADDH, 2 = PMSUBH. rd = {LO.w0, HI.w0, LO.w2, HI.w2}.
++    inline __m128i multh(__m128i rs, __m128i rt, __m128i &lo, __m128i &hi, int mode)
++    {
++        const V s = load(rs), t = load(rt);
++        V l = load(lo), h = load(hi);
++        const int lw[4] = {0, 1, 2, 3};
++        for (int pair = 0; pair < 2; ++pair)
++        {
++            for (int k = 0; k < 2; ++k)
++            {
++                const int li = lw[pair * 2 + k];
++                const int32_t pl = static_cast<int32_t>(s.sh[pair * 4 + k]) * t.sh[pair * 4 + k];
++                const int32_t ph = static_cast<int32_t>(s.sh[pair * 4 + 2 + k]) * t.sh[pair * 4 + 2 + k];
++                if (mode == 0)
++                {
++                    l.sw[li] = pl;
++                    h.sw[li] = ph;
++                }
++                else if (mode == 1)
++                {
++                    l.w[li] = l.w[li] + static_cast<uint32_t>(pl);
++                    h.w[li] = h.w[li] + static_cast<uint32_t>(ph);
++                }
++                else
++                {
++                    l.w[li] = l.w[li] - static_cast<uint32_t>(pl);
++                    h.w[li] = h.w[li] - static_cast<uint32_t>(ph);
++                }
++            }
++        }
++        lo = store(l);
++        hi = store(h);
++        V d;
++        d.w[0] = l.w[0];
++        d.w[1] = h.w[0];
++        d.w[2] = l.w[2];
++        d.w[3] = h.w[2];
++        return store(d);
++    }
++    inline __m128i pmulth(__m128i rs, __m128i rt, __m128i &lo, __m128i &hi) { return multh(rs, rt, lo, hi, 0); }
++    inline __m128i pmaddh(__m128i rs, __m128i rt, __m128i &lo, __m128i &hi) { return multh(rs, rt, lo, hi, 1); }
++    inline __m128i pmsubh(__m128i rs, __m128i rt, __m128i &lo, __m128i &hi) { return multh(rs, rt, lo, hi, 2); }
++
++    // PHMADH / PHMSBH: LO.w0 = p1 +/- p0, HI.w0 = p3 +/- p2, LO.w2 = p5 +/- p4, HI.w2 = p7 +/- p6 (PHMSBH: odd - even).
++    // The other words of LO / HI are left as they were. rd = {LO.w0, HI.w0, LO.w2, HI.w2}.
++    inline __m128i hmadh(__m128i rs, __m128i rt, __m128i &lo, __m128i &hi, bool subtract)
++    {
++        const V s = load(rs), t = load(rt);
++        V l = load(lo), h = load(hi);
++        int32_t p[8];
++        for (int i = 0; i < 8; ++i)
++            p[i] = static_cast<int32_t>(s.sh[i]) * t.sh[i];
++        auto combine = [&](int odd, int even) -> uint32_t
++        {
++            return subtract ? static_cast<uint32_t>(p[odd]) - static_cast<uint32_t>(p[even])
++                            : static_cast<uint32_t>(p[odd]) + static_cast<uint32_t>(p[even]);
++        };
++        l.w[0] = combine(1, 0);
++        h.w[0] = combine(3, 2);
++        l.w[2] = combine(5, 4);
++        h.w[2] = combine(7, 6);
++        lo = store(l);
++        hi = store(h);
++        V d;
++        d.w[0] = l.w[0];
++        d.w[1] = h.w[0];
++        d.w[2] = l.w[2];
++        d.w[3] = h.w[2];
++        return store(d);
++    }
++    inline __m128i phmadh(__m128i rs, __m128i rt, __m128i &lo, __m128i &hi) { return hmadh(rs, rt, lo, hi, false); }
++    inline __m128i phmsbh(__m128i rs, __m128i rt, __m128i &lo, __m128i &hi) { return hmadh(rs, rt, lo, hi, true); }
++
++    // ---- word multiplies on words 0 and 2: 64-bit results; LO.dw = sext(low 32), HI.dw = sext(high 32), rd.dw = result
++    // mode 0 = PMULTW, 1 = PMADDW, 2 = PMSUBW, 3 = PMULTUW, 4 = PMADDUW.
++    inline __m128i multw(__m128i rs, __m128i rt, __m128i &lo, __m128i &hi, int mode)
++    {
++        const V s = load(rs), t = load(rt);
++        V l = load(lo), h = load(hi), d;
++        for (int k = 0; k < 2; ++k)
++        {
++            const int wi = k * 2;
++            uint64_t result;
++            const uint64_t acc = (static_cast<uint64_t>(h.w[wi]) << 32) | l.w[wi];
++            if (mode >= 3)
++            {
++                const uint64_t prod = static_cast<uint64_t>(s.w[wi]) * t.w[wi];
++                result = mode == 3 ? prod : acc + prod;
++            }
++            else
++            {
++                const int64_t prod = static_cast<int64_t>(s.sw[wi]) * t.sw[wi];
++                result = mode == 0 ? static_cast<uint64_t>(prod)
++                                   : (mode == 1 ? acc + static_cast<uint64_t>(prod) : acc - static_cast<uint64_t>(prod));
++            }
++            l.d[k] = sext32(static_cast<uint32_t>(result));
++            h.d[k] = sext32(static_cast<uint32_t>(result >> 32));
++            d.d[k] = result;
++        }
++        lo = store(l);
++        hi = store(h);
++        return store(d);
++    }
++    inline __m128i pmultw(__m128i rs, __m128i rt, __m128i &lo, __m128i &hi) { return multw(rs, rt, lo, hi, 0); }
++    inline __m128i pmaddw(__m128i rs, __m128i rt, __m128i &lo, __m128i &hi) { return multw(rs, rt, lo, hi, 1); }
++    inline __m128i pmsubw(__m128i rs, __m128i rt, __m128i &lo, __m128i &hi) { return multw(rs, rt, lo, hi, 2); }
++    inline __m128i pmultuw(__m128i rs, __m128i rt, __m128i &lo, __m128i &hi) { return multw(rs, rt, lo, hi, 3); }
++    inline __m128i pmadduw(__m128i rs, __m128i rt, __m128i &lo, __m128i &hi) { return multw(rs, rt, lo, hi, 4); }
++
++    // ---- divides (no rd). Division by zero: LO = (rs < 0) ? 1 : -1 (unsigned: -1), HI = rs; INT_MIN / -1 = INT_MIN rem 0.
++    inline void sdiv(int32_t n, int32_t dv, uint32_t &q, uint32_t &r)
++    {
++        if (dv == 0)
++        {
++            q = n < 0 ? 1u : 0xFFFFFFFFu;
++            r = static_cast<uint32_t>(n);
++        }
++        else if (dv == -1 && n == INT32_MIN)
++        {
++            q = static_cast<uint32_t>(INT32_MIN);
++            r = 0u;
++        }
++        else
++        {
++            q = static_cast<uint32_t>(n / dv);
++            r = static_cast<uint32_t>(n % dv);
++        }
++    }
++    // PDIVW / PDIVUW: words 0 and 2, LO.dw / HI.dw sign-extended.
++    inline void pdivw(__m128i rs, __m128i rt, __m128i &lo, __m128i &hi, bool isUnsigned)
++    {
++        const V s = load(rs), t = load(rt);
++        V l = load(lo), h = load(hi);
++        for (int k = 0; k < 2; ++k)
++        {
++            const int wi = k * 2;
++            uint32_t q, r;
++            if (isUnsigned)
++            {
++                if (t.w[wi] == 0u)
++                {
++                    q = 0xFFFFFFFFu;
++                    r = s.w[wi];
++                }
++                else
++                {
++                    q = s.w[wi] / t.w[wi];
++                    r = s.w[wi] % t.w[wi];
++                }
++            }
++            else
++                sdiv(s.sw[wi], t.sw[wi], q, r);
++            l.d[k] = sext32(q);
++            h.d[k] = sext32(r);
++        }
++        lo = store(l);
++        hi = store(h);
++    }
++    // PDIVBW: each word of rs / halfword 0 of rt; LO.w[i] = quotient, HI.w[i] = remainder.
++    inline void pdivbw(__m128i rs, __m128i rt, __m128i &lo, __m128i &hi)
++    {
++        const V s = load(rs), t = load(rt);
++        V l, h;
++        const int32_t dv = t.sh[0];
++        for (int i = 0; i < 4; ++i)
++            sdiv(s.sw[i], dv, l.w[i], h.w[i]);
++        lo = store(l);
++        hi = store(h);
++    }
++
++    // ---- moves ----
++    // PMFHL.fmt: 0 LW, 1 UW, 2 SLW, 3 LH, 4 SH.
++    inline __m128i pmfhl(int fmt, __m128i lo, __m128i hi)
++    {
++        const V l = load(lo), h = load(hi);
++        V d{};
++        switch (fmt)
++        {
++        case 0: // LW
++            d.w[0] = l.w[0];
++            d.w[1] = h.w[0];
++            d.w[2] = l.w[2];
++            d.w[3] = h.w[2];
++            break;
++        case 1: // UW
++            d.w[0] = l.w[1];
++            d.w[1] = h.w[1];
++            d.w[2] = l.w[3];
++            d.w[3] = h.w[3];
++            break;
++        case 2: // SLW: {HI.w, LO.w} as a signed 64-bit value saturated to 32 bits, sign-extended
++            for (int k = 0; k < 2; ++k)
++            {
++                const int64_t value = static_cast<int64_t>((static_cast<uint64_t>(h.w[k * 2]) << 32) | l.w[k * 2]);
++                d.sd[k] = sat32(value);
++            }
++            break;
++        case 3: // LH
++            d.h[0] = l.h[0];
++            d.h[1] = l.h[2];
++            d.h[2] = h.h[0];
++            d.h[3] = h.h[2];
++            d.h[4] = l.h[4];
++            d.h[5] = l.h[6];
++            d.h[6] = h.h[4];
++            d.h[7] = h.h[6];
++            break;
++        default: // SH
++            d.sh[0] = sat16(l.sw[0]);
++            d.sh[1] = sat16(l.sw[1]);
++            d.sh[2] = sat16(h.sw[0]);
++            d.sh[3] = sat16(h.sw[1]);
++            d.sh[4] = sat16(l.sw[2]);
++            d.sh[5] = sat16(l.sw[3]);
++            d.sh[6] = sat16(h.sw[2]);
++            d.sh[7] = sat16(h.sw[3]);
++            break;
++        }
++        return store(d);
++    }
++    // PMTHL.LW: LO.w0 = rs.w0, HI.w0 = rs.w1, LO.w2 = rs.w2, HI.w2 = rs.w3 (the odd words stay).
++    inline void pmthl_lw(__m128i rs, __m128i &lo, __m128i &hi)
++    {
++        const V s = load(rs);
++        V l = load(lo), h = load(hi);
++        l.w[0] = s.w[0];
++        h.w[0] = s.w[1];
++        l.w[2] = s.w[2];
++        h.w[2] = s.w[3];
++        lo = store(l);
++        hi = store(h);
++    }
++
++    // ---- shuffles / lane ops (rd from rt, or rs and rt) ----
++    inline __m128i pexeh(__m128i rt) // h0<->h2, h4<->h6
++    {
++        const V t = load(rt);
++        V d = t;
++        d.h[0] = t.h[2];
++        d.h[2] = t.h[0];
++        d.h[4] = t.h[6];
++        d.h[6] = t.h[4];
++        return store(d);
++    }
++    inline __m128i pexch(__m128i rt) // h1<->h2, h5<->h6
++    {
++        const V t = load(rt);
++        V d = t;
++        d.h[1] = t.h[2];
++        d.h[2] = t.h[1];
++        d.h[5] = t.h[6];
++        d.h[6] = t.h[5];
++        return store(d);
++    }
++    inline __m128i prevh(__m128i rt) // halfwords reversed within each doubleword
++    {
++        const V t = load(rt);
++        V d;
++        for (int i = 0; i < 4; ++i)
++        {
++            d.h[i] = t.h[3 - i];
++            d.h[4 + i] = t.h[7 - i];
++        }
++        return store(d);
++    }
++    inline __m128i pexew(__m128i rt) // w0<->w2
++    {
++        const V t = load(rt);
++        V d = t;
++        d.w[0] = t.w[2];
++        d.w[2] = t.w[0];
++        return store(d);
++    }
++    inline __m128i pexcw(__m128i rt) // w1<->w2
++    {
++        const V t = load(rt);
++        V d = t;
++        d.w[1] = t.w[2];
++        d.w[2] = t.w[1];
++        return store(d);
++    }
++    inline __m128i prot3w(__m128i rt) // {w1, w2, w0, w3}
++    {
++        const V t = load(rt);
++        V d = t;
++        d.w[0] = t.w[1];
++        d.w[1] = t.w[2];
++        d.w[2] = t.w[0];
++        return store(d);
++    }
++    inline __m128i pinth(__m128i rs, __m128i rt) // rt's lower halfwords interleaved with rs's upper halfwords
++    {
++        const V s = load(rs), t = load(rt);
++        V d;
++        for (int i = 0; i < 4; ++i)
++        {
++            d.h[i * 2] = t.h[i];
++            d.h[i * 2 + 1] = s.h[4 + i];
++        }
++        return store(d);
++    }
++    inline __m128i pinteh(__m128i rs, __m128i rt) // even halfwords: d.w[i] = rs.h[2i] << 16 | rt.h[2i]
++    {
++        const V s = load(rs), t = load(rt);
++        V d;
++        for (int i = 0; i < 4; ++i)
++        {
++            d.h[i * 2] = t.h[i * 2];
++            d.h[i * 2 + 1] = s.h[i * 2];
++        }
++        return store(d);
++    }
++    // PSLLVW / PSRLVW / PSRAVW rd, rt, rs: words 0 and 2 of rt shifted by the low 5 bits of rs's words 0 / 2, the
++    // 32-bit results sign-extended to the two doublewords. kind 0 = left, 1 = logical right, 2 = arithmetic right.
++    inline __m128i pshiftvw(__m128i rs, __m128i rt, int kind)
++    {
++        const V s = load(rs), t = load(rt);
++        V d;
++        for (int k = 0; k < 2; ++k)
++        {
++            const uint32_t amount = s.w[k * 2] & 31u;
++            const uint32_t value = t.w[k * 2];
++            const uint32_t result = kind == 0 ? value << amount
++                                              : (kind == 1 ? value >> amount : static_cast<uint32_t>(static_cast<int32_t>(value) >> amount));
++            d.d[k] = sext32(result);
++        }
++        return store(d);
++    }
++    inline __m128i padduh(__m128i rs, __m128i rt) { return _mm_adds_epu16(rs, rt); }
++    inline __m128i psubuh(__m128i rs, __m128i rt) { return _mm_subs_epu16(rs, rt); }
++
++    inline __m128i pabsw(__m128i rt) // 0x80000000 -> 0x7FFFFFFF
++    {
++        V d = load(rt);
++        for (int i = 0; i < 4; ++i)
++            d.sw[i] = d.sw[i] == INT32_MIN ? INT32_MAX : (d.sw[i] < 0 ? -d.sw[i] : d.sw[i]);
++        return store(d);
++    }
++    inline __m128i pabsh(__m128i rt) // 0x8000 -> 0x7FFF
++    {
++        V d = load(rt);
++        for (int i = 0; i < 8; ++i)
++            d.sh[i] = d.sh[i] == INT16_MIN ? INT16_MAX : static_cast<int16_t>(d.sh[i] < 0 ? -d.sh[i] : d.sh[i]);
++        return store(d);
++    }
++}
 diff --git a/ps2xRuntime/include/ps2_runtime.h b/ps2xRuntime/include/ps2_runtime.h
 index 4b9242c..1cd7c5b 100644
 --- a/ps2xRuntime/include/ps2_runtime.h
@@ -2228,6 +3187,64 @@ index 4b9242c..1cd7c5b 100644
  
      std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::ContinueToTarget)};
      std::atomic<bool> m_missingFunctionReported{false};
+diff --git a/ps2xRuntime/include/ps2_runtime_macros.h b/ps2xRuntime/include/ps2_runtime_macros.h
+index 0485d50..56f8534 100644
+--- a/ps2xRuntime/include/ps2_runtime_macros.h
++++ b/ps2xRuntime/include/ps2_runtime_macros.h
+@@ -13,6 +13,7 @@
+ #endif
+ 
+ #include "ps2_runtime.h"
++#include "ps2_mmi.h" // RAIDOU: MMI HI/LO and shuffle instructions
+ 
+ static inline int32_t Ps2ExtractEpi32(__m128i v, int index)
+ {
+@@ -715,8 +716,8 @@ inline __m128i ps2_psubsw(__m128i a, __m128i b)
+ #define PS2_PCEQB(a, b) _mm_cmpeq_epi8((__m128i)(a), (__m128i)(b))
+ 
+ // Packed Absolute (PABS)
+-#define PS2_PABSW(a) _mm_abs_epi32((__m128i)(a))
+-#define PS2_PABSH(a) _mm_abs_epi16((__m128i)(a))
++#define PS2_PABSW(a) ps2mmi::pabsw((__m128i)(a)) // RAIDOU: saturates 0x80000000
++#define PS2_PABSH(a) ps2mmi::pabsh((__m128i)(a))
+ #define PS2_PABSB(a) _mm_abs_epi8((__m128i)(a))
+ 
+ // Packed Pack (PPAC) - Packs larger elements into smaller ones
+@@ -766,16 +767,16 @@ inline __m128i ps2_ppacb(__m128i rs, __m128i rt)
+ #define PS2_PPACB(a, b) ps2_ppacb((__m128i)(a), (__m128i)(b))
+ 
+ // Packed Interleave (PINT)
+-#define PS2_PINTH(a, b) _mm_unpacklo_epi16(_mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)))
+-#define PS2_PINTEH(a, b) _mm_unpackhi_epi16(_mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)))
++#define PS2_PINTH(a, b) ps2mmi::pinth((__m128i)(a), (__m128i)(b)) // RAIDOU: rs's upper halfwords
++#define PS2_PINTEH(a, b) ps2mmi::pinteh((__m128i)(a), (__m128i)(b)) // RAIDOU: even halfwords
+ 
+ // Packed Multiply-Add (PMADD)
+ #define PS2_PMADDW(a, b) _mm_add_epi32(_mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(1, 0, 3, 2)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(1, 0, 3, 2))), _mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0))))
+ 
+ // Packed Variable Shifts
+-#define PS2_PSLLVW(a, b) _mm_custom_sllv_epi32((__m128i)(a), (__m128i)(b))
+-#define PS2_PSRLVW(a, b) _mm_custom_srlv_epi32((__m128i)(a), (__m128i)(b))
+-#define PS2_PSRAVW(a, b) _mm_custom_srav_epi32((__m128i)(a), (__m128i)(b))
++#define PS2_PSLLVW(a, b) ps2mmi::pshiftvw((__m128i)(a), (__m128i)(b), 0) // RAIDOU: (rs = amounts, rt = values), words 0/2
++#define PS2_PSRLVW(a, b) ps2mmi::pshiftvw((__m128i)(a), (__m128i)(b), 1)
++#define PS2_PSRAVW(a, b) ps2mmi::pshiftvw((__m128i)(a), (__m128i)(b), 2)
+ 
+ inline __m128i _mm_custom_sllv_epi32(__m128i a, __m128i count)
+ {
+@@ -955,9 +956,9 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
+ }
+ #define PS2_QFSRV(rs, rt, sa) ps2_qfsrv((__m128i)(rs), (__m128i)(rt), (uint32_t)(sa))
+ #define PS2_PCPYLD(rs, rt) _mm_unpacklo_epi64(rt, rs)
+-#define PS2_PEXEH(rs) _mm_shufflelo_epi16(_mm_shufflehi_epi16(rs, _MM_SHUFFLE(2, 3, 0, 1)), _MM_SHUFFLE(2, 3, 0, 1))
+-#define PS2_PEXEW(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(2, 3, 0, 1))
+-#define PS2_PROT3W(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(0, 3, 2, 1))
++#define PS2_PEXEH(rs) ps2mmi::pexeh(rs) // RAIDOU: h0<->h2
++#define PS2_PEXEW(rs) ps2mmi::pexew(rs) // RAIDOU: w0<->w2
++#define PS2_PROT3W(rs) ps2mmi::prot3w(rs) // RAIDOU: {w1, w2, w0, w3}
+ 
+ // Additional VU0 operations
+ #define PS2_VSQRT(x) sqrtf(x)
 diff --git a/ps2xRuntime/include/runtime/ee_scheduler.h b/ps2xRuntime/include/runtime/ee_scheduler.h
 index f247ff9..a7d6956 100644
 --- a/ps2xRuntime/include/runtime/ee_scheduler.h
@@ -4190,6 +5207,61 @@ index 0000000..0aeda9f
 +void raidouStartSamplerForCurrentThread() {}
 +void raidouDescribeAddress(const void *address, char *out, size_t outSize) { std::snprintf(out, outSize, "%p", address); }
 +#endif
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Audio.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Audio.cpp
+index e1be7d2..ffae0a7 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Audio.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Audio.cpp
+@@ -1,6 +1,10 @@
+ #include "Common.h"
+ #include "Audio.h"
+ 
++#include "ps2x/iop/iop_subsystem.h"
++
++ps2x::iop::IopSubsystem *raidouIopSubsystem(); // ps2_runtime.cpp
++
+ namespace ps2_stubs
+ {
+     namespace
+@@ -92,6 +96,13 @@ namespace ps2_stubs
+         const uint32_t arg5 = (arg5Reg != 0u) ? arg5Reg : arg5Stk;
+         const uint32_t arg6 = (arg6Reg != 0u) ? arg6Reg : arg6Stk;
+ 
++        // RAIDOU-DEBUG: which libsd calls the EE makes through sceSdRemote.
++        {
++            static uint32_t s_calls = 0u;
++            if ((s_calls++ < 40u && cmd != kLibSdCmdBlockTransStatus) || cmd == kLibSdCmdVoiceTrans || cmd == kLibSdCmdBlockTrans)
++                std::fprintf(stderr, "[sdremote] #%u cmd=0x%X a0=0x%X a1=0x%X a4=0x%X a5=0x%X a6=0x%X ra=0x%08X\n", s_calls, cmd, cmdArg0,
++                             cmdArg1, arg4, arg5, arg6, getRegU32(ctx, 31));
++        }
+         std::lock_guard<std::mutex> lock(g_audio_stub_mutex);
+         g_audio_stub_state.initialized = true;
+         const uint32_t core = cmdArg0 & (kLibSdCoreCount - 1u);
+@@ -122,6 +133,14 @@ namespace ps2_stubs
+                           << std::dec << std::endl;
+             });
+         }
++        else if (cmd == kLibSdCmdBlockTrans && raidouIopSubsystem())
++        {
++            // RAIDOU: play it for real: the IOP's SPU2 core input reads the ring from IOP RAM as it plays, and the
++            // status below follows the playing block (the game refills the other half). Arguments: channel, mode,
++            // IOP address, size, start address (mode 3 only).
++            blockTransfer.active = (cmdArg1 & kLibSdTransDirectionMask) != kLibSdTransStop;
++            returnValue = raidouIopSubsystem()->sdBlockTrans(static_cast<int>(core), cmdArg1, arg4, arg5, arg6);
++        }
+         else if (cmd == kLibSdCmdBlockTrans)
+         {
+             const uint32_t direction = cmdArg1 & kLibSdTransDirectionMask;
+@@ -165,6 +184,10 @@ namespace ps2_stubs
+         {
+             returnValue = voiceTransfer.completed ? 1u : 0u;
+         }
++        else if (cmd == kLibSdCmdBlockTransStatus && raidouIopSubsystem())
++        {
++            returnValue = raidouIopSubsystem()->sdBlockTransStatus(static_cast<int>(core));
++        }
+         else if (cmd == kLibSdCmdBlockTransStatus)
+         {
+             if (blockTransfer.active && blockTransfer.size != 0u)
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
 index 56a978e..df447e0 100644
 --- a/ps2xRuntime/src/lib/Kernel/Stubs/CD.cpp
@@ -4513,7 +5585,7 @@ index d6b7549..410931f 100644
  
  static constexpr uint32_t kSifRpcModeNowait = 0x01;
 diff --git a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
-index 07fcd29..71e434b 100644
+index 07fcd29..557beef 100644
 --- a/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/Syscalls/RPC.cpp
 @@ -1,5 +1,12 @@
@@ -4547,7 +5619,7 @@ index 07fcd29..71e434b 100644
  
          t_SifRpcServerData *sd = reinterpret_cast<t_SifRpcServerData *>(getMemPtr(rdram, sdPtr));
          if (!sd)
-@@ -970,34 +974,126 @@ namespace ps2_syscalls
+@@ -970,34 +974,139 @@ namespace ps2_syscalls
  
      void sceSifSendCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
      {
@@ -4557,7 +5629,12 @@ index 07fcd29..71e434b 100644
 -        uint32_t srcExtra = getRegU32(ctx, 7);
 +        ps2_stubs::sceSifSendCmd(rdram, ctx, runtime); // one implementation: delivers to the IOP
 +    }
-+
+ 
+-        uint32_t sp = getRegU32(ctx, 29);
+-        uint32_t destExtra = 0;
+-        uint32_t sizeExtra = 0;
+-        readStackU32(rdram, sp, 0x10, destExtra);
+-        readStackU32(rdram, sp, 0x14, sizeExtra);
 +    namespace
 +    {
 +        struct IopToEeRequest
@@ -4572,11 +5649,7 @@ index 07fcd29..71e434b 100644
 +        std::unordered_map<uint32_t, IopToEeRequest> g_iopToEeActive;
 +    }
  
--        uint32_t sp = getRegU32(ctx, 29);
--        uint32_t destExtra = 0;
--        uint32_t sizeExtra = 0;
--        readStackU32(rdram, sp, 0x10, destExtra);
--        readStackU32(rdram, sp, 0x14, sizeExtra);
+-        if (sizeExtra > 0 && srcExtra && destExtra)
 +    bool iopFindEeRpcServer(uint32_t sid, uint32_t &serverAddress)
 +    {
 +        std::lock_guard<std::mutex> lock(g_rpc_mutex);
@@ -4584,8 +5657,7 @@ index 07fcd29..71e434b 100644
 +        serverAddress = it != g_rpc_servers.end() ? it->second.sd_ptr : 0u;
 +        return serverAddress != 0u;
 +    }
- 
--        if (sizeExtra > 0 && srcExtra && destExtra)
++
 +    bool iopCallEeRpc(uint8_t *rdram, PS2Runtime *runtime, uint32_t serverAddress, uint32_t rpcNumber,
 +                      std::vector<uint8_t> sendData, uint32_t receiveSize,
 +                      std::function<void(bool, const std::vector<uint8_t> &)> completion)
@@ -4600,7 +5672,20 @@ index 07fcd29..71e434b 100644
 +                (void)runtime->eeScheduler().wakeupThread(queue->thread_id, true);
 +        }
 +        static int s_log = 0; // RAIDOU-DEBUG
-+        if (s_log++ < 20 || (rpcNumber < 0x20u && s_log < 400))
++        // RAIDOU-DEBUG: the stream server "SNRT" (SDFSDMAN's music ring refills): every call but the 0x200-byte
++        // fno 7 refills, and every 500th refill with a count.
++        static uint32_t s_snrtRefills = 0u;
++        const bool snrt = sd->sid == 0x54524E53u;
++        const bool snrtLog = snrt && (rpcNumber != 7u || (s_snrtRefills++ % 500u) == 0u);
++        if (snrtLog)
++        {
++            uint32_t w[4] = {};
++            const auto &sent = g_iopToEePending.back().sendData;
++            std::memcpy(w, sent.data(), std::min<size_t>(sent.size(), sizeof(w)));
++            std::fprintf(stderr, "[snrt] fno=0x%X send=%zu recv=%u data %08X %08X %08X %08X (refills %u)\n", rpcNumber, sent.size(),
++                         receiveSize, w[0], w[1], w[2], w[3], s_snrtRefills);
++        }
++        else if (!snrt && (s_log++ < 20 || (rpcNumber < 0x20u && s_log < 400)))
          {
 -            rpcCopyToRdram(rdram, destExtra, srcExtra, sizeExtra);
 +            uint32_t w[4] = {};
@@ -4782,7 +5867,7 @@ index 9614016..6da59d1 100644
  
          if (heapSize != 0u && heapSize != 0xFFFFFFFFu)
 diff --git a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
-index f0ad507..2fe7191 100644
+index f0ad507..c72c231 100644
 --- a/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
 +++ b/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp
 @@ -1,4 +1,4 @@
@@ -4791,7 +5876,7 @@ index f0ad507..2fe7191 100644
  #include "runtime/gs/ps2_gs_common.h"
  #include "runtime/gs/ps2_gs_psmct16.h"
  #include "runtime/gs/ps2_gs_psmct32.h"
-@@ -7,16 +7,258 @@
+@@ -7,18 +7,268 @@
  #include "runtime/gs/ps2_gs_memory.h"
  #include "ps2_log.h"
  #include <atomic>
@@ -4842,8 +5927,8 @@ index f0ad507..2fe7191 100644
 +// so per-pixel read-modify-write (blend, Z, masks) stays exact; primitives whose texture overlaps their own
 +// framebuffer run on one thread. Workers sleep on a condition variable between draws (no spinning).
 +// PS2X_GS_THREADS = number of extra worker threads (default 3, 0 = single-threaded).
-+namespace
-+{
+ namespace
+ {
 +    std::atomic<uint32_t> g_gsTexCacheGeneration{1u};
 +
 +    // RAIDOU-DEBUG: per-dispatch / per-primitive profiling only with PS2X_PROFILE=1.
@@ -5047,10 +6132,20 @@ index f0ad507..2fe7191 100644
 +    }
 +}
 +
- namespace
- {
++namespace
++{
++    // TEST.ZTST, or ALWAYS (1) when TEST.ZTE (bit 16) is off: with depth testing disabled every pixel passes (RAIDOU:
++    // the dialogue box sprites set ZTE = 0 with ZTST = GEQUAL; testing them against the 3D scene's depth left
++    // vertical bars where the railing behind the box was nearer).
++    uint32_t effectiveZtest(uint64_t test)
++    {
++        return ((test >> 16) & 1u) != 0u ? static_cast<uint32_t>((test >> 17) & 3u) : 1u;
++    }
++
      float fabsQ(float q)
-@@ -225,6 +467,11 @@ namespace
+     {
+         return (std::fabs(q) > 1.0e-8f) ? q : 1.0f;
+@@ -225,6 +475,11 @@ namespace
          uint8_t a;
      };
  
@@ -5062,7 +6157,7 @@ index f0ad507..2fe7191 100644
      TextureCombineResult combineTexture(const GSTex0Reg &tex,
                                          uint8_t vr,
                                          uint8_t vg,
-@@ -535,6 +782,7 @@ void GSCpuBackend::ResetUnlocked()
+@@ -535,6 +790,7 @@ void GSCpuBackend::ResetUnlocked()
      m_clut.fill(0u);
      m_clutCbp.fill(0u);
      m_texturePageCache.Invalidate();
@@ -5070,7 +6165,7 @@ index f0ad507..2fe7191 100644
      m_transfer = {};
      m_transfer.direction = 3u;
      m_transferState = {};
-@@ -557,6 +805,14 @@ void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+@@ -557,6 +813,14 @@ void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
      if (!m_vram || (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm)))
          return;
  
@@ -5085,7 +6180,7 @@ index f0ad507..2fe7191 100644
      switch (tex0.cld)
      {
      case 0u:
-@@ -645,6 +901,7 @@ void GSCpuBackend::TextureFlush()
+@@ -645,6 +909,7 @@ void GSCpuBackend::TextureFlush()
  {
      std::lock_guard<std::mutex> lock(m_mutex);
      m_texturePageCache.Invalidate();
@@ -5093,7 +6188,7 @@ index f0ad507..2fe7191 100644
  }
  
  void GSCpuBackend::Sync(GSSyncReason)
-@@ -670,7 +927,16 @@ uint32_t GSCpuBackend::ReadTextureVramUnlocked(uint32_t psm, uint32_t base, uint
+@@ -670,7 +935,16 @@ uint32_t GSCpuBackend::ReadTextureVramUnlocked(uint32_t psm, uint32_t base, uint
      if (!m_vram)
          return 0u;
  
@@ -5111,7 +6206,7 @@ index f0ad507..2fe7191 100644
  }
  
  void GSCpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
-@@ -818,6 +1084,231 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
+@@ -818,6 +1092,363 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
          }
      });
  
@@ -5171,6 +6266,138 @@ index f0ad507..2fe7191 100644
 +        }
 +    } modeScope{raidouProfiling(), modeKey, modeStart, batch};
 +
++    {
++        // RAIDOU-DEBUG: PS2X_RECTDUMP=<seconds>,x0,y0,x1,y1 logs up to 800 primitives whose screen box meets that
++        // rectangle (frame coordinates, after the offset), from <seconds> after the first primitive, and saves each
++        // distinct texture once (rectdump_<n>_psm<p>_tbp<t>.ppm, through the CLUT for T4 / T8).
++        static const struct RectDump
++        {
++            bool on = false;
++            double at = 0.0;
++            float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
++        } s_rect = []
++        {
++            RectDump r;
++            if (const char *s = std::getenv("PS2X_RECTDUMP"))
++                r.on = std::sscanf(s, "%lf,%f,%f,%f,%f", &r.at, &r.x0, &r.y0, &r.x1, &r.y1) == 5;
++            return r;
++        }();
++        // RAIDOU-DEBUG: PS2X_FBDUMP=<seconds>,<fbp>,<fbp>... saves those 512x224 CT32 frame buffers once (fbdump_<fbp>.ppm),
++        // <seconds> after the first primitive.
++        {
++            static const auto s_fbStart = std::chrono::steady_clock::now();
++            static bool s_fbDone = false;
++            static const char *s_fbSetting = std::getenv("PS2X_FBDUMP");
++            if (s_fbSetting && !s_fbDone && m_vram &&
++                std::chrono::duration<double>(std::chrono::steady_clock::now() - s_fbStart).count() >= std::atof(s_fbSetting))
++            {
++                s_fbDone = true;
++                const char *p = std::strchr(s_fbSetting, ',');
++                while (p)
++                {
++                    const uint32_t fbp = static_cast<uint32_t>(std::strtoul(p + 1, nullptr, 0));
++                    char name[64];
++                    std::snprintf(name, sizeof(name), "fbdump_%X.ppm", fbp);
++                    if (std::FILE *f = std::fopen(name, "wb"))
++                    {
++                        std::fprintf(f, "P6\n512 224\n255\n");
++                        for (int y = 0; y < 224; ++y)
++                            for (int x = 0; x < 512; ++x)
++                            {
++                                const uint32_t c = ReadVramUnlocked(GS_PSM_CT32, fbp * 32u, 8u, x, y);
++                                const uint8_t rgb[3] = {static_cast<uint8_t>(c), static_cast<uint8_t>(c >> 8), static_cast<uint8_t>(c >> 16)};
++                                std::fwrite(rgb, 1, 3, f);
++                            }
++                        std::fclose(f);
++                        std::fprintf(stderr, "[fbdump] saved %s\n", name);
++                    }
++                    p = std::strchr(p + 1, ',');
++                }
++            }
++        }
++        if (s_rect.on)
++        {
++            static const auto s_start = std::chrono::steady_clock::now();
++            static int s_logged = 0;
++            static std::map<uint64_t, int> s_textures;
++            if (s_logged < 800 && std::chrono::duration<double>(std::chrono::steady_clock::now() - s_start).count() >= s_rect.at)
++            {
++                const int count = state.prim.type == GS_PRIM_SPRITE ? 2 : 3;
++                const float ox = static_cast<float>(ctx.xyoffset.ofx >> 4), oy = static_cast<float>(ctx.xyoffset.ofy >> 4);
++                float bx0 = 1e9f, by0 = 1e9f, bx1 = -1e9f, by1 = -1e9f;
++                for (int v = 0; v < count; ++v)
++                {
++                    bx0 = std::min(bx0, batch.vertices[v].x - ox);
++                    bx1 = std::max(bx1, batch.vertices[v].x - ox);
++                    by0 = std::min(by0, batch.vertices[v].y - oy);
++                    by1 = std::max(by1, batch.vertices[v].y - oy);
++                }
++                const bool fullScreen = (bx1 - bx0) >= 500.0f && (by1 - by0) >= 220.0f; // clears: skipped
++                if (!fullScreen && bx1 >= s_rect.x0 && bx0 <= s_rect.x1 && by1 >= s_rect.y0 && by0 <= s_rect.y1)
++                {
++                    ++s_logged;
++                    // Stripiness of this frame buffer's row y=205, x 60..240, before this primitive draws.
++                    if (m_vram)
++                    {
++                        const uint32_t fbBlock = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
++                        uint64_t edges = 0;
++                        int prevLum = -1;
++                        for (uint32_t x = 60; x < 240; ++x)
++                        {
++                            const uint32_t c = ReadVramUnlocked(GS_PSM_CT32, fbBlock, std::max<uint32_t>(ctx.frame.fbw, 1u), x, 205u);
++                            const int lum = static_cast<int>((c & 0xFF) + ((c >> 8) & 0xFF) + ((c >> 16) & 0xFF));
++                            if (prevLum >= 0)
++                                edges += static_cast<uint64_t>(std::abs(lum - prevLum));
++                            prevLum = lum;
++                        }
++                        std::fprintf(stderr, "[rectdump] row205 edges before = %llu\n", static_cast<unsigned long long>(edges));
++                    }
++                    std::fprintf(stderr, "[rectdump] #%d type=%u tme=%u box=(%.1f,%.1f)-(%.1f,%.1f) fbp=0x%X fbw=%u fpsm=0x%X tpsm=0x%X tbp=0x%X tbw=%u tw=%u th=%u "
++                                 "cbp=0x%X cpsm=0x%X csm=%u csa=%u tfx=%u tcc=%u fst=%u abe=%u alpha=0x%llX test=0x%llX clamp=0x%llX lin=%u\n",
++                                 s_logged, static_cast<unsigned>(state.prim.type), state.prim.tme ? 1u : 0u, bx0, by0, bx1, by1, ctx.frame.fbp,
++                                 ctx.frame.fbw, ctx.frame.psm, ctx.tex0.psm, ctx.tex0.tbp0, ctx.tex0.tbw, ctx.tex0.tw, ctx.tex0.th, ctx.tex0.cbp,
++                                 ctx.tex0.cpsm, ctx.tex0.csm, ctx.tex0.csa, ctx.tex0.tfx, ctx.tex0.tcc, state.prim.fst ? 1u : 0u,
++                                 state.prim.abe ? 1u : 0u, static_cast<unsigned long long>(ctx.alpha), static_cast<unsigned long long>(ctx.test),
++                                 static_cast<unsigned long long>(ctx.clamp), state.linearFilter ? 1u : 0u);
++                    for (int v = 0; v < count; ++v)
++                    {
++                        const GSVertex &vx = batch.vertices[v];
++                        std::fprintf(stderr, "[rectdump]   v%d xy=(%.2f,%.2f) rgba=%u,%u,%u,%u uv=(%u,%u)/16=(%.1f,%.1f) stq=(%.4f,%.4f,%.4f)\n", v, vx.x - ox,
++                                     vx.y - oy, vx.r, vx.g, vx.b, vx.a, vx.u, vx.v, vx.u / 16.0f, vx.v / 16.0f, vx.s, vx.t, vx.q);
++                    }
++                    const uint64_t key = (static_cast<uint64_t>(ctx.tex0.tbp0) << 32) | (static_cast<uint64_t>(ctx.tex0.psm) << 24) |
++                                         (static_cast<uint64_t>(ctx.tex0.cbp) << 8) | ctx.tex0.csa;
++                    if (state.prim.tme && m_vram && s_textures.find(key) == s_textures.end() && s_textures.size() < 24u)
++                    {
++                        const int n = static_cast<int>(s_textures.size());
++                        s_textures[key] = n;
++                        char name[96];
++                        std::snprintf(name, sizeof(name), "rectdump_%02d_psm%X_tbp%X_cbp%X.ppm", n, ctx.tex0.psm, ctx.tex0.tbp0, ctx.tex0.cbp);
++                        const int w = 1 << std::min<int>(ctx.tex0.tw, 10), h = 1 << std::min<int>(ctx.tex0.th, 10);
++                        if (std::FILE *f = std::fopen(name, "wb"))
++                        {
++                            std::fprintf(f, "P6\n%d %d\n255\n", w, h);
++                            const bool indexed = ctx.tex0.psm == GS_PSM_T4 || ctx.tex0.psm == GS_PSM_T8;
++                            for (int y = 0; y < h; ++y)
++                                for (int x = 0; x < w; ++x)
++                                {
++                                    uint32_t c = ReadTextureVramUnlocked(ctx.tex0.psm, ctx.tex0.tbp0, ctx.tex0.tbw, x, y);
++                                    if (indexed)
++                                        c = LookupCLUT(state, static_cast<uint8_t>(c), ctx.tex0.cpsm, ctx.tex0.csm, ctx.tex0.csa, ctx.tex0.psm);
++                                    // alpha shown as brightness on a checker-free black background
++                                    const uint32_t a = std::min<uint32_t>(255u, (c >> 24) * 2u);
++                                    const uint8_t rgb[3] = {static_cast<uint8_t>((c & 0xFF) * a / 255), static_cast<uint8_t>(((c >> 8) & 0xFF) * a / 255),
++                                                            static_cast<uint8_t>(((c >> 16) & 0xFF) * a / 255)};
++                                    std::fwrite(rgb, 1, 3, f);
++                                }
++                            std::fclose(f);
++                        }
++                        std::fprintf(stderr, "[rectdump]   texture saved as %s\n", name);
++                    }
++                }
++            }
++        }
++    }
 +    {
 +        // RAIDOU-DEBUG: PS2X_PRIMDUMP=1 dumps the first textured primitives of each (type, texture format) pair, with the
 +        // number of VRAM bytes the primitive changed.
@@ -5343,7 +6570,7 @@ index f0ad507..2fe7191 100644
      switch (state.prim.type)
      {
      case GS_PRIM_SPRITE:
-@@ -846,6 +1337,632 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
+@@ -846,6 +1477,632 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
      }
  }
  
@@ -5434,7 +6661,7 @@ index f0ad507..2fe7191 100644
 +            const auto &ctx = state.context;
 +            fpsm = ctx.frame.psm;
 +            zpsm = ctx.zbuf.psm;
-+            ztestMethod = static_cast<uint32_t>((ctx.test >> 17) & 3u);
++            ztestMethod = effectiveZtest(ctx.test);
 +            zmask = ctx.zbuf.zmask;
 +            const bool frameOk = fpsm == GS_PSM_CT32 || fpsm == GS_PSM_CT24;
 +            const bool depthUsed = ztestMethod >= 2u || !zmask;
@@ -5976,7 +7203,16 @@ index f0ad507..2fe7191 100644
  void GSCpuBackend::WritePixel(const GSDrawState &state, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog)
  {
      const auto &ctx = state.context;
-@@ -1161,6 +2278,7 @@ uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t,
+@@ -877,7 +2134,7 @@ void GSCpuBackend::WritePixel(const GSDrawState &state, int x, int y, int z, uin
+         return;
+     }
+ 
+-    const uint32_t ztestMethod = static_cast<uint32_t>((ctx.test >> 17) & 3u);
++    const uint32_t ztestMethod = effectiveZtest(ctx.test);
+     const bool alphaBlendEnabled = state.prim.abe;
+     const bool preserveDestinationAlpha = writeMask.writeRgb && !writeMask.writeAlpha && fpsm == GS_PSM_CT32;
+     const bool destinationAlphaTestNeedsRead = ((ctx.test >> 14) & 0x1u) != 0u && (fpsm == GS_PSM_CT32 || fpsm == GS_PSM_CT16 || fpsm == GS_PSM_CT16S);
+@@ -1161,6 +2418,7 @@ uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t,
  
  void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
  {
@@ -5984,7 +7220,7 @@ index f0ad507..2fe7191 100644
      const GSDrawState &state = batch.state;
      const GSVertex &v0 = batch.vertices[0];
      const GSVertex &v1 = batch.vertices[1];
-@@ -1175,9 +2293,13 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1175,9 +2433,13 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
      int y1 = static_cast<int>(v1.y) - ofy;
      u32 z1 = static_cast<u32>(v1.z);
  
@@ -6000,7 +7236,7 @@ index f0ad507..2fe7191 100644
          std::swap(y0, y1);
  
      const int unclippedX0 = x0;
-@@ -1203,6 +2325,12 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1203,6 +2465,12 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
  
      uint8_t r = v1.r, g = v1.g, b = v1.b, a = v1.a;
  
@@ -6013,7 +7249,7 @@ index f0ad507..2fe7191 100644
      if (state.prim.tme)
      {
          const auto &tex = ctx.tex0;
-@@ -1227,6 +2355,11 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1227,6 +2495,11 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
              v1f = (v1.t / q1) * static_cast<float>(texH);
          }
  
@@ -6025,7 +7261,7 @@ index f0ad507..2fe7191 100644
          float spriteW = static_cast<float>(spanX);
          float spriteH = static_cast<float>(spanY);
          if (spriteW < 1.0f)
-@@ -1234,7 +2367,8 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1234,7 +2507,8 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
          if (spriteH < 1.0f)
              spriteH = 1.0f;
  
@@ -6035,7 +7271,7 @@ index f0ad507..2fe7191 100644
          {
              float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
              float texVf = v0f + (v1f - v0f) * ty;
-@@ -1250,11 +2384,14 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1250,11 +2524,14 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
                      const int fixedV = static_cast<int>((texVf * 16.0f) + 0.5f);
                      const uint16_t sampleU = static_cast<uint16_t>(clampInt(fixedU, 0, 0xFFFF));
                      const uint16_t sampleV = static_cast<uint16_t>(clampInt(fixedV, 0, 0xFFFF));
@@ -6052,7 +7288,7 @@ index f0ad507..2fe7191 100644
                  }
  
                  uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
-@@ -1263,20 +2400,32 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
+@@ -1263,20 +2540,32 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
                  uint8_t ta = static_cast<uint8_t>((texel >> 24) & 0xFF);
  
                  const TextureCombineResult color = combineTexture(tex, r, g, b, a, tr, tg, tb, ta);
@@ -6089,7 +7325,7 @@ index f0ad507..2fe7191 100644
      const GSDrawState &state = batch.state;
      const GSVertex &v0 = batch.vertices[0];
      const GSVertex &v1 = batch.vertices[1];
-@@ -1311,10 +2460,59 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+@@ -1311,10 +2600,59 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
      const float invAbsDenom = 1.0f / std::fabs(denom);
      constexpr float kEdgeEpsilon = 1.0e-4f;
  
@@ -6151,7 +7387,7 @@ index f0ad507..2fe7191 100644
          {
              float px = static_cast<float>(x) + 0.5f;
  
-@@ -1367,7 +2565,7 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+@@ -1367,7 +2705,7 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
                      iv = 0;
                  }
  
@@ -6160,7 +7396,7 @@ index f0ad507..2fe7191 100644
  
                  uint8_t tr = static_cast<uint8_t>(texel & 0xFF);
                  uint8_t tg = static_cast<uint8_t>((texel >> 8) & 0xFF);
-@@ -1387,10 +2585,15 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
+@@ -1387,10 +2725,15 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
                  a = color.a;
              }
  
@@ -6178,7 +7414,7 @@ index f0ad507..2fe7191 100644
  }
  
  void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
-@@ -1463,6 +2666,17 @@ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
+@@ -1463,6 +2806,17 @@ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
  void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
  {
      std::lock_guard<std::mutex> lock(m_mutex);
@@ -6196,7 +7432,7 @@ index f0ad507..2fe7191 100644
      m_transfer = command;
      m_transferState.x = command.trxpos.dsax;
      m_transferState.y = command.trxpos.dsay;
-@@ -1479,6 +2693,27 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
+@@ -1479,6 +2833,27 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
  
  void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
  {
@@ -7375,7 +8611,7 @@ index 37b6a4d..fecfaa8 100644
  
      if (address == 0x10003020u) // GIF_STAT
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index 45cb9d2..35b488f 100644
+index 45cb9d2..0f6a68d 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -26,6 +26,9 @@
@@ -7596,7 +8832,23 @@ index 45cb9d2..35b488f 100644
          s_lastPresentationTick = currentTick;
          s_hasLatchedInitialFrame = true;
      }
-@@ -500,11 +675,12 @@ PS2Runtime::PS2Runtime()
+@@ -477,10 +652,15 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+     s_hasUploadedFrame = true;
+ }
+ 
++// RAIDOU: the IOP of the (single) runtime, for HLE stubs that drive IOP hardware (sceSdRemote block transfers).
++static ps2x::iop::IopSubsystem *g_raidouIopSubsystem = nullptr;
++ps2x::iop::IopSubsystem *raidouIopSubsystem() { return g_raidouIopSubsystem; }
++
+ PS2Runtime::PS2Runtime()
+ {
+     m_iopHost = std::make_unique<PS2IopHostAdapter>(*this);
+     m_iopSubsystem = std::make_unique<ps2x::iop::IopSubsystem>(*m_iopHost);
++    g_raidouIopSubsystem = m_iopSubsystem.get();
+ 
+     m_eeScheduler = std::make_unique<EeScheduler>(*this);
+ 
+@@ -500,11 +680,12 @@ PS2Runtime::PS2Runtime()
      m_guestHeapBlocks.clear();
      m_guestHeapBase = kGuestHeapDefaultBase;
      m_guestHeapEnd = kGuestHeapDefaultBase;
@@ -7612,15 +8864,16 @@ index 45cb9d2..35b488f 100644
  }
  
  void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
-@@ -529,6 +705,7 @@ PS2Runtime::~PS2Runtime()
+@@ -529,6 +710,8 @@ PS2Runtime::~PS2Runtime()
      try
      {
          requestStop();
 +        stopSpu2AudioStream();
++        g_raidouIopSubsystem = nullptr;
          m_iopSubsystem.reset();
          m_iopHost.reset();
  #if defined(PLATFORM_VITA)
-@@ -605,9 +782,40 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
+@@ -605,9 +788,40 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
      m_iopSubsystem->onSifTransfer(transfer);
  }
  
@@ -7662,7 +8915,7 @@ index 45cb9d2..35b488f 100644
  }
  
  void PS2Runtime::resetIop()
-@@ -666,7 +874,7 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -666,7 +880,7 @@ bool PS2Runtime::syncCoreSubsystems()
  
      m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
      m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
@@ -7671,7 +8924,7 @@ index 45cb9d2..35b488f 100644
      m_memory.setGifArbiter(&m_gifArbiter);
      m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                   {
-@@ -679,9 +887,75 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -679,9 +893,75 @@ bool PS2Runtime::syncCoreSubsystems()
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
@@ -7750,7 +9003,7 @@ index 45cb9d2..35b488f 100644
                                       cpuContext->vu0_vpu_stat =
                                           (cpuContext->vu0_vpu_stat & ~0x0600u) |
                                           (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-@@ -735,6 +1009,7 @@ bool PS2Runtime::initialize(const char *title)
+@@ -735,6 +1015,7 @@ bool PS2Runtime::initialize(const char *title)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
          InitAudioDevice();
          m_audioBackend.setAudioReady(IsAudioDeviceReady());
@@ -7758,7 +9011,7 @@ index 45cb9d2..35b488f 100644
  #endif
          SetTargetFPS(60);
          if (m_debugUiInitCallback)
-@@ -962,7 +1237,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -962,7 +1243,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
          std::lock_guard<std::mutex> lock(m_guestHeapMutex);
          if (!m_guestHeapConfigured)
          {
@@ -7767,7 +9020,7 @@ index 45cb9d2..35b488f 100644
              m_guestHeapSuggestedBase = std::min(suggestedHeapBase, hardLimit);
              m_guestHeapBase = m_guestHeapSuggestedBase;
              m_guestHeapEnd = m_guestHeapSuggestedBase;
-@@ -971,9 +1246,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -971,9 +1252,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
      }
      {
          std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
@@ -7779,7 +9032,7 @@ index 45cb9d2..35b488f 100644
      }
  
      LoadedModule module;
-@@ -1064,6 +1338,13 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+@@ -1064,6 +1344,13 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
          paths.cdRoot = paths.elfDirectory;
          paths.mcRoot = paths.elfDirectory / "mc0";
      }
@@ -7793,7 +9046,7 @@ index 45cb9d2..35b488f 100644
  
      setIoPaths(paths);
  }
-@@ -1622,13 +1903,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
+@@ -1622,13 +1909,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
      {
          normalized &= PS2_RAM_MASK;
      }
@@ -7809,7 +9062,7 @@ index 45cb9d2..35b488f 100644
      if (guestLimit == 0u || guestLimit > hardLimit)
      {
          return hardLimit;
-@@ -1804,6 +2085,16 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
+@@ -1804,6 +2091,16 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
      coalesceGuestHeapLocked();
  }
  
@@ -7826,7 +9079,7 @@ index 45cb9d2..35b488f 100644
  void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
  {
      std::lock_guard<std::mutex> lock(m_guestHeapMutex);
-@@ -2361,6 +2652,11 @@ void PS2Runtime::run()
+@@ -2361,6 +2658,11 @@ void PS2Runtime::run()
      Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
      Texture2D frameTex = LoadTextureFromImage(blank);
      UnloadImage(blank);
@@ -7838,7 +9091,7 @@ index 45cb9d2..35b488f 100644
  
      std::atomic<bool> gameThreadFinished{false};
  
-@@ -2410,6 +2706,10 @@ void PS2Runtime::run()
+@@ -2410,6 +2712,10 @@ void PS2Runtime::run()
                                                 << " gp=0x" << dbgGp
                                                 << " dispfb1=0x" << gs.dispfb1
                                                 << " display1=0x" << gs.display1
@@ -7849,7 +9102,7 @@ index 45cb9d2..35b488f 100644
                                                 << std::dec
                                                 << " activeThreads=" << eeSnapshot.threads.size()
                                                 << " dma=" << curDma
-@@ -2417,6 +2717,19 @@ void PS2Runtime::run()
+@@ -2417,6 +2723,19 @@ void PS2Runtime::run()
                                                 << " gsw=" << curGs
                                                 << " vif=" << curVif
                                                 << std::endl);
@@ -7869,7 +9122,7 @@ index 45cb9d2..35b488f 100644
  
              }
          });
-@@ -2428,11 +2741,19 @@ void PS2Runtime::run()
+@@ -2428,11 +2747,19 @@ void PS2Runtime::run()
          ClearBackground(BLACK);
          const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
