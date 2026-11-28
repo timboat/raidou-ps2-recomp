@@ -426,10 +426,66 @@ which looks like a VIF parse desync.
   - Also in: EE timers in HBLANK mode (T0, mode 0x83, the game's frame-time meter) read from a shadow that
     follows the vblank clock smoothly (`PS2X_HBLANK_TIMER=0` = old), `[ee-timer-read]` counts, a memcpy bad-size
     log with the caller.
-  - **Still open (gl only):** run 235 died in the battle, then a null indirect call at 0x21CDF4 (caller 0x21CDB8,
+  - **Fixed since (see "Encounter-start / after-death crashes" below):** run 235 died in the battle, then a null
+    indirect call at 0x21CDF4 (caller 0x21CDB8,
     same object code as the encounter crash's 0x21CFD8) left it on the results screen. CPU run 234 died at the
     same point and restarted the tutorial correctly. The game does no GS -> EE read-backs (no StoreImage, no
     local -> host transfers), so it's timing: next, the guard + write-watch on the object record.
+
+- **Instruction-semantics audit (2026-11-28):** after the CVT.W.S find, a read-only audit of every EE instruction
+  family in ps2xRecomp (FPU, VU0 macro, MMI, core) against the hardware, each finding re-checked against the game's
+  code (counts are sites in recompiled/). Fixed (recompile + full rebuild):
+  - **SQRT.S read fs instead of ft.** The EE encodes the source in ft (fs is always 0), so all 57 sites computed
+    sqrt($f0); 18 have ft != 0 and were wrong: distance / normalise / matrix-to-quaternion helpers and 0x128580,
+    "put a point on a circle of radius R" (9 object-update callers).
+  - **sin / cos (double) returned their argument.** ee-gcc passes C doubles soft-float in 64-bit GPRs ($a0 / $v0);
+    the stubs read $f12 / wrote $f0. Used by a 2D rotate (0x2E9218: steering, rotated half-extents). sqrt, ceil,
+    floor, fabs stubs fixed the same way (LibC.cpp ps2SoftDouble*).
+  - **BLTZ / BGEZ / BLEZ / BGTZ (+likely/AL) tested the low 32 bits;** the EE tests all 64. Broke soft-double
+    add/sub (_fpadd_parts bltzl at 0x38589C) and a double->u64 conversion. 4,639 sites now GPR_S64.
+  - **Delay slots past a function's end became NOPs** (the analyzer starts the next function on them): 7 real
+    instructions dropped, among them `addiu sp,sp,0x10` after `j` at 0x35662C (heap code) and `addiu sp,sp,0x40`
+    after `jr ra` at 0x353074. function_emitter now decodes the real word from the ELF.
+  - **LQ / SQ / LQC2 / SQC2 ignore address bits 3..0** on the EE; ours used them (sub_001C6D08 stores at node+0x2C /
+    +0x3C wrote 16 unaligned bytes). Masked in translateMemoryRead/Write.
+  - **VCLIPw** compared against signed w and put the - flags in the even bits (14 cfc2 vi18 reads, render culling);
+    **VLQI / VSQI / VLQD / VSQD / VILWR / VISWR** read EE RAM at a small address instead of VU0 data memory
+    (0x11004000; skinned-vertex path 0x367688); **VDIV / VSQRT / VRSQRT** now use the PS2 helpers (x/0 = +-max,
+    sqrt|x|, VRSQRT's numerator was ignored); **FPU compares** order the bits (exponent 255 is a number, denormals
+    are 0) instead of host floats; **MOVZ / MOVN** copy 64 bits, not 128.
+  - Not done (low): EE FPU / VU round toward zero (host rounds to nearest), VFTOI positive overflow gives
+    0x80000000 instead of 0x7FFFFFFF, VU0 registers are per guest thread (one set on the EE).
+- **DI / EI honoured by the scheduler (2026-11-28):** the recompiled DI / EI only flipped ctx->cop0_status.EIE and
+  nothing read it, so the dispatcher delivered interrupt handlers and preempted threads at checkpoints inside the
+  game's DI sections (libkernel DIntr 0x39BCF0 / EIntr 0x39BD38 around the heap, e.g. the free-list walk in free()
+  0x356A28). Now `guestInterruptsMasked()` (EIE clear, or inside an Interrupt / Alarm / GsCallback / SifCommand
+  invocation) holds back handler starts, preemption and event checkpoints until EI; a stretch over ~10 ms of EE
+  cycles logs `[di]` and stops holding (once in runs 236-250, a finished invocation; those no longer count).
+  `PS2X_HONOR_DI=0` = old. On its own it did not fix the encounter crashes (run 236), see below.
+
+- **Encounter-start / after-death crashes = heap double free from a load race (fixed 2026-11-28):**
+  - Symptom: (mostly with the GPU renderer) a jump to 0xC1A00000 / 0x3F800000 or a null JALR in the battle object
+    code (dispatcher 0x21CFD8 / 0x21CFA0, destroy 0x21CDB8) at an encounter start, or on the results screen after
+    a death. The object record (+4 = type, index into the table at 0x4029F8, stride 40) had been overwritten.
+  - Found with two new debug aids: `PS2X_WRITE_SHADOW=1` (last writer of every EE RAM word: guest PC of the store,
+    or 0x80000000|caller ra + op for memcpy/memset/CD/SIF/SPR-DMA writes, plus the vblank tick; dumped by the
+    `[guest-branch:missing-target]` report around a0/a1/s0-s3 and s1[0x90]) and `PS2X_HEAP_CHECK=1` (live set of
+    the game's small-block heap, alloc 0x356948 / free 0x356A28 / init 0x356B88; logs a block handed out while
+    live or freed twice, with its history and the return addresses on the stack). NOTE: `j func` tail calls are
+    emitted as direct C++ calls, so function-table hooks (replaceFunction) miss them; the heap hooks are calls
+    patched into the generated alloc/free (tools/instrument_heap.py, a local edit of recompiled/).
+  - The shadow showed the battle record (from 0x21CCC0, 0x2C bytes) and an object initialised by 0x1DD088 sharing
+    one 0x40 block in the same frame; the heap check found the cause frames earlier: the file-load request of
+    ENCOUNT.EPL (and its path string) freed twice, once by the CD loader thread 6 (load callback 0x1D3E38 /
+    0x1D4080, event 7: release request 0x36DE48, clear job+0xC, job state 6) and once by the main thread 9
+    (0x1D36F0 / 0x1D3768: state 6 and job+0xC set -> release again). Who set job+0xC again after the callback
+    cleared it: 0x1D45D0, the delay slot after `jal 0x36DB68` in 0x1D4508 ("start next job"), which stores the
+    new request into the job only after the queue call returns. When the main thread was kept off the CPU
+    across a vblank inside that window (GPU mode: render thread), the loader got its data at that vblank and
+    finished the whole job first. On the PS2 the drive's seek (tens of ms) always leaves time for that store.
+  - Fix: sceCdStStart / StSeek now cost a seek: no stream data for `PS2X_CD_SEEK_VBLANKS` (default 2) + up to 4
+    more vblanks by distance (CD.cpp cdSeekVblanks). 0 = old behaviour. Before: 10 of 12 gl route runs crashed or
+    double-freed (runs 235-247); after: runs 248-251 clean (battle, death, tutorial restart, second battle).
 
 - **Toward playable (2026-11-25):**
   - **Name entry flickered** between the menu and its light-ray background. The host window thread latched the

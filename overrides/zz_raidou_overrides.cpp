@@ -17,6 +17,8 @@ namespace ps2_syscalls // runtime/src/lib/Kernel/Syscalls/RPC.h (not on the runn
 
 #include <cstdio>
 #include <string>
+#include <array>
+#include <cstring>
 #include <unordered_map>
 
 namespace
@@ -86,6 +88,97 @@ namespace
                 }
             }
         }
+    }
+
+    // DEBUG (PS2X_HEAP_CHECK=1): the game's small-block heap, alloc 0x00356948 (a0 = size) and free 0x00356A28
+    // (a0 = block). Keeps the live set host-side and logs a block handed out while live or freed while not live,
+    // with the block's last events (alloc/free, size, caller ra, EE thread, vblank tick). Found because two live
+    // objects shared one block at encounter starts (record from 0x21CCC0 and an object initialised by 0x1DD088).
+    PS2Runtime::RecompiledFunction g_heapAlloc = nullptr;
+    PS2Runtime::RecompiledFunction g_heapFree = nullptr;
+    struct HeapEvent
+    {
+        uint64_t tick = 0;
+        uint32_t ra = 0;
+        uint32_t size = 0;
+        int thread = 0;
+        char kind = 0; // 'A' alloc, 'F' free
+    };
+    struct HeapBlock
+    {
+        bool live = false;
+        uint32_t size = 0;
+        std::array<HeapEvent, 6> events{};
+        uint32_t count = 0;
+        std::array<uint32_t, 48> freeStack{}; // code-range words on the stack at the last free (return addresses)
+    };
+    std::unordered_map<uint32_t, HeapBlock> g_heapBlocks;
+    uint32_t g_heapReports[3] = {};
+    uint64_t g_heapAllocs = 0, g_heapFrees = 0;
+    bool g_heapTracking = false;
+    std::unordered_map<int, std::pair<uint32_t, uint32_t>> g_heapPendingAlloc; // thread -> (size, caller ra)
+    void heapStats(PS2Runtime *runtime)
+    {
+        static uint64_t s_lastTick = 0;
+        const uint64_t tick = runtime->eeScheduler().currentVSyncTick();
+        if (tick - s_lastTick >= 600u)
+        {
+            s_lastTick = tick;
+            size_t live = 0;
+            for (const auto &[addr, b] : g_heapBlocks)
+                live += b.live ? 1u : 0u;
+            std::fprintf(stderr, "[heap] tick %llu: %llu allocs, %llu frees, %zu live\n", static_cast<unsigned long long>(tick),
+                         static_cast<unsigned long long>(g_heapAllocs), static_cast<unsigned long long>(g_heapFrees), live);
+        }
+    }
+
+    void heapPush(HeapBlock &block, char kind, uint32_t ra, uint32_t size, PS2Runtime *runtime)
+    {
+        HeapEvent &e = block.events[block.count++ % block.events.size()];
+        e.kind = kind;
+        e.ra = ra;
+        e.size = size;
+        e.thread = runtime->eeScheduler().currentThreadId();
+        e.tick = runtime->eeScheduler().currentVSyncTick();
+    }
+
+    void heapReport(const char *what, uint32_t addr, const HeapBlock &block, uint32_t ra, uint32_t size, PS2Runtime *runtime)
+    {
+        const int kind = what[0] == 'A' ? 0 : (std::strstr(what, "FREED") ? 1 : 2);
+        if (++g_heapReports[kind] > 30u)
+            return;
+        std::fprintf(stderr, "[heap] %s block=0x%08X size=0x%X ra=0x%08X thread=%d tick=%llu; history (oldest first):\n", what, addr,
+                     size, ra, runtime->eeScheduler().currentThreadId(),
+                     static_cast<unsigned long long>(runtime->eeScheduler().currentVSyncTick()));
+        const uint32_t n = block.count < block.events.size() ? block.count : static_cast<uint32_t>(block.events.size());
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            const HeapEvent &e = block.events[(block.count - n + i) % block.events.size()];
+            std::fprintf(stderr, "[heap]    %c size=0x%X ra=0x%08X thread=%d tick=%llu\n", e.kind, e.size, e.ra, e.thread,
+                         static_cast<unsigned long long>(e.tick));
+        }
+        if (g_ps2WriteShadowPc) // last writer of the block's first words (+8 = the free-list link)
+        {
+            uint8_t *rdram = runtime->memory().getRDRAM();
+            for (uint32_t off = 0; off < 0x10u; off += 4u)
+            {
+                const uint32_t w = (addr + off) >> 2;
+                uint32_t value = 0;
+                std::memcpy(&value, rdram + addr + off, 4u);
+                std::fprintf(stderr, "[heap]    +%02X = %08X by %08X tick %u" "\n", off, value, g_ps2WriteShadowPc[w],
+                             g_ps2WriteShadowTick[w]);
+            }
+        }
+    }
+
+    // Heap init (0x00356B88, from system init 0x00356430): everything allocated before it is gone.
+    PS2Runtime::RecompiledFunction g_heapInit = nullptr;
+    void heapInitHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        std::fprintf(stderr, "[heap] init at tick %llu (%zu blocks tracked before)" "\n",
+                     static_cast<unsigned long long>(runtime->eeScheduler().currentVSyncTick()), g_heapBlocks.size());
+        g_heapBlocks.clear();
+        g_heapInit(rdram, ctx, runtime);
     }
 
     // DEBUG: the readiness check main waits on (0x001D3B70): object type byte [0], state byte [1] (6 = done).
@@ -291,6 +384,15 @@ namespace
         std::fprintf(stderr, "[raidou] bound %d/%zu dropped library stubs\n", bound, sizeof(kDroppedStubs) / sizeof(kDroppedStubs[0]));
         g_dbgFileRead = runtime.lookupFunction(0x0036C330u);
         report("file-load trace", g_dbgFileRead && runtime.replaceFunction(0x0036C330u, &dbgFileReadHook));
+        if (const char *heapCheck = std::getenv("PS2X_HEAP_CHECK"); heapCheck && heapCheck[0] == '1')
+        {
+            g_heapAlloc = runtime.lookupFunction(0x00356948u);
+            g_heapFree = runtime.lookupFunction(0x00356A28u);
+            g_heapInit = runtime.lookupFunction(0x00356B88u);
+            report("heap check init hook (0x00356B88)", g_heapInit && runtime.replaceFunction(0x00356B88u, &heapInitHook));
+            g_heapTracking = true; // alloc / free report from inside the generated functions (raidouHeap* below)
+            report("heap check (alloc 0x00356948 / free 0x00356A28)", g_heapAlloc && g_heapFree);
+        }
         report("sceSifRpcLoop@0x003970A8 (IOP -> EE RPC server loop)", runtime.replaceFunction(kRpcLoopAddress, &raidouRpcLoop));
         g_dbgPadRead = runtime.lookupFunction(0x00379B10u);
         report("DEBUG pad read hook", g_dbgPadRead && runtime.replaceFunction(0x00379B10u, &dbgPadReadHook));
@@ -298,3 +400,111 @@ namespace
 }
 
 PS2_REGISTER_GAME_OVERRIDE("Raidou (SLUS-214.31 v1.00)", "SLUS_214.31", 0x00100008u, 0x58ECD41Eu, applyRaidou)
+
+
+// DEBUG (PS2X_HEAP_CHECK=1): called from inside the generated alloc 0x00356948 (entry, return) and free 0x00356A28
+// (entry) after a local debug edit of recompiled/ (scratchpad patch_gen_heap.py), because `j func` tail calls are
+// emitted as direct C++ calls and never pass through the function table.
+void raidouHeapAllocEntry(R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (!g_heapTracking)
+        return;
+    g_heapPendingAlloc[runtime->eeScheduler().currentThreadId()] = {getRegU32(ctx, 4), getRegU32(ctx, 31)};
+}
+
+void raidouHeapAllocExit(R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (!g_heapTracking)
+        return;
+    auto it = g_heapPendingAlloc.find(runtime->eeScheduler().currentThreadId());
+    const uint32_t size = it != g_heapPendingAlloc.end() ? it->second.first : 0u;
+    const uint32_t ra = it != g_heapPendingAlloc.end() ? it->second.second : ctx->pc;
+    const uint32_t block = getRegU32(ctx, 2) & 0x01FFFFFFu;
+    ++g_heapAllocs;
+    heapStats(runtime);
+    if (block == 0u)
+        return;
+    HeapBlock &b = g_heapBlocks[block];
+    if (b.live)
+        heapReport("ALLOC OF LIVE BLOCK", block, b, ra, size, runtime);
+    b.live = true;
+    b.size = size;
+    heapPush(b, 'A', ra, size, runtime);
+}
+
+void raidouHeapFreeEntry(R5900Context *ctx, PS2Runtime *runtime)
+{
+    if (!g_heapTracking)
+        return;
+    const uint32_t block = getRegU32(ctx, 4) & 0x01FFFFFFu, ra = getRegU32(ctx, 31);
+    ++g_heapFrees;
+    heapStats(runtime);
+    if (block == 0u)
+        return;
+    HeapBlock &b = g_heapBlocks[block];
+    std::array<uint32_t, 48> stack{};
+    {
+        uint8_t *rdram = runtime->memory().getRDRAM();
+        const uint32_t sp = getRegU32(ctx, 29) & 0x01FFFFFFu;
+        uint32_t n = 0;
+        for (uint32_t off = 0; off < 0x200u && n < stack.size() && sp + off + 4u <= 0x02000000u; off += 4u)
+        {
+            uint32_t w = 0;
+            std::memcpy(&w, rdram + sp + off, 4u);
+            if (w >= 0x00100000u && w < 0x003A0000u && (w & 3u) == 0u)
+                stack[n++] = w;
+        }
+    }
+    if (!b.live)
+    {
+        heapReport(b.count ? "FREE OF FREED BLOCK" : "FREE OF UNKNOWN BLOCK", block, b, ra, b.size, runtime);
+        if (g_heapReports[1] <= 30u)
+        {
+            std::string prev, now;
+            char buf[16];
+            for (uint32_t w : b.freeStack)
+                if (w) { std::snprintf(buf, sizeof(buf), " %06X", w); prev += buf; }
+            for (uint32_t w : stack)
+                if (w) { std::snprintf(buf, sizeof(buf), " %06X", w); now += buf; }
+            std::fprintf(stderr, "[heap]    earlier free stack:%s" "\n", prev.c_str());
+            std::fprintf(stderr, "[heap]    this free stack:%s" "\n", now.c_str());
+        }
+    }
+    b.freeStack = stack;
+    b.live = false;
+    heapPush(b, 'F', ra, b.size, runtime);
+}
+
+
+// DEBUG (PS2X_JOB_LOG=1): loader-job state at the load callback 0x1D3E38 (a0 = request, a1 = event, t0 = job) and at
+// the main thread's job release 0x1D36F0 / 0x1D3768 (a0 = job). Called from a local debug edit of recompiled/.
+void raidouJobLog(const char *where, R5900Context *ctx, PS2Runtime *runtime)
+{
+    static const bool s_on = []
+    {
+        const char *v = std::getenv("PS2X_JOB_LOG");
+        return v && v[0] == '1';
+    }();
+    if (!s_on)
+        return;
+    uint8_t *rdram = runtime->memory().getRDRAM();
+    const bool callback = where[0] == 'c';
+    const uint32_t job = (callback ? getRegU32(ctx, 8) : (std::strncmp(where, "rel36", 5) == 0 ? 0u : getRegU32(ctx, 4))) & 0x01FFFFFFu;
+    const bool releaseFn = std::strncmp(where, "rel36", 5) == 0;
+    const uint32_t req = (callback || releaseFn) ? (getRegU32(ctx, 4) & 0x01FFFFFFu) : 0u;
+    uint32_t w0 = 0, wC = 0, reqState = 0;
+    if (job >= 0x100000u && job + 0x10u < 0x02000000u)
+    {
+        std::memcpy(&w0, rdram + job, 4u);
+        std::memcpy(&wC, rdram + job + 0xCu, 4u);
+    }
+    if (req >= 0x100000u && req + 0x18u < 0x02000000u)
+        reqState = rdram[req + 0x16u];
+    std::fprintf(stderr, "[job] %-13s thread=%d tick=%llu job=0x%08X b0=%u state=%u +C=0x%08X event=%d req=0x%08X reqstate=%u ra=0x%08X" "\n",
+                 where, runtime->eeScheduler().currentThreadId(),
+                 static_cast<unsigned long long>(runtime->eeScheduler().currentVSyncTick()), job, w0 & 0xFFu, (w0 >> 8) & 0xFFu,
+                 wC, callback ? static_cast<int>(getRegU32(ctx, 5)) : -1, req, reqState, getRegU32(ctx, 31));
+    if (g_ps2WriteShadowPc && job >= 0x100000u && job + 0x10u < 0x02000000u)
+        std::fprintf(stderr, "[job]    shadow +0 by %08X tick %u, +C by %08X tick %u\n", g_ps2WriteShadowPc[job >> 2],
+                     g_ps2WriteShadowTick[job >> 2], g_ps2WriteShadowPc[(job + 0xCu) >> 2], g_ps2WriteShadowTick[(job + 0xCu) >> 2]);
+}
