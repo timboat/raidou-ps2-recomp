@@ -383,6 +383,21 @@ which looks like a VIF parse desync.
     buffers as PPM). Times count from the first primitive (~5 s after launch); the frame buffers are 512x224 fields.
   - Debug kept (rate-limited): `[snrt]` stream-server calls, `[sdremote]` libsd transfers, `[spu2] block trans`.
 
+- **Frame pacing fix + GPU renderer start (2026-11-27):**
+  - The field / battles repeated 3-17 frames/s (game drew 43-57 new frames/s at 60 vblanks; `[display]` line in the
+    log now shows presents vs new frames and EE idle per vblank). Cause: the EE scheduler's idle-loop skip jumped the
+    EE clock to the next deadline after two 'alone' slices (real work too), and the pacing wait froze all guest
+    threads until that vblank's host time. Now host pacing ON and the skip OFF by default (EeScheduler ctor;
+    `PS2X_HOST_PACED=0` / `PS2X_IDLE_SKIP=<prio>` restore). Run 210: Training Hall + battle a steady 60 new frames/s,
+    title movie still 30 pictures/s. The fire scene stays GS-bound (~36-40).
+  - GPU renderer (WIP, off by default): `src/lib/gs/gs_gl_backend.cpp`, OpenGL 3.3 core on a hidden shared GLFW
+    context on the GS worker (OnRenderThreadStart hook). Keeps GSCpuBackend as VRAM owner + per-primitive fallback,
+    render targets per FBP/ZBP, page generations for sync, indexed textures + CLUT in the shader, dual-source blend
+    table, alpha-test fail passes. `PS2X_GS=gl` / `PS2X_GS=compare` (compare logs per-frame pixel differences).
+    **Open:** in compare mode every draw re-uploads its target (target uploads == draws), so the 0-difference
+    results are not meaningful yet: find which page bump / recreation causes it (log added), then verify, then
+    test `gl` mode and the fire scene.
+
 - **Toward playable (2026-11-25):**
   - **Name entry flickered** between the menu and its light-ray background. The host window thread latched the
     displayed frame whenever it saw a new vblank, at an arbitrary point in the EE's next frame; with the GS thread a
