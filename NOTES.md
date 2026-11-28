@@ -394,9 +394,19 @@ which looks like a VIF parse desync.
     context on the GS worker (OnRenderThreadStart hook). Keeps GSCpuBackend as VRAM owner + per-primitive fallback,
     render targets per FBP/ZBP, page generations for sync, indexed textures + CLUT in the shader, dual-source blend
     table, alpha-test fail passes. `PS2X_GS=gl` / `PS2X_GS=compare` (compare logs per-frame pixel differences).
-    **Open:** in compare mode every draw re-uploads its target (target uploads == draws), so the 0-difference
-    results are not meaningful yet: find which page bump / recreation causes it (log added), then verify, then
-    test `gl` mode and the fire scene.
+    Fixed since: page generation 0 doubled as 'never uploaded' (every draw re-uploaded its target); the GL thread
+    is the GS worker (frontend hook, not the first drawing thread); triangles grow by 1/500 px so pixel centres on
+    an edge count as inside like the CPU's barycentric epsilon. Compare mode (run 213): pictures match, 3D scenes
+    differ by <= 8 levels in most pixels (blend / filter rounding), one letterbox-edge row still differs.
+    `gl` mode (runs 216, 221): correct pictures through the opening, name entry, Training Hall and battle; the
+    fire scene at 60 new frames/s (CPU renderer ~40). Still to do: no per-frame read-back (present from GL),
+    lines / 16-bit targets / DATE / Ad blending on the GPU, test on weak hardware.
+  - **Encounter-start crashes (fixed?):** in `gl` mode the game sometimes jumped to 0x3F800000 / 0xC1A00000 (VU0
+    vector values) right after loading ENCOUNT.EPL: 0x21DF20 walks an object list storing VU0 vectors (sqc2) and
+    dispatching through 0x21CFD8, and the list changed under it. The scheduler round-robined equal-priority
+    threads at time-slice ends, which the PS2 kernel never does; now only a strictly higher-priority ready thread
+    takes over at a slice end (`PS2X_TIME_SLICE_RR=1` = old). Run 221 (gl) got through the encounter and battle;
+    CPU run 222 unchanged (60 new frames/s, battle). Only one gl run since, so not proven.
 
 - **Toward playable (2026-11-25):**
   - **Name entry flickered** between the menu and its light-ray background. The host window thread latched the

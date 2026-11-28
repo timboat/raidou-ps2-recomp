@@ -3782,7 +3782,7 @@ index 67c8184..9d3c491 100644
      uint32_t microAddressMask() const;
      int32_t readBranchVi(uint8_t reg) const;
 diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
-index c5e31c4..0e304e3 100644
+index c5e31c4..f247e5c 100644
 --- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 @@ -3,6 +3,16 @@
@@ -3897,7 +3897,7 @@ index c5e31c4..0e304e3 100644
              function(m_rdram, &context, &m_runtime);
              m_guestExecuting.store(false, std::memory_order_release);
              m_insideInterrupt = false;
-@@ -371,6 +445,17 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+@@ -371,20 +445,57 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
          return true;
      }
  
@@ -3915,10 +3915,25 @@ index c5e31c4..0e304e3 100644
      if (m_eeCycle < m_sliceEndCycle)
      {
          return false;
-@@ -379,12 +464,26 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+     }
+ 
      const GuestThread *running = currentThread();
-     if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
-     {
+-    if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
+-    {
++    // RAIDOU: the PS2 kernel does not time-slice: equal-priority threads only change over when the running one
++    // blocks or rotates the ready queue itself. Switching to an equal-priority thread at a slice end interleaved game
++    // threads mid-loop (Raidou: an object list walked by 0x21DF20 changed underneath it at encounter starts and
++    // VU0 vectors were stored over return addresses). Only a strictly higher-priority ready thread takes over here;
++    // PS2X_TIME_SLICE_RR=1 restores the old round-robin.
++    static const bool s_roundRobin = []
++    {
++        const char *s = std::getenv("PS2X_TIME_SLICE_RR");
++        return s && s[0] == '1';
++    }();
++    if (running != nullptr &&
++        (s_roundRobin ? hasReadyAtOrAbovePriority(running->currentPriority)
++                      : (running->currentPriority > 0 && hasReadyAtOrAbovePriority(running->currentPriority - 1))))
++    {
 +        m_aloneSlices = 0u;
          m_rescheduleRequested = true;
          m_timeSliceExpired = true;
@@ -3942,7 +3957,7 @@ index c5e31c4..0e304e3 100644
      return false;
  }
  
-@@ -654,8 +753,23 @@ void EeScheduler::sleepCurrent()
+@@ -654,8 +765,23 @@ void EeScheduler::sleepCurrent()
  int EeScheduler::wakeupThread(int id, bool interruptSafe)
  {
      assertExecutor();
@@ -3967,7 +3982,7 @@ index c5e31c4..0e304e3 100644
          return KE_ILLEGAL_THID;
      }
      GuestThread *target = thread(id);
-@@ -1207,6 +1321,7 @@ int EeScheduler::addIrqHandler(bool dmac,
+@@ -1207,6 +1333,7 @@ int EeScheduler::addIrqHandler(bool dmac,
                                    sp,
                                    true,
                                    append ? ++tail : --head});
@@ -3975,7 +3990,7 @@ index c5e31c4..0e304e3 100644
      return id;
  }
  
-@@ -1239,7 +1354,8 @@ int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
+@@ -1239,7 +1366,8 @@ int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
      assertExecutor();
      if (cause < 32u)
      {
@@ -3985,7 +4000,7 @@ index c5e31c4..0e304e3 100644
          if (enabled)
          {
              mask |= 1u << cause;
-@@ -1273,6 +1389,13 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
+@@ -1273,6 +1401,13 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
      }
      std::sort(matching.begin(), matching.end(), [](const EeIrqHandler &left, const EeIrqHandler &right)
                { return left.order < right.order; });
@@ -3999,7 +4014,7 @@ index c5e31c4..0e304e3 100644
      for (const EeIrqHandler &handler : matching)
      {
          GuestInvocation invocation{};
-@@ -1775,6 +1898,29 @@ void EeScheduler::processPendingEvents()
+@@ -1775,6 +1910,29 @@ void EeScheduler::processPendingEvents()
  
  void EeScheduler::processDueDeadlines()
  {
@@ -4029,7 +4044,7 @@ index c5e31c4..0e304e3 100644
      for (;;)
      {
          std::vector<ScheduledEvent> due;
-@@ -1800,9 +1946,12 @@ void EeScheduler::processDueDeadlines()
+@@ -1800,9 +1958,12 @@ void EeScheduler::processDueDeadlines()
  
              if (now < pacingDeadline)
              {
@@ -4042,7 +4057,7 @@ index c5e31c4..0e304e3 100644
                  if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
                  {
                      updateNextDeadline();
-@@ -1850,8 +1999,15 @@ void EeScheduler::processDueDeadlines()
+@@ -1850,8 +2011,15 @@ void EeScheduler::processDueDeadlines()
                  scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                                scheduled.hostDeadline + kVBlankDuration,
                                EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
@@ -4059,7 +4074,7 @@ index c5e31c4..0e304e3 100644
                                EeEvent{EeEventType::VBlankStart, 0, 0});
              }
              processEvent(scheduled.event);
-@@ -1868,6 +2024,60 @@ void EeScheduler::processEvent(const EeEvent &event)
+@@ -1868,6 +2036,60 @@ void EeScheduler::processEvent(const EeEvent &event)
          break;
      case EeEventType::VBlankStart:
          ++m_vsyncTick;
@@ -4120,7 +4135,7 @@ index c5e31c4..0e304e3 100644
          m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
          if ((m_vsyncTick & 1u) != 0u)
          {
-@@ -2036,9 +2246,44 @@ void EeScheduler::waitForEvent()
+@@ -2036,9 +2258,44 @@ void EeScheduler::waitForEvent()
          }
      }
  
@@ -4165,7 +4180,7 @@ index c5e31c4..0e304e3 100644
      if (!signaled)
      {
          const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;
-@@ -2071,8 +2316,15 @@ void EeScheduler::updateNextDeadline()
+@@ -2071,8 +2328,15 @@ void EeScheduler::updateNextDeadline()
      if (m_deadlines.empty())
      {
          m_nextDeadlineCycle.store(0u, std::memory_order_release);
@@ -4181,7 +4196,7 @@ index c5e31c4..0e304e3 100644
      const auto it = std::min_element(m_deadlines.begin(), m_deadlines.end(),
                                       [](const ScheduledEvent &left, const ScheduledEvent &right)
                                       {
-@@ -2098,6 +2350,33 @@ bool EeScheduler::hasReadyAtOrAbovePriority(int priority) const
+@@ -2098,6 +2362,33 @@ bool EeScheduler::hasReadyAtOrAbovePriority(int priority) const
      return false;
  }
  
@@ -5511,6 +5526,29 @@ index b1bb6d8..de2c132 100644
          regs.pmode = env.pmode;
          regs.smode2 = env.smode2;
          regs.dispfb1 = env.dispfb;
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/LibC.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/LibC.cpp
+index d467c4b..64e01d6 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/LibC.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/LibC.cpp
+@@ -1,6 +1,7 @@
+ #include "Common.h"
+ #include "LibC.h"
+ #include "ps2_log.h"
++#include "runtime/ee_scheduler.h"
+ 
+ namespace ps2_stubs
+ {
+@@ -92,6 +93,10 @@ namespace ps2_stubs
+         uint32_t destAddr = getRegU32(ctx, 4); // $a0
+         uint32_t srcAddr = getRegU32(ctx, 5);  // $a1
+         uint32_t size = getRegU32(ctx, 6);     // $a2
++        if (size > PS2_RAM_SIZE) // RAIDOU-DEBUG: who asks for an impossible copy
++            std::fprintf(stderr, "[memcpy] bad size 0x%X dst=0x%08X src=0x%08X ra=0x%08X s0=0x%08X s1=0x%08X s2=0x%08X thread=%d\n", size,
++                         destAddr, srcAddr, getRegU32(ctx, 31), getRegU32(ctx, 16), getRegU32(ctx, 17), getRegU32(ctx, 18),
++                         runtime ? runtime->eeScheduler().currentThreadId() : -1);
+         size = sanitizeMemTransferSize(size, "memcpy");
+ 
+         uint32_t copied = 0u;
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
 index dc975ed..9bc9d9b 100644
 --- a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
@@ -8427,10 +8465,10 @@ index 9281d5f..dd1ce53 100644
      if (m_hasPreferredDisplaySource && ctx.frame.fbp == m_preferredDisplayDestFbp)
 diff --git a/ps2xRuntime/src/lib/gs/gs_gl_backend.cpp b/ps2xRuntime/src/lib/gs/gs_gl_backend.cpp
 new file mode 100644
-index 0000000..3f3e034
+index 0000000..88b5cc6
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_gl_backend.cpp
-@@ -0,0 +1,1419 @@
+@@ -0,0 +1,1431 @@
 +// RAIDOU: OpenGL 3.3 GS backend. See include/runtime/gs/gs_gl_backend.h and NOTES.md ("GPU renderer").
 +//
 +// Model: GS local memory (the 4 MB `vram`) stays authoritative for everything the CPU side touches. Draws this
@@ -9228,7 +9266,7 @@ index 0000000..3f3e034
 +        {
 +            gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t.width, t.height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
 +        }
-+        t.syncedGen = maxGen(t.pages());
++        t.syncedGen = std::max(maxGen(t.pages()), 1u); // 0 means 'never uploaded'
 +        t.gpuDirty = false;
 +    }
 +
@@ -9523,11 +9561,23 @@ index 0000000..3f3e034
 +            m_verts.insert(m_verts.end(), {a, b, c, b, d, c});
 +            return;
 +        }
++        // The CPU rasteriser counts pixel centres exactly on an edge as inside (barycentric epsilon); GL's fill rule
++        // drops them on bottom / right edges (row 24 under the letterbox bar, whose edge is at y = 24.5). Growing the
++        // triangle by 1/500 px away from its centre includes them; attributes are still interpolated across it.
 +        const GSVertex &last = batch.vertices[2];
++        const float cx = (batch.vertices[0].x + batch.vertices[1].x + batch.vertices[2].x) / 3.0f - ofx;
++        const float cy = (batch.vertices[0].y + batch.vertices[1].y + batch.vertices[2].y) / 3.0f - ofy;
 +        for (int i = 0; i < 3; ++i)
 +        {
 +            const GSVertex &v = batch.vertices[i];
-+            m_verts.push_back(makeVertex(v, v.x - ofx, v.y - ofy, state.prim.iip ? v : last));
++            float x = v.x - ofx, y = v.y - ofy;
++            const float dx = x - cx, dy = y - cy, len = std::sqrt(dx * dx + dy * dy);
++            if (len > 1.0e-6f)
++            {
++                x += dx / len * 0.002f;
++                y += dy / len * 0.002f;
++            }
++            m_verts.push_back(makeVertex(v, x, y, state.prim.iip ? v : last));
 +        }
 +    }
 +
