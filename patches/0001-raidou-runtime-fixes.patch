@@ -3208,7 +3208,7 @@ index 4b9242c..1cd7c5b 100644
      std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::ContinueToTarget)};
      std::atomic<bool> m_missingFunctionReported{false};
 diff --git a/ps2xRuntime/include/ps2_runtime_macros.h b/ps2xRuntime/include/ps2_runtime_macros.h
-index 0485d50..56f8534 100644
+index 0485d50..507432a 100644
 --- a/ps2xRuntime/include/ps2_runtime_macros.h
 +++ b/ps2xRuntime/include/ps2_runtime_macros.h
 @@ -13,6 +13,7 @@
@@ -3219,7 +3219,24 @@ index 0485d50..56f8534 100644
  
  static inline int32_t Ps2ExtractEpi32(__m128i v, int index)
  {
-@@ -715,8 +716,8 @@ inline __m128i ps2_psubsw(__m128i a, __m128i b)
+@@ -311,6 +312,16 @@ inline float ps2_frsqrt(float a, float b)
+     return ps2_fall_normal(a, b, r) ? r : ps2_frsqrt_slow(a, b);
+ }
+ 
++// CVT.W.S: the EE always truncates toward zero (ee-gcc emits it for every (int)float cast) and
++// saturates when |fs| >= 2^31. Rounding to nearest here moved collision cells, indices and the like.
++inline int32_t ps2_cvt_w_s(float a)
++{
++    const uint32_t bits = std::bit_cast<uint32_t>(a);
++    if ((bits & PS2_FLOAT_EXP_MASK) <= 0x4E800000u)
++        return static_cast<int32_t>(a);
++    return (bits & PS2_FLOAT_SIGN_MASK) ? INT32_MIN : INT32_MAX;
++}
++
+ enum class Ps2VecOp
+ {
+     Add,
+@@ -715,8 +726,8 @@ inline __m128i ps2_psubsw(__m128i a, __m128i b)
  #define PS2_PCEQB(a, b) _mm_cmpeq_epi8((__m128i)(a), (__m128i)(b))
  
  // Packed Absolute (PABS)
@@ -3230,7 +3247,7 @@ index 0485d50..56f8534 100644
  #define PS2_PABSB(a) _mm_abs_epi8((__m128i)(a))
  
  // Packed Pack (PPAC) - Packs larger elements into smaller ones
-@@ -766,16 +767,16 @@ inline __m128i ps2_ppacb(__m128i rs, __m128i rt)
+@@ -766,16 +777,16 @@ inline __m128i ps2_ppacb(__m128i rs, __m128i rt)
  #define PS2_PPACB(a, b) ps2_ppacb((__m128i)(a), (__m128i)(b))
  
  // Packed Interleave (PINT)
@@ -3252,7 +3269,16 @@ index 0485d50..56f8534 100644
  
  inline __m128i _mm_custom_sllv_epi32(__m128i a, __m128i count)
  {
-@@ -955,9 +956,9 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
+@@ -853,7 +864,7 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
+ #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
+ #define FPU_CVT_S_W(a) ((float)(int32_t)(a))
+ #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
+-#define FPU_CVT_W_S(a) ((int32_t)nearbyintf((float)(a)))
++#define FPU_CVT_W_S(a) ps2_cvt_w_s((float)(a))
+ #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
+ #define FPU_C_F_S(a, b) (0)
+ #define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
+@@ -955,9 +966,9 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
  }
  #define PS2_QFSRV(rs, rt, sa) ps2_qfsrv((__m128i)(rs), (__m128i)(rt), (uint32_t)(sa))
  #define PS2_PCPYLD(rs, rt) _mm_unpacklo_epi64(rt, rs)
@@ -3782,7 +3808,7 @@ index 67c8184..9d3c491 100644
      uint32_t microAddressMask() const;
      int32_t readBranchVi(uint8_t reg) const;
 diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
-index c5e31c4..f247e5c 100644
+index c5e31c4..dcfa9f4 100644
 --- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 @@ -3,6 +3,16 @@
@@ -3957,17 +3983,17 @@ index c5e31c4..f247e5c 100644
      return false;
  }
  
-@@ -654,8 +765,23 @@ void EeScheduler::sleepCurrent()
+@@ -654,10 +765,25 @@ void EeScheduler::sleepCurrent()
  int EeScheduler::wakeupThread(int id, bool interruptSafe)
  {
      assertExecutor();
 -    if (id == 0 || id == m_currentThreadId)
 +    if (id == 0)
-+    {
-+        return KE_ILLEGAL_THID;
-+    }
-+    if (id == m_currentThreadId)
      {
+         return KE_ILLEGAL_THID;
+     }
++    if (id == m_currentThreadId)
++    {
 +        // WakeupThread on yourself is illegal, but an interrupt handler (iWakeupThread) runs here as an invocation on
 +        // whichever thread it interrupted: waking that thread is legal and only counts a wake-up, which its next
 +        // SleepThread consumes. Rejecting it lost the wake-up (Raidou's render thread kicks VIF1 DMA itself, and the
@@ -3979,9 +4005,11 @@ index c5e31c4..f247e5c 100644
 +            publishSnapshot();
 +            return KE_OK;
 +        }
-         return KE_ILLEGAL_THID;
-     }
++        return KE_ILLEGAL_THID;
++    }
      GuestThread *target = thread(id);
+     if (!target)
+     {
 @@ -1207,6 +1333,7 @@ int EeScheduler::addIrqHandler(bool dmac,
                                    sp,
                                    true,
@@ -4074,10 +4102,18 @@ index c5e31c4..f247e5c 100644
                                EeEvent{EeEventType::VBlankStart, 0, 0});
              }
              processEvent(scheduled.event);
-@@ -1868,6 +2036,60 @@ void EeScheduler::processEvent(const EeEvent &event)
+@@ -1868,6 +2036,68 @@ void EeScheduler::processEvent(const EeEvent &event)
          break;
      case EeEventType::VBlankStart:
          ++m_vsyncTick;
++        {
++            // RAIDOU: the vblank clock HBLANK-counting EE timers follow (ps2_memory.cpp).
++            extern std::atomic<uint64_t> g_raidouVblankTick;
++            extern std::atomic<int64_t> g_raidouVblankHostNs;
++            g_raidouVblankHostNs.store(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
++                                       std::memory_order_release);
++            g_raidouVblankTick.store(m_vsyncTick, std::memory_order_release);
++        }
 +        {
 +            static uint64_t s_lastIdle = 0u; // RAIDOU-DEBUG: idle time of the vblank period that just ended
 +            const uint64_t idle = g_raidouIdleTotalNs.load();
@@ -4135,7 +4171,7 @@ index c5e31c4..f247e5c 100644
          m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
          if ((m_vsyncTick & 1u) != 0u)
          {
-@@ -2036,9 +2258,44 @@ void EeScheduler::waitForEvent()
+@@ -2036,9 +2266,44 @@ void EeScheduler::waitForEvent()
          }
      }
  
@@ -4180,7 +4216,7 @@ index c5e31c4..f247e5c 100644
      if (!signaled)
      {
          const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;
-@@ -2071,8 +2328,15 @@ void EeScheduler::updateNextDeadline()
+@@ -2071,8 +2336,15 @@ void EeScheduler::updateNextDeadline()
      if (m_deadlines.empty())
      {
          m_nextDeadlineCycle.store(0u, std::memory_order_release);
@@ -4196,7 +4232,7 @@ index c5e31c4..f247e5c 100644
      const auto it = std::min_element(m_deadlines.begin(), m_deadlines.end(),
                                       [](const ScheduledEvent &left, const ScheduledEvent &right)
                                       {
-@@ -2098,6 +2362,33 @@ bool EeScheduler::hasReadyAtOrAbovePriority(int priority) const
+@@ -2098,6 +2370,33 @@ bool EeScheduler::hasReadyAtOrAbovePriority(int priority) const
      return false;
  }
  
@@ -5549,6 +5585,98 @@ index d467c4b..64e01d6 100644
          size = sanitizeMemTransferSize(size, "memcpy");
  
          uint32_t copied = 0u;
+diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+index b50a4cf..192e5be 100644
+--- a/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
++++ b/ps2xRuntime/src/lib/Kernel/Stubs/Pad.cpp
+@@ -192,6 +192,78 @@ namespace ps2_stubs
+             }
+         }
+ 
++        // RAIDOU: PS2X_INPUT_SCRIPT=<file> presses buttons at fixed points of the game's own clock, the number of
++        // port-0 pad reads (the game reads once per logic frame), so a test route reaches the same game moments with
++        // the CPU and GPU renderers although they draw at different speeds. Lines: "<read> <button> <hold reads>",
++        // buttons X C Z V UP DOWN LEFT RIGHT START SELECT L1 R1 L2 R2, or LSU LSD LSL LSR (left stick full tilt).
++        // '#' starts a comment. Every 600 reads "[input-script] read N" is logged.
++        struct ScriptPress
++        {
++            uint64_t start;
++            uint64_t end;
++            uint16_t button; // 0 = stick
++            int stickX, stickY;
++        };
++        void applyInputScript(PadInputState &state, int port)
++        {
++            static std::vector<ScriptPress> s_presses;
++            static bool s_loaded = false;
++            static uint64_t s_reads = 0u;
++            if (!s_loaded)
++            {
++                s_loaded = true;
++                if (const char *path = std::getenv("PS2X_INPUT_SCRIPT"))
++                {
++                    if (std::FILE *f = std::fopen(path, "r"))
++                    {
++                        char line[256];
++                        while (std::fgets(line, sizeof(line), f))
++                        {
++                            unsigned long long at = 0, hold = 0;
++                            char name[32] = {};
++                            if (line[0] == '#' || std::sscanf(line, "%llu %31s %llu", &at, name, &hold) != 3)
++                                continue;
++                            static const struct
++                            {
++                                const char *name;
++                                uint16_t button;
++                                int sx, sy;
++                            } kNames[] = {{"X", kPadBtnCross, 0, 0},     {"C", kPadBtnCircle, 0, 0},  {"Z", kPadBtnSquare, 0, 0},
++                                          {"V", kPadBtnTriangle, 0, 0},  {"UP", kPadBtnUp, 0, 0},     {"DOWN", kPadBtnDown, 0, 0},
++                                          {"LEFT", kPadBtnLeft, 0, 0},   {"RIGHT", kPadBtnRight, 0, 0}, {"START", kPadBtnStart, 0, 0},
++                                          {"SELECT", kPadBtnSelect, 0, 0}, {"L1", kPadBtnL1, 0, 0},  {"R1", kPadBtnR1, 0, 0},
++                                          {"L2", kPadBtnL2, 0, 0},      {"R2", kPadBtnR2, 0, 0},      {"LSU", 0, 0, -1},
++                                          {"LSD", 0, 0, 1},             {"LSL", 0, -1, 0},           {"LSR", 0, 1, 0}};
++                            for (const auto &n : kNames)
++                                if (std::strcmp(n.name, name) == 0)
++                                    s_presses.push_back({at, at + std::max<unsigned long long>(hold, 1ull), n.button, n.sx, n.sy});
++                        }
++                        std::fclose(f);
++                        std::fprintf(stderr, "[input-script] %zu presses from %s\n", s_presses.size(), path);
++                    }
++                }
++            }
++            const uint64_t read = s_reads++; // all ports, like the [raidou-pad] log's count; input goes to port 0
++            if (port != 0)
++                return;
++            if ((read % 600u) == 0u && !s_presses.empty())
++                std::fprintf(stderr, "[input-script] read %llu\n", static_cast<unsigned long long>(read));
++            for (const ScriptPress &p : s_presses)
++            {
++                if (read < p.start || read >= p.end)
++                    continue;
++                if (p.button != 0u)
++                    setButton(state, p.button, true);
++                else
++                {
++                    if (p.stickX != 0)
++                        state.lx = axisToByte(static_cast<float>(p.stickX));
++                    if (p.stickY != 0)
++                        state.ly = axisToByte(static_cast<float>(p.stickY));
++                }
++            }
++        }
++
+         void resetPadStateLocked()
+         {
+             for (PadPortState &portState : g_padPorts)
+@@ -315,6 +387,8 @@ namespace ps2_stubs
+                 }
+             }
+ 
++            applyInputScript(state, port); // RAIDOU: PS2X_INPUT_SCRIPT test input, clocked by the game's pad reads
++
+             fillPadStatus(outData, state, portState);
+ 
+             {
 diff --git a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp b/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
 index dc975ed..9bc9d9b 100644
 --- a/ps2xRuntime/src/lib/Kernel/Stubs/SIF.cpp
@@ -9995,7 +10123,7 @@ index 89d8576..73a571c 100644
      void log(ps2x::iop::LogLevel level, std::string_view message) override;
  
 diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
-index 37b6a4d..fecfaa8 100644
+index 37b6a4d..ac2380f 100644
 --- a/ps2xRuntime/src/lib/ps2_memory.cpp
 +++ b/ps2xRuntime/src/lib/ps2_memory.cpp
 @@ -2,6 +2,8 @@
@@ -10007,7 +10135,20 @@ index 37b6a4d..fecfaa8 100644
  #include <atomic>
  #include <cstring>
  #include <limits>
-@@ -99,14 +101,57 @@ namespace
+@@ -9,6 +11,12 @@
+ #include <algorithm>
+ #include <string>
+ #include <vector>
++#include <cmath>
++#include <cstdlib>
++
++// RAIDOU: vblank count and its host time, published by EeScheduler at each VBlankStart (HBLANK-clocked timers).
++std::atomic<uint64_t> g_raidouVblankTick{0};
++std::atomic<int64_t> g_raidouVblankHostNs{0};
+ 
+ namespace
+ {
+@@ -99,14 +107,57 @@ namespace
  
      constexpr uint32_t kGsCsrRegOffset = 0x1000u;
  
@@ -10065,7 +10206,7 @@ index 37b6a4d..fecfaa8 100644
          constexpr uint32_t kW1cMask = 0x3u;
          uint64_t expected = csr.load();
          uint64_t desired;
-@@ -131,6 +176,8 @@ namespace
+@@ -131,6 +182,8 @@ namespace
      // write-one-to-clear against the current value).
      inline void writeCsrFull(std::atomic<uint64_t> &csr, uint64_t value)
      {
@@ -10074,7 +10215,56 @@ index 37b6a4d..fecfaa8 100644
          constexpr uint64_t kW1cMask = 0x3ull;
          uint64_t expected = csr.load();
          uint64_t desired;
-@@ -242,6 +289,7 @@ PS2Memory::PS2Memory()
+@@ -168,6 +221,48 @@ namespace
+         15734ull,
+     };
+ 
++    // RAIDOU: EE timers clocked by HBLANK (mode CLKS = 3) follow the vblank clock as on the hardware: 262.5 lines per
++    // field, advancing smoothly through the field in real time (capped just below one field). Counting them from EE
++    // cycles made them jump when host pacing caught the EE clock up to real time mid-frame. Raidou reads timer 0
++    // (HBLANK, mode 0x83) about six times a frame (its frame-time meter). This was a suspect for the player walking
++    // through the battle arena's walls, but that was CVT.W.S rounding (see ps2_cvt_w_s). PS2X_HBLANK_TIMER=0 = old.
++    struct HblankShadow
++    {
++        bool valid = false;
++        bool counting = false;
++        double base = 0.0;
++        uint32_t value = 0u;
++    };
++    HblankShadow g_hblankShadow[4];
++    bool hblankTimerEnabled()
++    {
++        static const bool enabled = []
++        {
++            const char *s = std::getenv("PS2X_HBLANK_TIMER");
++            return !(s && s[0] == '0');
++        }();
++        return enabled;
++    }
++    bool isHblankClock(uint32_t mode) { return (mode & 3u) == 3u; }
++    double hblankClockNow()
++    {
++        const uint64_t tick = g_raidouVblankTick.load(std::memory_order_acquire);
++        const int64_t start = g_raidouVblankHostNs.load(std::memory_order_acquire);
++        double frac = 0.0;
++        if (start != 0)
++        {
++            const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++            frac = std::clamp(static_cast<double>(now - start) / 16683333.0, 0.0, 0.999);
++        }
++        return (static_cast<double>(tick) + frac) * 262.5;
++    }
++    uint32_t hblankShadowValue(const HblankShadow &s)
++    {
++        if (!s.counting)
++            return s.value & 0xFFFFu;
++        return (s.value + static_cast<uint32_t>(std::max(0.0, std::floor(hblankClockNow() - s.base)))) & 0xFFFFu;
++    }
++
+     inline bool decodeEeTimerRegister(uint32_t address, size_t &timerIndex, uint32_t &offset)
+     {
+         for (size_t index = 0; index < kEeTimerBases.size(); ++index)
+@@ -242,6 +337,7 @@ PS2Memory::PS2Memory()
      : m_rdram(nullptr), m_scratchpad(nullptr), iop_ram(nullptr), m_seenGifCopy(false), m_gsVRAM(nullptr)
  {
      ps2SetScratchpadHostPtr(nullptr);
@@ -10082,7 +10272,7 @@ index 37b6a4d..fecfaa8 100644
  }
  
  PS2Memory::~PS2Memory()
-@@ -529,7 +577,15 @@ bool PS2Memory::isScratchpad(uint32_t address) const
+@@ -529,7 +625,15 @@ bool PS2Memory::isScratchpad(uint32_t address) const
  
  uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit)
  {
@@ -10099,7 +10289,7 @@ index 37b6a4d..fecfaa8 100644
  }
  
  const uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit) const
-@@ -746,8 +802,10 @@ uint32_t PS2Memory::read32(uint32_t address)
+@@ -746,8 +850,10 @@ uint32_t PS2Memory::read32(uint32_t address)
      {
          uint32_t off = address & 7;
          const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
@@ -10110,7 +10300,7 @@ index 37b6a4d..fecfaa8 100644
              uint64_t val = gs_regs.csr.load();
              return (uint32_t)(val >> (off * 8));
          }
-@@ -793,8 +851,10 @@ uint64_t PS2Memory::read64(uint32_t address)
+@@ -793,8 +899,10 @@ uint64_t PS2Memory::read64(uint32_t address)
      if (isGsPrivReg(address))
      {
          const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
@@ -10121,7 +10311,7 @@ index 37b6a4d..fecfaa8 100644
              return gs_regs.csr.load();
          }
          uint64_t *reg = gsRegPtr(gs_regs, address);
-@@ -821,6 +881,8 @@ uint64_t PS2Memory::read64(uint32_t address)
+@@ -821,6 +929,8 @@ uint64_t PS2Memory::read64(uint32_t address)
  
      // 64-bit IO read: compose from the two adjacent 32-bit IO register slots
      // to avoid any side-effects from read32 handlers.
@@ -10130,7 +10320,7 @@ index 37b6a4d..fecfaa8 100644
      if (isIoRegister(address))
      {
          uint32_t lo = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
-@@ -845,6 +907,12 @@ __m128i PS2Memory::read128(uint32_t address)
+@@ -845,6 +955,12 @@ __m128i PS2Memory::read128(uint32_t address)
          inRange(physAddr, sizeof(__m128i), PS2_SCRATCHPAD_SIZE, "read128 scratchpad", address);
          return _mm_loadu_si128(reinterpret_cast<__m128i *>(&m_scratchpad[physAddr]));
      }
@@ -10143,7 +10333,7 @@ index 37b6a4d..fecfaa8 100644
      if (physAddr < PS2_RAM_SIZE)
      {
          inRange(physAddr, sizeof(__m128i), PS2_RAM_SIZE, "read128 rdram", address);
-@@ -963,6 +1031,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
+@@ -963,6 +1079,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
          }
          else if (uint64_t *reg = gsRegPtr(gs_regs, address))
          {
@@ -10151,7 +10341,7 @@ index 37b6a4d..fecfaa8 100644
              uint64_t mask = 0xFFFFFFFFULL << (off * 8);
              uint64_t newVal = (*reg & ~mask) | ((uint64_t)value << (off * 8));
              *reg = newVal;
-@@ -1022,6 +1091,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
+@@ -1022,6 +1139,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
          }
          else if (uint64_t *reg = gsRegPtr(gs_regs, address))
          {
@@ -10159,7 +10349,7 @@ index 37b6a4d..fecfaa8 100644
              *reg = value;
          }
          return;
-@@ -1077,6 +1147,13 @@ void PS2Memory::write128(uint32_t address, __m128i value)
+@@ -1077,6 +1195,13 @@ void PS2Memory::write128(uint32_t address, __m128i value)
          processVIF0Data(fifoData, sizeof(fifoData));
          return;
      }
@@ -10173,7 +10363,36 @@ index 37b6a4d..fecfaa8 100644
      if (!scratch && physAddr == 0x10005000u) // VIF1_FIFO
      {
          alignas(16) uint8_t fifoData[16];
-@@ -1172,6 +1249,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1134,11 +1259,28 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+         case kEeTimerCountOffset:
+             timer.count = value & 0xFFFFu;
+             timer.clockRemainder = 0u;
++            {
++                HblankShadow &shadow = g_hblankShadow[timerIndex];
++                shadow.valid = true;
++                shadow.counting = isHblankClock(timer.mode) && (timer.mode & kEeTimerModeCue) != 0u;
++                shadow.base = hblankClockNow();
++                shadow.value = value & 0xFFFFu;
++            }
+             break;
+         case kEeTimerModeOffset:
+         {
+             const uint32_t previousMode = timer.mode;
+             const uint32_t status = (previousMode & kEeTimerModeStatusMask) & ~(value & kEeTimerModeStatusMask);
++            {
++                // Re-base the HBLANK shadow at its current value when the clock source or counting changes.
++                HblankShadow &shadow = g_hblankShadow[timerIndex];
++                const uint32_t current = shadow.valid ? hblankShadowValue(shadow) : (timer.count & 0xFFFFu);
++                const uint32_t newMode = (value & kEeTimerModeConfigMask) | status;
++                shadow.valid = true;
++                shadow.counting = isHblankClock(newMode) && (newMode & kEeTimerModeCue) != 0u;
++                shadow.base = hblankClockNow();
++                shadow.value = current;
++            }
+             timer.mode = (value & kEeTimerModeConfigMask) | status;
+             if (((previousMode ^ timer.mode) & (kEeTimerModeClksMask | kEeTimerModeCue)) != 0u)
+             {
+@@ -1172,6 +1314,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
          }
          else if (uint64_t *reg = gsRegPtr(gs_regs, address))
          {
@@ -10181,7 +10400,7 @@ index 37b6a4d..fecfaa8 100644
              const uint64_t mask = 0xFFFFFFFFull << (off * 8u);
              *reg = (*reg & ~mask) | (static_cast<uint64_t>(value) << (off * 8u));
          }
-@@ -1179,22 +1257,15 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1179,22 +1322,15 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
          return true;
      }
  
@@ -10212,7 +10431,7 @@ index 37b6a4d..fecfaa8 100644
          return true;
      }
  
-@@ -1311,6 +1382,23 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1311,6 +1447,23 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                  return true;
              }
  
@@ -10236,7 +10455,7 @@ index 37b6a4d..fecfaa8 100644
              if ((channelBase == 0x1000A000u || channelBase == 0x10009000u || channelBase == 0x10008000u) && (m_gsVRAM || channelBase == 0x10008000u))
              {
                  auto enqueueTransfer = [&](uint32_t srcAddr, uint32_t qwCount)
-@@ -1344,7 +1432,11 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1344,7 +1497,11 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                      uint32_t asr1 = m_ioRegisters[channelBase + 0x50];
                      uint32_t asp = (chcr >> 4) & 0x3u;
                      const bool tieEnabled = (chcr & (1u << 7)) != 0u;
@@ -10249,7 +10468,7 @@ index 37b6a4d..fecfaa8 100644
                      std::vector<uint8_t> chainBuf;
  
                      auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
-@@ -1521,6 +1613,16 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+@@ -1521,6 +1678,16 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                              break;
                      }
  
@@ -10266,7 +10485,43 @@ index 37b6a4d..fecfaa8 100644
                      m_ioRegisters[channelBase + 0x30] = tagAddr;
                      m_ioRegisters[channelBase + 0x40] = asr0;
                      m_ioRegisters[channelBase + 0x50] = asr1;
-@@ -2306,6 +2408,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2285,6 +2452,35 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
+     {
+         const EeTimer &timer = m_eeTimers[timerIndex];
++        {
++            // RAIDOU-DEBUG: how often the game reads each EE timer's count (frame-time measurement?), per 5 s.
++            static uint64_t s_reads[4] = {}, s_lastPrint = 0;
++            static auto s_since = std::chrono::steady_clock::now();
++            if (timerOffset == kEeTimerCountOffset)
++                ++s_reads[timerIndex];
++            const auto now = std::chrono::steady_clock::now();
++            if (now - s_since > std::chrono::seconds(5))
++            {
++                s_since = now;
++                std::fprintf(stderr, "[ee-timer-read] count reads / 5 s: T0 %llu (mode %X) T1 %llu (mode %X) T2 %llu (mode %X) T3 %llu (mode %X)\n",
++                             (unsigned long long)s_reads[0], m_eeTimers[0].mode, (unsigned long long)s_reads[1], m_eeTimers[1].mode,
++                             (unsigned long long)s_reads[2], m_eeTimers[2].mode, (unsigned long long)s_reads[3], m_eeTimers[3].mode);
++                s_reads[0] = s_reads[1] = s_reads[2] = s_reads[3] = 0;
++                (void)s_lastPrint;
++            }
++        }
++        if (timerOffset == kEeTimerCountOffset && hblankTimerEnabled() && isHblankClock(timer.mode))
++        {
++            HblankShadow &shadow = g_hblankShadow[timerIndex];
++            if (!shadow.valid)
++            {
++                shadow.valid = true;
++                shadow.counting = (timer.mode & kEeTimerModeCue) != 0u;
++                shadow.base = hblankClockNow();
++                shadow.value = timer.count & 0xFFFFu;
++            }
++            return hblankShadowValue(shadow);
++        }
+         switch (timerOffset)
+         {
+         case kEeTimerCountOffset:
+@@ -2306,6 +2502,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
          // path above; kept correct for direct callers.
          const uint32_t off = address & 7u;
          const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
@@ -10274,7 +10529,7 @@ index 37b6a4d..fecfaa8 100644
          if (regOff == kGsCsrRegOffset)
          {
              return static_cast<uint32_t>((gs_regs.csr.load() >> (off * 8u)) & 0xFFFFFFFFull);
-@@ -2317,26 +2420,25 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2317,26 +2514,25 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
          return 0u;
      }
  

@@ -408,6 +408,29 @@ which looks like a VIF parse desync.
     takes over at a slice end (`PS2X_TIME_SLICE_RR=1` = old). Run 221 (gl) got through the encounter and battle;
     CPU run 222 unchanged (60 new frames/s, battle). Only one gl run since, so not proven.
 
+- **Walking through the battle arena walls (fixed 2026-11-28):**
+  - In the tutorial battle Raidou walked through the hall's walls, out of the arena (user report). The test route
+    that taps Up + attack through the battle went out 5/5 times (runs 210, 217, 222, 232, 233). Not frame pacing:
+    `PS2X_HOST_PACED=0` (run 233) went out too, and so did run 232 with the T0 shadow below.
+  - Cause: the recompiler translated FPU `CVT.W.S` as round-to-nearest (`nearbyintf`). The EE always truncates
+    toward zero and saturates at +-2^31; ee-gcc emits `cvt.w.s` for every `(int)float` cast (1,279 places in this
+    game), so cell indices and the like were off by one about half the time, negative values included. Now
+    `ps2_cvt_w_s()` in ps2_runtime_macros.h. The header is in every recompiled file: the whole game rebuilds
+    (~17 min at -j 12). Runs 234 (CPU) and 235 (gl), same route, encounter at the same pad read as run 232:
+    Raidou stays inside, pressed against the wall with the zombies on him (and they can reach him now).
+  - Test tools: `PS2X_INPUT_SCRIPT=<absolute path>` replays pad input clocked by scePadRead calls (all ports
+    counted, applied to port 0): lines `<read> <button> <hold reads>`, buttons X C Z V UP DOWN LEFT RIGHT START
+    SELECT L1 R1 L2 R2 LSU LSD LSL LSR. `tools/pad_log_to_script.py logs/runN_err.txt > run/x.txt` turns a run's
+    `[raidou-pad]` log into a script (run/route_cpu222.txt: new game to the end of the tutorial battle). Runs
+    aren't fully deterministic: the encounter comes anywhere from read ~42,600 to ~56,500.
+  - Also in: EE timers in HBLANK mode (T0, mode 0x83, the game's frame-time meter) read from a shadow that
+    follows the vblank clock smoothly (`PS2X_HBLANK_TIMER=0` = old), `[ee-timer-read]` counts, a memcpy bad-size
+    log with the caller.
+  - **Still open (gl only):** run 235 died in the battle, then a null indirect call at 0x21CDF4 (caller 0x21CDB8,
+    same object code as the encounter crash's 0x21CFD8) left it on the results screen. CPU run 234 died at the
+    same point and restarted the tutorial correctly. The game does no GS -> EE read-backs (no StoreImage, no
+    local -> host transfers), so it's timing: next, the guard + write-watch on the object record.
+
 - **Toward playable (2026-11-25):**
   - **Name entry flickered** between the menu and its light-ray background. The host window thread latched the
     displayed frame whenever it saw a new vblank, at an arbitrary point in the EE's next frame; with the GS thread a
