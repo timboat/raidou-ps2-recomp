@@ -22,6 +22,8 @@ if not errorlevel 1 (
 )
 set "PS2X_MC_ROOT=%~dp0saves\mc0"
 set "PS2X_AUDIO_MUTE="
+rem GPU (OpenGL 3.3) GS renderer; falls back to the CPU renderer if OpenGL is missing. set PS2X_GS=cpu before running to use the CPU one.
+if not defined PS2X_GS set "PS2X_GS=gl"
 if not exist "%~dp0run" mkdir "%~dp0run"
 if not exist "%~dp0logs" mkdir "%~dp0logs"
 echo Controls (keyboard; a game pad works too):
