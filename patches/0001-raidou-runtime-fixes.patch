@@ -4662,10 +4662,10 @@ index 4c3f641..b7c0cc7 100644
  #endif
 diff --git a/ps2xRuntime/include/runtime/gs/gs_gl_backend.h b/ps2xRuntime/include/runtime/gs/gs_gl_backend.h
 new file mode 100644
-index 0000000..4e8caac
+index 0000000..ac37698
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/gs/gs_gl_backend.h
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,123 @@
 +#pragma once
 +// RAIDOU: OpenGL 3.3 GS backend (src/lib/gs/gs_gl_backend.cpp). It keeps a GSCpuBackend as the owner of GS local
 +// memory (uploads, transfers, CLUT loads) and as the fallback rasteriser for anything it does not draw itself;
@@ -4677,6 +4677,7 @@ index 0000000..4e8caac
 +
 +#include "runtime/gs/gs_backend.h"
 +
++#include <cstdint>
 +#include <memory>
 +
 +struct GLFWwindow;
@@ -4687,6 +4688,107 @@ index 0000000..4e8caac
 +
 +// The backend renders with `context`, made current on the first non-main thread that draws (the GS worker).
 +std::unique_ptr<GSRasterBackend> gsCreateGlBackend(GLFWwindow *context, bool compareMode);
++
++// ---------------------------------------------------------------------------------------------------------------
++// RAIDOU: GPU presenter (PS2X_PRESENT=gl, the default with PS2X_GS=gl). At each present latch (the vblank-ordered
++// queue entry on the GS worker) the GL backend composes the displayed picture on the GPU from its render targets
++// (PMODE circuits / merge, DISPFB, DISPLAY, field mode, BGCOLOR: the same rules as GSCpuBackend's CRTC) into a ring
++// of presentation textures, each with a fence, a sequence number and the latch's times. Frames it cannot compose
++// there (no GL target, local memory newer than the target, other formats...) take today's CPU composition and are
++// uploaded into the ring entry instead. The window thread draws the newest completed entry (never an older one);
++// the textures are shared between the GS context and raylib's. Ring textures are 640x512 RGBA8 with the picture in
++// the top-left corner (rows top-down) and transparent black around it, like the CPU path's frame texture.
++// RAIDOU: neither side ever waits for the other: no GL call under the ring's lock, no glWaitSync; when every free
++// slot is still being read by the window's GPU the latch is simply not shown (the window repeats its entry).
++// ---------------------------------------------------------------------------------------------------------------
++
++// RAIDOU: the one place that decides a presented picture's display aspect (picture width / height on screen) for
++// the compositor and the window: 4:3 (PS2X_ASPECT=raw: square pixels). A later 16:9 mode decides it per frame here.
++float gsPresentDisplayAspect(uint32_t width, uint32_t height);
++
++struct GsPresentPicture
++{
++    unsigned int texture = 0u;        // GL texture name (valid in the window's context)
++    int texWidth = 0, texHeight = 0;  // texture size
++    uint32_t width = 0u, height = 0u; // the picture, in the texture's top-left corner
++    float aspect = 4.0f / 3.0f;       // display aspect (gsPresentDisplayAspect)
++};
++
++struct GsPresentEntry
++{
++    GsPresentPicture picture;
++    uint64_t seq = 0u;         // 1, 2, 3... one per latch, in vblank order (0 = none)
++    uint64_t vsyncTick = 0u;   // guest vblank the frame was latched at
++    int64_t vblankHostNs = 0;  // steady_clock ns when the EE processed that vblank (the latch)
++    int64_t vblankIdealNs = 0; // that vblank's ideal host deadline (steady_clock ns), 0 = unknown
++    int64_t latchDoneNs = 0;   // steady_clock ns when the GS worker had submitted the picture
++    uint32_t displayFbp = 0u;
++    bool gpuComposed = false;  // false: CPU composition uploaded (fallback frame) or no display (black)
++};
++
++enum class GsPresenterStatus : int
++{
++    Off = 0,     // not configured (PS2X_PRESENT=cpu, CPU GS, ...)
++    Waiting = 1, // configured, nothing in the ring yet (early boot: the CPU path still shows frames)
++    Active = 2,  // the ring has entries; the CPU latch slot stays empty from now on
++    Failed = 3,  // GL presentation unavailable: today's CPU path is used
++};
++
++// Main thread, after gsCreateGlBackend (not compare mode) and before the game starts. Loads the window context's
++// sync functions; false = GL presentation is unavailable. `nearestFilter`: PS2X_FILTER=nearest. `boundRenderAhead`
++// (RAIDOU: PS2X_PRESENT_RENDERAHEAD, default on): gsGlPresenterWaitFrame keeps the driver at about one queued frame.
++bool gsGlPresenterConfigure(bool nearestFilter, bool boundRenderAhead);
++GsPresenterStatus gsGlPresenterStatus();
++
++// RAIDOU: main thread, at the start of a refresh (before gsGlPresenterAcquire): waits (at most 50 ms, this thread
++// only) until the GPU has finished the previous refresh, so the driver queues no more than about one frame. false =
++// nothing to wait for (bound off, ring not active, first refresh).
++bool gsGlPresenterWaitFrame();
++
++// Main (window) thread, once per refresh: the newest entry whose GPU work has completed, never older than the one
++// returned before (the same one again when nothing newer is ready). `older` (optional) gets the latest completed
++// entry before it (seq 0 if none). Both stay untouched by the GS worker until the next call. false = ring empty.
++// RAIDOU: makes no GL call while holding the ring's lock (the GS worker takes it at every latch). Also the ring's
++// watchdog: no newly completed entry for ~2 s of latches while the window keeps calling -> Failed (CPU presenter).
++bool gsGlPresenterAcquire(GsPresentEntry &newest, GsPresentEntry *older);
++// Main thread, after EndDrawing (the swap): fences the window's reads of the entries the last acquire returned, so
++// the GS worker reuses those textures only after the window's GPU work on them is done.
++void gsGlPresenterAfterSwap();
++
++struct GsPresenterStats // GS-side counters since the previous call
++{
++    uint64_t gpuComposed = 0u;  // pictures composed on the GPU
++    uint64_t cpuFallback = 0u;  // CPU-composed pictures uploaded into the ring
++    uint64_t black = 0u;        // no display circuit set up (black, as the CPU path shows)
++    uint64_t ringFull = 0u;     // RAIDOU: latches not shown: every free slot was still being read by the window's GPU
++    uint64_t aliasResyncs = 0u; // RAIDOU: colour targets read back at a latch because they alias another target
++    uint64_t latches = 0u;
++    double latchAvgMs = 0.0, latchMaxMs = 0.0; // EE vblank -> picture submitted on the GS worker
++    char fallbackReasons[192] = {}; // " name=count..." or empty
++};
++void gsGlPresenterTakeStats(GsPresenterStats &out);
++
++// Interface for a later stage (no behaviour now): an interpolator supplies a picture for a time between two ring
++// entries. The window thread calls it with the two latest completed entries and t in [0, 1] (0 = `older`,
++// 1 = `newer`); returning false (or no interpolator) shows `newer`. Set it from the main thread.
++// RAIDOU: GPU lifetime of the picture: its texture must be created in a context of the window's share group (the
++// window's or the GS worker's), and the window's draw of it may still be pending on the GPU after the call returns.
++// `afterSwap` (optional) is called on the main thread after every swap while registered, with a sync object
++// (GLsync) placed in the window's context right after that swap; the callback owns it (glDeleteSync it once done).
++// nullptr = no fence could be made; the window then ran glFinish, so that swap's GPU work is already done.
++// An interpolator must not rewrite a picture texture it returned until the fence of the swap that showed it has
++// signalled.
++using GsPresentInterpolateFn = bool (*)(const GsPresentEntry &older, const GsPresentEntry &newer, double t, GsPresentPicture &out,
++                                        void *user);
++using GsPresentAfterSwapFn = void (*)(void *readDoneSync, void *user);
++void gsGlPresenterSetInterpolator(GsPresentInterpolateFn fn, GsPresentAfterSwapFn afterSwap, void *user);
++GsPresentInterpolateFn gsGlPresenterInterpolator(void **user);
++
++// GS frontend, GS worker thread: the times of the latch being presented (set around GSRasterBackend::Present), and
++// whether that Present put its picture into the ring (then the returned PresentationFrame carries no pixels, only
++// the size / frame buffer numbers).
++void gsGlPresentSetLatchTimes(int64_t vblankHostNs, int64_t vblankIdealNs);
++bool gsGlPresentTookFrame();
 diff --git a/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h b/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h
 index c784ff7..a245d14 100644
 --- a/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h
@@ -5062,10 +5164,10 @@ index 67c8184..9d3c491 100644
      uint32_t microAddressMask() const;
      int32_t readBranchVi(uint8_t reg) const;
 diff --git a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
-index c5e31c4..54eb5e4 100644
+index c5e31c4..34bfe11 100644
 --- a/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
 +++ b/ps2xRuntime/src/lib/Kernel/EeScheduler.cpp
-@@ -2,12 +2,45 @@
+@@ -2,12 +2,48 @@
  
  #include "ps2_log.h"
  #include "ps2_runtime_macros.h"
@@ -5086,6 +5188,9 @@ index c5e31c4..54eb5e4 100644
 +std::atomic<long long> g_raidouProfTicks[8] = {};
 +// RAIDOU-DEBUG: nonzero while the EE thread sits in an idle wait (RaidouSampler.cpp: share of samples in a wait).
 +std::atomic<uint32_t> g_raidouEeWaiting{0};
++// RAIDOU: the ideal host deadline (steady_clock ns) of the VBlankStart being processed, stored just before it is
++// processed; GS::asyncVsync puts it in the present latch for the GPU presenter's timestamps. Host timing only.
++std::atomic<int64_t> g_raidouVblankIdealNs{0};
 +#include <cstdio>
  #include <algorithm>
  #include <cassert>
@@ -5112,7 +5217,7 @@ index c5e31c4..54eb5e4 100644
  
  namespace
  {
-@@ -54,6 +87,55 @@ namespace
+@@ -54,6 +90,55 @@ namespace
      constexpr uint64_t kVBlankDurationCycles = microsecondsToEeCycles(500u);
      constexpr uint64_t kAlarmTickCycles = microsecondsToEeCycles(kAlarmTickMicroseconds);
  
@@ -5168,7 +5273,7 @@ index c5e31c4..54eb5e4 100644
      template <typename Map>
      int allocatePositiveId(int &nextId, const Map &objects)
      {
-@@ -75,16 +157,56 @@ namespace
+@@ -75,16 +160,56 @@ namespace
  EeScheduler::EeScheduler(PS2Runtime &runtime)
      : m_runtime(runtime)
  {
@@ -5225,7 +5330,7 @@ index c5e31c4..54eb5e4 100644
      m_rdram = rdram;
      m_readyQueues = {};
      m_threads.clear();
-@@ -125,6 +247,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
+@@ -125,6 +250,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
      m_eventSequence = 0;
      m_invocationSequence = 0;
      m_vsyncTick = 0;
@@ -5233,7 +5338,7 @@ index c5e31c4..54eb5e4 100644
      m_vsyncFlagAddress = 0;
      m_vsyncTickAddress = 0;
      m_gsVSyncCallback = 0;
-@@ -149,16 +272,48 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
+@@ -149,16 +275,48 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
      scheduleEvent(m_eeCycle + kVBlankPeriodCycles,
                    std::chrono::steady_clock::now() + kVBlankPeriod,
                    EeEvent{EeEventType::VBlankStart, 0, 0});
@@ -5283,7 +5388,7 @@ index c5e31c4..54eb5e4 100644
          processPendingEvents();
          if (m_stopRequested.load(std::memory_order_acquire))
          {
-@@ -208,6 +363,7 @@ void EeScheduler::run()
+@@ -208,6 +366,7 @@ void EeScheduler::run()
              }
              catch (const EeDispatcherTransfer &)
              {
@@ -5291,7 +5396,7 @@ index c5e31c4..54eb5e4 100644
              }
              if (m_currentThreadId == 0)
              {
-@@ -224,6 +380,8 @@ void EeScheduler::run()
+@@ -224,6 +383,8 @@ void EeScheduler::run()
          else
          {
              --m_debugPublishCountdown;
@@ -5300,7 +5405,7 @@ index c5e31c4..54eb5e4 100644
          }
  
          publishDebugContext(context);
-@@ -242,6 +400,7 @@ void EeScheduler::run()
+@@ -242,6 +403,7 @@ void EeScheduler::run()
                      }
                      catch (const EeDispatcherTransfer &)
                      {
@@ -5308,7 +5413,7 @@ index c5e31c4..54eb5e4 100644
                      }
                  }
                  continue;
-@@ -254,7 +413,11 @@ void EeScheduler::run()
+@@ -254,7 +416,11 @@ void EeScheduler::run()
              continue;
          }
  
@@ -5321,7 +5426,7 @@ index c5e31c4..54eb5e4 100644
          {
              GuestInvocation invocation = std::move(m_pendingInvocations.front());
              m_pendingInvocations.pop_front();
-@@ -286,22 +449,58 @@ void EeScheduler::run()
+@@ -286,22 +452,58 @@ void EeScheduler::run()
              continue;
          }
          PS2Runtime::RecompiledFunction function = m_runtime.lookupFunction(context.pc);
@@ -5380,7 +5485,7 @@ index c5e31c4..54eb5e4 100644
              m_guestExecuting.store(false, std::memory_order_release);
              m_insideInterrupt = false;
          }
-@@ -309,12 +508,16 @@ void EeScheduler::run()
+@@ -309,12 +511,16 @@ void EeScheduler::run()
          {
              m_guestExecuting.store(false, std::memory_order_release);
              m_running.store(false, std::memory_order_release);
@@ -5399,7 +5504,7 @@ index c5e31c4..54eb5e4 100644
          {
              GuestThread *preempted = currentThread();
              assert(preempted != nullptr);
-@@ -328,7 +531,13 @@ void EeScheduler::run()
+@@ -328,7 +534,13 @@ void EeScheduler::run()
      m_guestExecuting.store(false, std::memory_order_release);
      m_running.store(false, std::memory_order_release);
      copyMainContextToRuntime();
@@ -5414,7 +5519,7 @@ index c5e31c4..54eb5e4 100644
  }
  
  void EeScheduler::requestStop()
-@@ -336,6 +545,10 @@ void EeScheduler::requestStop()
+@@ -336,6 +548,10 @@ void EeScheduler::requestStop()
      m_stopRequested.store(true, std::memory_order_release);
      m_checkpointPending.store(true, std::memory_order_release);
      m_eventCv.notify_all();
@@ -5425,7 +5530,7 @@ index c5e31c4..54eb5e4 100644
  }
  
  void EeScheduler::postEvent(EeEvent event)
-@@ -352,14 +565,85 @@ void EeScheduler::postEvent(EeEvent event)
+@@ -352,14 +568,85 @@ void EeScheduler::postEvent(EeEvent event)
          m_checkpointPending.store(true, std::memory_order_release);
      }
      m_eventCv.notify_one();
@@ -5513,7 +5618,7 @@ index c5e31c4..54eb5e4 100644
      {
          return true;
      }
-@@ -371,20 +655,57 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
+@@ -371,20 +658,57 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
          return true;
      }
  
@@ -5573,7 +5678,7 @@ index c5e31c4..54eb5e4 100644
      return false;
  }
  
-@@ -526,6 +847,7 @@ int EeScheduler::startThread(int id, uint32_t arg, const R5900Context &caller, b
+@@ -526,6 +850,7 @@ int EeScheduler::startThread(int id, uint32_t arg, const R5900Context &caller, b
          m_runtime.guestFree(ownedStack);
      }
      publishSnapshot();
@@ -5581,7 +5686,7 @@ index c5e31c4..54eb5e4 100644
      throw EeDispatcherTransfer{};
  }
  
-@@ -654,10 +976,25 @@ void EeScheduler::sleepCurrent()
+@@ -654,10 +979,25 @@ void EeScheduler::sleepCurrent()
  int EeScheduler::wakeupThread(int id, bool interruptSafe)
  {
      assertExecutor();
@@ -5608,7 +5713,7 @@ index c5e31c4..54eb5e4 100644
      GuestThread *target = thread(id);
      if (!target)
      {
-@@ -815,6 +1152,7 @@ void EeScheduler::transferIfRequested(bool interruptSafe)
+@@ -815,6 +1155,7 @@ void EeScheduler::transferIfRequested(bool interruptSafe)
      m_rescheduleRequested = false;
      m_timeSliceExpired = false;
      publishSnapshot();
@@ -5616,7 +5721,7 @@ index c5e31c4..54eb5e4 100644
      throw EeDispatcherTransfer{};
  }
  
-@@ -1118,6 +1456,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
+@@ -1118,6 +1459,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
      invocation.sequence = ++m_invocationSequence;
      owner->invocations.push_back(std::move(invocation));
      publishSnapshot();
@@ -5624,7 +5729,7 @@ index c5e31c4..54eb5e4 100644
      throw EeDispatcherTransfer{};
  }
  
-@@ -1137,6 +1476,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
+@@ -1137,6 +1479,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
          owner->invocations.push_back(std::move(*it));
      }
      publishSnapshot();
@@ -5632,7 +5737,7 @@ index c5e31c4..54eb5e4 100644
      throw EeDispatcherTransfer{};
  }
  
-@@ -1207,6 +1547,7 @@ int EeScheduler::addIrqHandler(bool dmac,
+@@ -1207,6 +1550,7 @@ int EeScheduler::addIrqHandler(bool dmac,
                                    sp,
                                    true,
                                    append ? ++tail : --head});
@@ -5640,7 +5745,7 @@ index c5e31c4..54eb5e4 100644
      return id;
  }
  
-@@ -1239,7 +1580,8 @@ int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
+@@ -1239,7 +1583,8 @@ int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
      assertExecutor();
      if (cause < 32u)
      {
@@ -5650,7 +5755,7 @@ index c5e31c4..54eb5e4 100644
          if (enabled)
          {
              mask |= 1u << cause;
-@@ -1273,6 +1615,13 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
+@@ -1273,6 +1618,13 @@ void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
      }
      std::sort(matching.begin(), matching.end(), [](const EeIrqHandler &left, const EeIrqHandler &right)
                { return left.order < right.order; });
@@ -5664,7 +5769,7 @@ index c5e31c4..54eb5e4 100644
      for (const EeIrqHandler &handler : matching)
      {
          GuestInvocation invocation{};
-@@ -1478,12 +1827,36 @@ void EeScheduler::bindMainContextForSyscall(R5900Context &ctx, uint8_t *rdram)
+@@ -1478,12 +1830,36 @@ void EeScheduler::bindMainContextForSyscall(R5900Context &ctx, uint8_t *rdram)
  
  EeKernelSnapshot EeScheduler::snapshot() const
  {
@@ -5701,7 +5806,7 @@ index c5e31c4..54eb5e4 100644
      EeKernelSnapshot next{};
      next.sequence = ++m_snapshotSequence;
      next.eeCycle = m_eeCycle;
-@@ -1688,6 +2061,7 @@ void EeScheduler::blockCurrent(EeWaitState wait)
+@@ -1688,6 +2064,7 @@ void EeScheduler::blockCurrent(EeWaitState wait)
      self->status = self->suspendCount == 0 ? EeThreadStatus::Waiting : EeThreadStatus::WaitingSuspended;
      m_currentThreadId = 0;
      publishSnapshot();
@@ -5709,7 +5814,7 @@ index c5e31c4..54eb5e4 100644
      throw EeDispatcherTransfer{};
  }
  
-@@ -1732,6 +2106,11 @@ void EeScheduler::applyPendingPreemption()
+@@ -1732,6 +2109,11 @@ void EeScheduler::applyPendingPreemption()
          m_timeSliceExpired = false;
          return;
      }
@@ -5721,7 +5826,7 @@ index c5e31c4..54eb5e4 100644
      GuestThread *self = currentThread();
      assert(self != nullptr);
      enqueueReady(*self, !m_timeSliceExpired);
-@@ -1743,6 +2122,62 @@ void EeScheduler::applyPendingPreemption()
+@@ -1743,6 +2125,62 @@ void EeScheduler::applyPendingPreemption()
  void EeScheduler::processPendingEvents()
  {
      assertExecutor();
@@ -5784,7 +5889,7 @@ index c5e31c4..54eb5e4 100644
      processDueDeadlines();
      const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
      m_pendingEeTimerInterrupts = 0u;
-@@ -1775,6 +2210,29 @@ void EeScheduler::processPendingEvents()
+@@ -1775,6 +2213,29 @@ void EeScheduler::processPendingEvents()
  
  void EeScheduler::processDueDeadlines()
  {
@@ -5814,7 +5919,7 @@ index c5e31c4..54eb5e4 100644
      for (;;)
      {
          std::vector<ScheduledEvent> due;
-@@ -1800,9 +2258,18 @@ void EeScheduler::processDueDeadlines()
+@@ -1800,9 +2261,18 @@ void EeScheduler::processDueDeadlines()
  
              if (now < pacingDeadline)
              {
@@ -5836,7 +5941,7 @@ index c5e31c4..54eb5e4 100644
                  if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
                  {
                      updateNextDeadline();
-@@ -1850,8 +2317,32 @@ void EeScheduler::processDueDeadlines()
+@@ -1850,9 +2320,36 @@ void EeScheduler::processDueDeadlines()
                  scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
                                scheduled.hostDeadline + kVBlankDuration,
                                EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
@@ -5868,9 +5973,13 @@ index c5e31c4..54eb5e4 100644
 -                              scheduled.hostDeadline + kVBlankPeriod,
 +                              nextHost,
                                EeEvent{EeEventType::VBlankStart, 0, 0});
++                // RAIDOU: this vblank's ideal host time, for the present latch queued while it is processed.
++                g_raidouVblankIdealNs.store(std::chrono::duration_cast<std::chrono::nanoseconds>(scheduled.hostDeadline.time_since_epoch()).count(),
++                                            std::memory_order_release);
              }
              processEvent(scheduled.event);
-@@ -1868,6 +2359,98 @@ void EeScheduler::processEvent(const EeEvent &event)
+         }
+@@ -1868,6 +2365,98 @@ void EeScheduler::processEvent(const EeEvent &event)
          break;
      case EeEventType::VBlankStart:
          ++m_vsyncTick;
@@ -5969,7 +6078,7 @@ index c5e31c4..54eb5e4 100644
          m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
          if ((m_vsyncTick & 1u) != 0u)
          {
-@@ -2005,6 +2588,7 @@ void EeScheduler::waitForEvent()
+@@ -2005,6 +2594,7 @@ void EeScheduler::waitForEvent()
      const bool hasTimerDeadline = timerCycles != std::numeric_limits<uint64_t>::max();
      if (m_deadlines.empty() && !hasTimerDeadline)
      {
@@ -5977,7 +6086,7 @@ index c5e31c4..54eb5e4 100644
          m_eventCv.wait(lock, [this]()
                         { return !m_events.empty() || m_stopRequested.load(std::memory_order_acquire); });
          return;
-@@ -2036,9 +2620,72 @@ void EeScheduler::waitForEvent()
+@@ -2036,9 +2626,72 @@ void EeScheduler::waitForEvent()
          }
      }
  
@@ -6053,7 +6162,7 @@ index c5e31c4..54eb5e4 100644
      if (!signaled)
      {
          const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;
-@@ -2054,6 +2701,61 @@ void EeScheduler::waitForEvent()
+@@ -2054,6 +2707,61 @@ void EeScheduler::waitForEvent()
      }
  }
  
@@ -6115,7 +6224,7 @@ index c5e31c4..54eb5e4 100644
  void EeScheduler::scheduleEvent(uint64_t deadlineCycle,
                                  std::chrono::steady_clock::time_point hostDeadline,
                                  EeEvent event)
-@@ -2071,8 +2773,15 @@ void EeScheduler::updateNextDeadline()
+@@ -2071,8 +2779,15 @@ void EeScheduler::updateNextDeadline()
      if (m_deadlines.empty())
      {
          m_nextDeadlineCycle.store(0u, std::memory_order_release);
@@ -6131,7 +6240,7 @@ index c5e31c4..54eb5e4 100644
      const auto it = std::min_element(m_deadlines.begin(), m_deadlines.end(),
                                       [](const ScheduledEvent &left, const ScheduledEvent &right)
                                       {
-@@ -2098,6 +2807,33 @@ bool EeScheduler::hasReadyAtOrAbovePriority(int priority) const
+@@ -2098,6 +2813,33 @@ bool EeScheduler::hasReadyAtOrAbovePriority(int priority) const
      return false;
  }
  
@@ -10048,10 +10157,10 @@ index f0ad507..8132f01 100644
      if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
          return;
 diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
-index 9281d5f..92be562 100644
+index 9281d5f..4274619 100644
 --- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
 +++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
-@@ -1,7 +1,18 @@
+@@ -1,7 +1,19 @@
 +#ifdef _WIN32
 +#ifndef NOMINMAX
 +#define NOMINMAX
@@ -10064,13 +10173,14 @@ index 9281d5f..92be562 100644
 +#include <cfenv>
  #include "runtime/gs/gs_frontend.h"
  #include "runtime/gs/gs_cpu_backend.h"
++#include "runtime/gs/gs_gl_backend.h" // RAIDOU: GPU presenter (latch times, ring frames)
  #include "ps2_log.h"
  #include "runtime/ps2_memory.h"
 +#include "../ps2_vif1_worker.h" // RAIDOU: EE-side GS entry points wait for the VIF1 worker (PS2X_VIF1_WORKER)
  #include <atomic>
  #include <algorithm>
  #include <cmath>
-@@ -9,9 +20,47 @@
+@@ -9,9 +21,47 @@
  #include <cstring>
  #include <iostream>
  #include <sstream>
@@ -10118,7 +10228,7 @@ index 9281d5f..92be562 100644
      static constexpr uint32_t kHostFrameWidth = 640u;
  
      GSPrimReg decodePrimRegister(uint64_t value)
-@@ -111,6 +160,738 @@ GS::GS()
+@@ -111,6 +161,748 @@ GS::GS()
      reset();
  }
  
@@ -10143,6 +10253,9 @@ index 9281d5f..92be562 100644
 +    struct LatchedDisplayRegs
 +    {
 +        uint64_t pmode, smode2, dispfb1, display1, dispfb2, display2, bgcolor, vsyncTick;
++        // RAIDOU: GPU presenter: when the EE processed this vblank and its ideal host deadline (steady_clock ns,
++        // 0 = unknown), for the presentation ring entry's timestamps.
++        int64_t vblankHostNs, vblankIdealNs;
 +    };
 +    thread_local const LatchedDisplayRegs *t_latchDisplayRegs = nullptr;
 +    // RAIDOU: set on GS::asyncWorker threads. They never wait for the VIF1 worker: it may itself be waiting for
@@ -10790,9 +10903,16 @@ index 9281d5f..92be562 100644
 +        g_raidouVblankLatch.store(true, std::memory_order_release);
 +        if (m_asyncThread.joinable() && m_asyncMode == 1)
 +        {
++            // RAIDOU: the vblank's host times (EeScheduler stores both before it calls this).
++            extern std::atomic<int64_t> g_raidouVblankHostNs;  // ps2_memory.cpp
++            extern std::atomic<int64_t> g_raidouVblankIdealNs; // EeScheduler.cpp
++            const int64_t vblankHostNs = g_raidouVblankHostNs.load(std::memory_order_acquire);
++            int64_t vblankIdealNs = g_raidouVblankIdealNs.load(std::memory_order_acquire);
++            if (vblankIdealNs != 0 && (vblankIdealNs > vblankHostNs + 50000000ll || vblankIdealNs < vblankHostNs - 50000000ll))
++                vblankIdealNs = 0; // not this vblank's (a VBlankStart delivered some other way)
 +            const LatchedDisplayRegs regs{m_privRegs->pmode, m_privRegs->smode2, m_privRegs->dispfb1, m_privRegs->display1,
 +                                          m_privRegs->dispfb2, m_privRegs->display2, m_privRegs->bgcolor,
-+                                          m_privRegs->vsyncTick.load(std::memory_order_acquire) + 1u};
++                                          m_privRegs->vsyncTick.load(std::memory_order_acquire) + 1u, vblankHostNs, vblankIdealNs};
 +            asyncEnqueue(kAsyncPresentLatch, nullptr, 0u, reinterpret_cast<const uint8_t *>(&regs), sizeof(regs));
 +        }
 +        else
@@ -10857,7 +10977,7 @@ index 9281d5f..92be562 100644
  void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
  {
      m_localMemoryStorage = vram;
-@@ -124,6 +905,7 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
+@@ -124,6 +916,7 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
  
  void GS::reset()
  {
@@ -10865,7 +10985,7 @@ index 9281d5f..92be562 100644
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      std::memset(m_ctx, 0, sizeof(m_ctx));
      m_prim = {};
-@@ -197,6 +979,7 @@ GSContext &GS::activeContext()
+@@ -197,6 +990,7 @@ GSContext &GS::activeContext()
  
  void GS::snapshotVRAM()
  {
@@ -10873,7 +10993,7 @@ index 9281d5f..92be562 100644
      // Presentation/debug snapshots run outside m_stateMutex so the EE can keep
      // feeding the GS while a backend performs host-side conversion. Keep the
      // selected backend alive and unswappable for the duration of the call.
-@@ -225,6 +1008,7 @@ const uint8_t *GS::lockDisplaySnapshot(uint32_t &outSize)
+@@ -225,6 +1019,7 @@ const uint8_t *GS::lockDisplaySnapshot(uint32_t &outSize)
  
  GSDebugSnapshot GS::getDebugSnapshot() const
  {
@@ -10881,7 +11001,7 @@ index 9281d5f..92be562 100644
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
  
      GSDebugSnapshot snapshot{};
-@@ -265,6 +1049,7 @@ GSDebugSnapshot GS::getDebugSnapshot() const
+@@ -265,6 +1060,7 @@ GSDebugSnapshot GS::getDebugSnapshot() const
  
  std::vector<GSDebugHistoryEntry> GS::getDebugHistory() const
  {
@@ -10889,7 +11009,7 @@ index 9281d5f..92be562 100644
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
  
      std::vector<GSDebugHistoryEntry> out;
-@@ -279,6 +1064,7 @@ std::vector<GSDebugHistoryEntry> GS::getDebugHistory() const
+@@ -279,6 +1075,7 @@ std::vector<GSDebugHistoryEntry> GS::getDebugHistory() const
  
  void GS::clearDebugHistory()
  {
@@ -10897,7 +11017,7 @@ index 9281d5f..92be562 100644
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      m_debugHistoryWrite = 0;
      m_debugHistoryCount = 0;
-@@ -475,6 +1261,7 @@ void GS::recordPresentDebugEventUnlocked(uint32_t displayFbp, uint32_t sourceFbp
+@@ -475,6 +1272,7 @@ void GS::recordPresentDebugEventUnlocked(uint32_t displayFbp, uint32_t sourceFbp
  
  bool GS::getPreferredDisplaySource(GSFrameReg &outSource, uint32_t &outDestFbp) const
  {
@@ -10905,7 +11025,7 @@ index 9281d5f..92be562 100644
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      if (!m_hasPreferredDisplaySource)
      {
-@@ -526,6 +1313,7 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
+@@ -526,6 +1324,7 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
  
  void GS::latchHostPresentationFrame()
  {
@@ -10913,7 +11033,7 @@ index 9281d5f..92be562 100644
      GSPresentationRequest request{};
      {
          std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-@@ -539,7 +1327,54 @@ void GS::latchHostPresentationFrame()
+@@ -539,19 +1338,73 @@ void GS::latchHostPresentationFrame()
          }
          request = buildPresentationRequestUnlocked();
      }
@@ -10967,9 +11087,42 @@ index 9281d5f..92be562 100644
 +        }
 +    }
      PresentationFrame frame{};
++    bool ringFrame = false; // RAIDOU: the GPU presenter took the picture (frame has no pixels then)
      {
          std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
-@@ -640,7 +1475,20 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
+         if (m_backend)
+         {
+             m_backend->Flush();
+             m_backend->Sync(GSSyncReason::Presentation);
++            if (const LatchedDisplayRegs *regs = t_latchDisplayRegs) // RAIDOU: timestamps for the ring entry
++                gsGlPresentSetLatchTimes(regs->vblankHostNs, regs->vblankIdealNs);
++            else
++                gsGlPresentSetLatchTimes(0, 0);
+             frame = m_backend->Present(request);
++            ringFrame = gsGlPresentTookFrame();
+         }
+     }
+ 
+-    const bool hasFrame = static_cast<bool>(frame);
++    // RAIDOU: a ring frame counts as a frame for the debug panel / history (size and frame buffers are set).
++    const bool hasFrame = static_cast<bool>(frame) || (ringFrame && frame.width != 0u && frame.height != 0u);
+     const uint32_t displayFbp = frame.displayFbp;
+     const uint32_t sourceFbp = frame.sourceFbp;
+     const uint32_t width = frame.width;
+@@ -559,7 +1412,11 @@ void GS::latchHostPresentationFrame()
+     const bool usedPreferred = frame.usedPreferred;
+     {
+         std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+-        m_hostPresentationFrame = std::move(frame.pixels);
++        // RAIDOU: a ring frame has no pixels: the slot keeps the last CPU-composed picture, so a window that reads it
++        // while the presenter switches to the ring (or before it sees the first entry) shows that, not black. The
++        // size / frame buffer numbers are still this frame's (debug panel).
++        if (!ringFrame)
++            m_hostPresentationFrame = std::move(frame.pixels);
+         m_hostPresentationWidth = width;
+         m_hostPresentationHeight = height;
+         m_hostPresentationDisplayFbp = displayFbp;
+@@ -640,7 +1497,20 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
  
  void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
  {
@@ -10990,7 +11143,7 @@ index 9281d5f..92be562 100644
      if (!data || sizeBytes < 16 || !m_backend)
          return;
  
-@@ -738,6 +1586,19 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+@@ -738,6 +1608,19 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
  }
  
  bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
@@ -11010,7 +11163,7 @@ index 9281d5f..92be562 100644
  {
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      if (!data || sizeBytes < 16u || !m_backend)
-@@ -784,6 +1645,15 @@ void GS::uploadImageNative(uint64_t bitbltbuf,
+@@ -784,6 +1667,15 @@ void GS::uploadImageNative(uint64_t bitbltbuf,
                             const uint8_t *data,
                             uint32_t sizeBytes)
  {
@@ -11026,7 +11179,7 @@ index 9281d5f..92be562 100644
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      uploadImageNativeUnlocked(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
  }
-@@ -1062,6 +1932,12 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+@@ -1062,6 +1954,12 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
  
  void GS::writeRegister(uint8_t regAddr, uint64_t value)
  {
@@ -11039,7 +11192,7 @@ index 9281d5f..92be562 100644
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      writeRegisterUnlocked(regAddr, value);
  }
-@@ -1473,6 +2349,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1473,6 +2371,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
              m_privRegs->siglblid = (m_privRegs->siglblid & 0xFFFFFFFF00000000ULL) | lo;
              m_privRegs->csr.fetch_or(0x1);
          }
@@ -11047,7 +11200,7 @@ index 9281d5f..92be562 100644
          break;
      }
      case GS_REG_FINISH:
-@@ -1484,6 +2361,13 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1484,6 +2383,13 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
          }
          if (m_privRegs)
              m_privRegs->csr.fetch_or(0x2);
@@ -11061,7 +11214,7 @@ index 9281d5f..92be562 100644
          break;
      }
      case GS_REG_LABEL:
-@@ -1507,9 +2391,14 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1507,9 +2413,14 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
              m_privRegs->display1 = value;
          break;
      case 0x5b:
@@ -11076,7 +11229,7 @@ index 9281d5f..92be562 100644
      case 0x5c:
          if (m_privRegs)
              m_privRegs->display2 = value;
-@@ -1575,6 +2464,20 @@ void GS::vertexKick(bool drawing)
+@@ -1575,6 +2486,20 @@ void GS::vertexKick(bool drawing)
  
      if (drawing && m_backend)
      {
@@ -11097,7 +11250,7 @@ index 9281d5f..92be562 100644
          GSPrimitiveBatch batch = buildDrawBatch(needed);
          updatePreferredDisplaySourceForDraw(batch);
          m_backend->Submit(batch);
-@@ -1617,24 +2520,34 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
+@@ -1617,24 +2542,34 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
  
  bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
  {
@@ -11132,7 +11285,7 @@ index 9281d5f..92be562 100644
      if (!backend)
          backend = std::make_unique<GSCpuBackend>();
  
-@@ -1664,12 +2577,14 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
+@@ -1664,12 +2599,14 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
  
  uint32_t GS::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
  {
@@ -11147,7 +11300,7 @@ index 9281d5f..92be562 100644
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      if (m_backend)
          m_backend->WriteVram(psm, base, bw, x, y, value);
-@@ -1704,6 +2619,13 @@ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
+@@ -1704,6 +2641,13 @@ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
  
  void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)
  {
@@ -11163,10 +11316,10 @@ index 9281d5f..92be562 100644
      if (m_hasPreferredDisplaySource && ctx.frame.fbp == m_preferredDisplayDestFbp)
 diff --git a/ps2xRuntime/src/lib/gs/gs_gl_backend.cpp b/ps2xRuntime/src/lib/gs/gs_gl_backend.cpp
 new file mode 100644
-index 0000000..88b5cc6
+index 0000000..4f99878
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_gl_backend.cpp
-@@ -0,0 +1,1431 @@
+@@ -0,0 +1,2415 @@
 +// RAIDOU: OpenGL 3.3 GS backend. See include/runtime/gs/gs_gl_backend.h and NOTES.md ("GPU renderer").
 +//
 +// Model: GS local memory (the 4 MB `vram`) stays authoritative for everything the CPU side touches. Draws this
@@ -11184,12 +11337,16 @@ index 0000000..88b5cc6
 +
 +#include <algorithm>
 +#include <array>
++#include <atomic>
 +#include <chrono>
 +#include <cmath>
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
++#include <iterator>
 +#include <map>
++#include <mutex>
++#include <string>
 +#include <thread>
 +#include <unordered_map>
 +#include <vector>
@@ -11225,6 +11382,14 @@ index 0000000..88b5cc6
 +                     GL_STREAM_DRAW = 0x88E0, GL_TRIANGLES = 0x0004, GL_VERTEX_SHADER = 0x8B31, GL_FRAGMENT_SHADER = 0x8B30,
 +                     GL_COMPILE_STATUS = 0x8B81, GL_LINK_STATUS = 0x8B82, GL_TEXTURE0 = 0x84C0, GL_UNPACK_ALIGNMENT = 0x0CF5,
 +                     GL_PACK_ALIGNMENT = 0x0D05, GL_VERSION = 0x1F02, GL_RENDERER = 0x1F01, GL_CULL_FACE = 0x0B44;
++    // RAIDOU: GPU presenter (presentation ring): filters / wrap of the ring textures and the sync objects (GL 3.2).
++    using GLuint64 = unsigned long long;
++    using GLsync = struct RaidouGlSyncObject *;
++    constexpr GLenum GL_LINEAR = 0x2601, GL_REPEAT = 0x2901, GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117, GL_ALREADY_SIGNALED = 0x911A,
++                     GL_TIMEOUT_EXPIRED = 0x911B, GL_CONDITION_SATISFIED = 0x911C, GL_WAIT_FAILED = 0x911D;
++    constexpr GLbitfield GL_SYNC_FLUSH_COMMANDS_BIT = 0x00000001u;
++    // RAIDOU: a fence counts as done only when the driver says so; GL_WAIT_FAILED is not "signalled".
++    bool syncSignalled(GLenum result) { return result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED; }
 +
 +    struct GlApi
 +    {
@@ -11345,6 +11510,37 @@ index 0000000..88b5cc6
 +        load(gl.Finish, "glFinish");
 +        load(gl.GetError, "glGetError");
 +        load(gl.GetString, "glGetString");
++        return ok;
++    }
++
++    // RAIDOU: the sync functions the presentation ring needs, loaded per context (the GS worker's and the window's):
++    // separate from `gl` so that a missing one only turns the GPU presenter off, not the GL GS backend.
++    struct GlSyncApi
++    {
++        GLsync(RGL_APIENTRY *FenceSync)(GLenum, GLbitfield);
++        GLenum(RGL_APIENTRY *ClientWaitSync)(GLsync, GLbitfield, GLuint64);
++        void(RGL_APIENTRY *DeleteSync)(GLsync);
++        void(RGL_APIENTRY *Flush)();
++        void(RGL_APIENTRY *Finish)(); // RAIDOU: a failed FenceSync is replaced by a glFinish in that context
++    };
++
++    bool loadGlSync(GlSyncApi &api)
++    {
++        bool ok = true;
++        auto load = [&](auto &fn, const char *name)
++        {
++            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(glfwGetProcAddress(name));
++            if (!fn)
++            {
++                std::fprintf(stderr, "[present] missing GL function %s\n", name);
++                ok = false;
++            }
++        };
++        load(api.FenceSync, "glFenceSync");
++        load(api.ClientWaitSync, "glClientWaitSync");
++        load(api.DeleteSync, "glDeleteSync");
++        load(api.Flush, "glFlush");
++        load(api.Finish, "glFinish");
 +        return ok;
 +    }
 +
@@ -11487,7 +11683,79 @@ index 0000000..88b5cc6
 +}
 +)";
 +
-+    GLuint compileProgram()
++    // RAIDOU: GPU presenter. One full-screen triangle over a 640x512 ring texture; each output pixel is computed with
++    // the CPU CRTC's integer rules (gs_cpu_backend.cpp PresentFromLocalMemory + CopyFrameToHostRgba):
++    //  mode 0: no display circuit -> opaque black everywhere (what the window shows without a frame);
++    //  mode 1: one circuit: its frame buffer at (DBX + x, DBY + y), alpha 255;
++    //  mode 2: both circuits: BGCOLOR / PMODE.ALP, circuit 2 over it (unless SLBG), circuit 1 blended over that with
++    //          ALP (MMOD) or 2 * its alpha, AMOD picks the alpha, then alpha 255.
++    // Outside the picture: transparent black, like the CPU path's zero-padded 640x512 frame. Field mode (interlaced,
++    // FFMD=0) repeats the vsync parity's lines. Texture row y = output row y (GS row 0 is texel row 0 in the targets).
++    const char *kComposeVertexShader = R"(#version 330 core
++void main()
++{
++    gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0);
++}
++)";
++
++    const char *kComposeFragmentShader = R"(#version 330 core
++out vec4 oColor;
++uniform sampler2D uSrc1;        // circuit 1 (or the only circuit), a GS colour target
++uniform sampler2D uSrc2;        // circuit 2 (merge mode)
++uniform ivec4 uMode;            // mode, picture width, picture height, field (0 off, 1 even lines, 2 odd lines)
++uniform ivec4 uCirc1;           // read origin x, y, width, height
++uniform ivec4 uCirc2;
++uniform ivec4 uOpaque;          // circuit 1 / 2 frame is CT24 (alpha reads as 255)
++uniform ivec4 uPmode;           // MMOD, AMOD, SLBG, ALP
++uniform ivec4 uBg;              // BGCOLOR r, g, b
++ivec4 fetchCircuit(sampler2D s, ivec4 c, int x, int y, bool opaque)
++{
++    ivec4 v = ivec4(round(texelFetch(s, ivec2(c.x + x, c.y + y), 0) * 255.0));
++    if (opaque)
++        v.a = 255;
++    return v;
++}
++void main()
++{
++    ivec2 p = ivec2(gl_FragCoord.xy);
++    if (uMode.x == 0)
++    {
++        oColor = vec4(0.0, 0.0, 0.0, 1.0);
++        return;
++    }
++    if (p.x >= uMode.y || p.y >= uMode.z)
++    {
++        oColor = vec4(0.0);
++        return;
++    }
++    int y = p.y;
++    if (uMode.w != 0)
++        y = min(((y >> 1) << 1) + (uMode.w - 1), uMode.z - 1);
++    ivec3 rgb;
++    if (uMode.x == 1)
++    {
++        rgb = fetchCircuit(uSrc1, uCirc1, p.x, y, true).rgb;
++    }
++    else
++    {
++        ivec4 d = ivec4(uBg.rgb, uPmode.w);
++        if (uPmode.z == 0 && p.x < uCirc2.z && y < uCirc2.w)
++            d = fetchCircuit(uSrc2, uCirc2, p.x, y, uOpaque.y != 0);
++        if (p.x < uCirc1.z && y < uCirc1.w)
++        {
++            ivec4 s = fetchCircuit(uSrc1, uCirc1, p.x, y, uOpaque.x != 0);
++            int f = uPmode.x != 0 ? uPmode.w : min(255, s.a * 2);
++            ivec3 delta = s.rgb - d.rgb;
++            // C++ integer division truncates toward zero; GLSL leaves negative operands undefined.
++            d.rgb = clamp(d.rgb + sign(delta) * ((abs(delta) * f) / 255), 0, 255);
++        }
++        rgb = d.rgb;
++    }
++    oColor = vec4(vec3(rgb) / 255.0, 1.0);
++}
++)";
++
++    GLuint compileProgram(const char *vertexSource, const char *fragmentSource) // RAIDOU: sources as parameters
 +    {
 +        auto compile = [](GLenum type, const char *source) -> GLuint
 +        {
@@ -11505,8 +11773,8 @@ index 0000000..88b5cc6
 +            }
 +            return shader;
 +        };
-+        const GLuint vs = compile(GL_VERTEX_SHADER, kVertexShader);
-+        const GLuint fs = compile(GL_FRAGMENT_SHADER, kFragmentShader);
++        const GLuint vs = compile(GL_VERTEX_SHADER, vertexSource);
++        const GLuint fs = compile(GL_FRAGMENT_SHADER, fragmentSource);
 +        if (!vs || !fs)
 +            return 0u;
 +        const GLuint program = gl.CreateProgram();
@@ -11610,6 +11878,258 @@ index 0000000..88b5cc6
 +        return s ? std::atof(s) : fallback;
 +    }
 +
++    // ---- RAIDOU: GPU presenter (PS2X_PRESENT=gl): the presentation ring, see gs_gl_backend.h ----
++    // The GS worker (producer) composes into a slot the window does not hold, fences it and publishes it with the next
++    // sequence number; the window (consumer) takes the newest slot whose fence has signalled. The window's reads are
++    // fenced after its swap; the producer reuses a slot only once that fence has signalled, and when no free slot
++    // qualifies it skips the latch (the window repeats its entry) instead of waiting, so the GS worker never waits on
++    // the window, neither on this thread nor on its GPU queue (no glWaitSync: a later glReadPixels would wait for it).
++    // The mutex only guards slot bookkeeping: neither side makes a GL call while holding it. A fence is tested only by
++    // the context that did not create it and deleted only by that same tester's thread, so a handle copied out under
++    // the lock stays valid while it is tested outside it: write fences (GS-made) are deleted by the window, read
++    // fences (window-made) by the GS worker; each side retires the other's replaced fences into a list for it.
++    constexpr int kRingSlots = 6;   // shown + the one before it (held by the window), newest published, 3 spares
++    constexpr int kRingWidth = 640; // the CPU CRTC's host frame size: decodeDisplaySize clamps pictures to it
++    constexpr int kRingHeight = 512;
++    enum RingFallback : int
++    {
++        kFbNoTarget = 0, // no GL target for the displayed frame buffer (CPU-drawn, never drawn, movie uploads...)
++        kFbStale,        // local memory changed under the target since it was last synced (CPU fallback draws, uploads)
++        kFbFormat,       // display PSM other than CT32 / CT24
++        kFbLayout,       // DISPFB FBW 0 or different from the target's, or a CT32 read of a CT24 target's alpha
++        kFbOutside,      // the display rectangle reaches past the target
++        kFbFbp0,         // FBP 0: the CPU CRTC may show a context frame instead (black-frame heuristic)
++        kFbPreferred,    // PS2X_GS_PREFERRED_SOURCE's display-copy source applies
++        kFbAlias,        // RAIDOU: another colour target with newer GPU pixels overlaps the displayed rows
++        kFbCount
++    };
++    const char *const kRingFallbackNames[kFbCount] = {"no-target", "vram-newer", "format",          "layout",
++                                                      "outside-target", "fbp0", "preferred-source", "alias"};
++    enum RingKind : int
++    {
++        kRingGpu = 0,
++        kRingCpu = 1,
++        kRingBlack = 2,
++    };
++    struct RingSlot
++    {
++        GLuint tex = 0u;
++        GLsync writeFence = nullptr; // GS context: the picture's GPU work (tested and deleted by the window)
++        GLsync readFence = nullptr;  // window context: its last draw that read the texture (tested, deleted by the GS)
++        bool ready = false;          // holds a published picture
++        bool writing = false;        // claimed by the GS worker
++        bool complete = false;       // writeFence seen signalled by the window
++        GsPresentEntry entry{};
++    };
++    struct PresentRing
++    {
++        std::mutex mutex;
++        RingSlot slots[kRingSlots];
++        uint64_t seq = 0u;
++        int newest = -1;        // last published slot
++        int held[2] = {-1, -1}; // window: the shown entry and the latest completed one before it
++        uint64_t shownSeq = 0u;
++        // RAIDOU: replaced fences, handed to the thread that deletes them (see the comment above kRingSlots).
++        std::vector<GLsync> retiredWriteFences; // GS -> window
++        std::vector<GLsync> retiredReadFences;  // window -> GS
++        // GS-side statistics since the last gsGlPresenterTakeStats.
++        uint64_t gpuComposed = 0u, cpuFallback = 0u, black = 0u, ringFull = 0u, aliasResyncs = 0u, latches = 0u;
++        uint64_t reasons[kFbCount] = {};
++        double latchSumMs = 0.0, latchMaxMs = 0.0;
++    };
++    PresentRing g_ring;
++    std::atomic<int> g_presenterStatus{static_cast<int>(GsPresenterStatus::Off)};
++    std::atomic<uint64_t> g_ringLatchAttempts{0u}; // RAIDOU: latches that went to the ring (published or ring full)
++    bool g_presenterNearest = false;     // set by gsGlPresenterConfigure before the GS worker exists
++    bool g_presenterBoundAhead = false;  // RAIDOU: PS2X_PRESENT_RENDERAHEAD (gsGlPresenterWaitFrame)
++    GlSyncApi g_glMainSync{};            // the window context's sync functions (main thread only)
++    GLsync g_frameFence = nullptr;       // RAIDOU: main thread: after the last swap (render-ahead bound)
++    std::atomic<GsPresentInterpolateFn> g_presentInterpolator{nullptr};
++    std::atomic<GsPresentAfterSwapFn> g_presentAfterSwap{nullptr};
++    std::atomic<void *> g_presentInterpolatorUser{nullptr};
++    thread_local int64_t t_latchVblankHostNs = 0;
++    thread_local int64_t t_latchVblankIdealNs = 0;
++    thread_local bool t_presentTookFrame = false;
++
++    int64_t steadyNowNs()
++    {
++        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    }
++
++    // RAIDOU: GL presentation gave up (fence failure, stalled ring): the window and the GS worker go back to the CPU
++    // presenter. Any thread; logs once.
++    void presenterFail(const char *why)
++    {
++        int expected = static_cast<int>(GsPresenterStatus::Active);
++        if (g_presenterStatus.compare_exchange_strong(expected, static_cast<int>(GsPresenterStatus::Failed)))
++            std::fprintf(stderr, "[present] %s: CPU presenter\n", why);
++    }
++
++    // GS worker: claims a slot to compose into. Never one the window holds, nor the newest published one (the window
++    // may take it next), and only one whose last read by the window's GPU is done; never-used slots first, then the
++    // oldest. -1 = none (counted as ring full): the caller skips this latch. No GL call under the lock: the read
++    // fences are tested between two short locked sections (they are deleted only on this thread, so they stay valid).
++    int ringBeginWrite(const GlSyncApi &api)
++    {
++        struct Candidate
++        {
++            int slot;
++            GLsync readFence;
++            bool done;
++        };
++        Candidate candidates[kRingSlots];
++        int count = 0;
++        std::vector<GLsync> retired;
++        {
++            std::lock_guard<std::mutex> lock(g_ring.mutex);
++            retired.swap(g_ring.retiredReadFences);
++            for (int i = 0; i < kRingSlots; ++i)
++            {
++                const RingSlot &s = g_ring.slots[i];
++                if (s.writing || i == g_ring.newest || i == g_ring.held[0] || i == g_ring.held[1])
++                    continue;
++                candidates[count++] = Candidate{i, s.readFence, false};
++            }
++        }
++        for (GLsync f : retired)
++            api.DeleteSync(f);
++        static bool s_waitFailedLogged = false;
++        for (int k = 0; k < count; ++k)
++        {
++            if (!candidates[k].readFence)
++            {
++                candidates[k].done = true; // never read (or the window finished its GPU work with glFinish)
++                continue;
++            }
++            const GLenum r = api.ClientWaitSync(candidates[k].readFence, 0u, 0ull);
++            candidates[k].done = syncSignalled(r); // a failed wait counts as still being read
++            if (r == GL_WAIT_FAILED && !s_waitFailedLogged)
++            {
++                s_waitFailedLogged = true;
++                std::fprintf(stderr, "[present] a read fence wait failed (slot treated as busy)\n");
++            }
++        }
++        GLsync readFence = nullptr;
++        int pick = -1;
++        {
++            std::lock_guard<std::mutex> lock(g_ring.mutex);
++            for (int k = 0; k < count; ++k)
++            {
++                const int i = candidates[k].slot;
++                const RingSlot &s = g_ring.slots[i];
++                // Still free and not read again since the test (the window replaces only the read fences of slots it
++                // holds, and a replaced one is deleted on this thread only after this call: no reused handle).
++                if (!candidates[k].done || s.writing || i == g_ring.newest || i == g_ring.held[0] || i == g_ring.held[1] ||
++                    s.readFence != candidates[k].readFence)
++                    continue;
++                if (pick < 0 || (g_ring.slots[pick].ready && (!s.ready || s.entry.seq < g_ring.slots[pick].entry.seq)))
++                    pick = i;
++            }
++            if (pick < 0)
++            {
++                ++g_ring.ringFull;
++                return -1;
++            }
++            RingSlot &s = g_ring.slots[pick];
++            s.writing = true;
++            s.ready = false;
++            s.complete = false;
++            readFence = s.readFence;
++            s.readFence = nullptr;
++            if (s.writeFence)
++                g_ring.retiredWriteFences.push_back(s.writeFence); // the window may be testing it right now
++            s.writeFence = nullptr;
++        }
++        if (readFence)
++            api.DeleteSync(readFence); // signalled: the window's GPU is done with the texture
++        return pick;
++    }
++
++    // GS worker: the slot's picture is submitted; it becomes the newest entry once the window sees its fence.
++    void ringPublish(const GlSyncApi &api, int slot, GsPresentEntry entry, RingKind kind, int reason)
++    {
++        GLsync fence = api.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0u);
++        api.Flush(); // the window's context tests this fence: it must reach the GPU
++        if (!fence)
++            gl.Finish(); // no fence: make the picture complete before the window may draw it
++        entry.latchDoneNs = steadyNowNs();
++        {
++            std::lock_guard<std::mutex> lock(g_ring.mutex);
++            RingSlot &s = g_ring.slots[slot];
++            entry.picture.texture = s.tex;
++            entry.picture.texWidth = kRingWidth;
++            entry.picture.texHeight = kRingHeight;
++            entry.seq = ++g_ring.seq;
++            s.entry = entry;
++            s.writeFence = fence;
++            s.complete = fence == nullptr;
++            s.writing = false;
++            s.ready = true;
++            g_ring.newest = slot;
++            ++(kind == kRingGpu ? g_ring.gpuComposed : kind == kRingCpu ? g_ring.cpuFallback : g_ring.black);
++            if (kind == kRingCpu && reason >= 0 && reason < kFbCount)
++                ++g_ring.reasons[reason];
++            if (entry.vblankHostNs != 0)
++            {
++                const double ms = static_cast<double>(entry.latchDoneNs - entry.vblankHostNs) / 1.0e6;
++                ++g_ring.latches;
++                g_ring.latchSumMs += ms;
++                g_ring.latchMaxMs = std::max(g_ring.latchMaxMs, ms);
++            }
++        }
++        int expected = static_cast<int>(GsPresenterStatus::Waiting);
++        g_presenterStatus.compare_exchange_strong(expected, static_cast<int>(GsPresenterStatus::Active));
++    }
++
++    // ---- RAIDOU: the CPU CRTC's register decoding (gs_cpu_backend.cpp, PresentFromLocalMemory), same rules ----
++    void crtcDisplaySize(uint64_t display64, uint32_t &outWidth, uint32_t &outHeight)
++    {
++        const uint32_t dw = static_cast<uint32_t>((display64 >> 32) & 0x0FFFu);
++        const uint32_t dh = static_cast<uint32_t>((display64 >> 44) & 0x07FFu);
++        const uint32_t magh = static_cast<uint32_t>((display64 >> 23) & 0x0Fu);
++        outWidth = (dw + 1u) / (magh + 1u);
++        outHeight = dh + 1u;
++        if (outWidth < 64u || outHeight < 64u)
++        {
++            outWidth = 640u;
++            outHeight = 448u;
++        }
++        outWidth = std::min<uint32_t>(outWidth, static_cast<uint32_t>(kRingWidth));
++        outHeight = std::min<uint32_t>(outHeight, static_cast<uint32_t>(kRingHeight));
++    }
++    GSFrameReg crtcFrame(uint64_t dispfb64)
++    {
++        GSFrameReg frame{};
++        frame.fbp = static_cast<uint32_t>(dispfb64 & 0x1FFu);
++        frame.fbw = static_cast<uint32_t>((dispfb64 >> 9) & 0x3Fu);
++        frame.psm = static_cast<uint8_t>((dispfb64 >> 15) & 0x1Fu);
++        return frame;
++    }
++    bool crtcHasSetup(uint64_t display64, const GSFrameReg &frame)
++    {
++        const uint32_t dw = static_cast<uint32_t>((display64 >> 32) & 0x0FFFu);
++        const uint32_t dh = static_cast<uint32_t>((display64 >> 44) & 0x07FFu);
++        const uint32_t magh = static_cast<uint32_t>((display64 >> 23) & 0x0Fu);
++        return frame.fbw != 0u || dw != 0u || dh != 0u || magh != 0u;
++    }
++    struct CrtcCircuit
++    {
++        bool valid = false;
++        GSFrameReg frame{};
++        uint32_t x = 0u, y = 0u;          // DISPFB DBX / DBY
++        uint32_t width = 0u, height = 0u; // decodeDisplaySize
++    };
++    CrtcCircuit crtcCircuit(bool enabled, uint64_t dispfb64, uint64_t display64)
++    {
++        CrtcCircuit c;
++        c.frame = crtcFrame(dispfb64);
++        c.x = static_cast<uint32_t>((dispfb64 >> 32) & 0x7FFu);
++        c.y = static_cast<uint32_t>((dispfb64 >> 43) & 0x7FFu);
++        crtcDisplaySize(display64, c.width, c.height);
++        c.valid = enabled && crtcHasSetup(display64, c.frame);
++        return c;
++    }
++
 +    class GSGLBackend final : public GSRasterBackend
 +    {
 +    public:
@@ -11664,9 +12184,9 @@ index 0000000..88b5cc6
 +        {
 +            flushBatch();
 +            if (glThread() && !m_compare)
-+                readBackOverlapping(targetPages(context.frame), false);
++                readBackOverlapping(drawPages(context), false); // RAIDOU: drawPages (= targetPages, CPU presenter)
 +            const bool result = m_cpu.ClearFramebuffer(context, rgba);
-+            bumpPages(targetPages(context.frame));
++            bumpPages(drawPages(context));
 +            return result;
 +        }
 +        uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) override { return m_cpu.ConsumeLocalToHostBytes(dst, maxBytes); }
@@ -11723,6 +12243,7 @@ index 0000000..88b5cc6
 +        void fallbackDraw(const GSPrimitiveBatch &batch, const char *reason);
 +        Target *target(bool depth, uint32_t base, uint32_t bw, uint32_t psm, int rowsNeeded);
 +        PageRange targetPages(const GSFrameReg &frame) const;
++        PageRange drawPages(const GSContext &ctx) const; // RAIDOU
 +        void uploadTarget(Target &t);
 +        void readBackTarget(Target &t);
 +        void readBackOverlapping(const PageRange &range, bool includeDepth);
@@ -11734,6 +12255,24 @@ index 0000000..88b5cc6
 +        void flushBatch();
 +        void bindTexture(const GSDrawState &state);
 +        void compareFrame(const GSPresentationRequest &request);
++        // RAIDOU: GPU presenter (PS2X_PRESENT=gl).
++        struct ComposeParams
++        {
++            int mode = 0; // see kComposeFragmentShader
++            int width = 0, height = 0, field = 0;
++            GLuint src1 = 0u, src2 = 0u;
++            int circ1[4] = {}, circ2[4] = {};
++            int opaque1 = 0, opaque2 = 0;
++            int mmod = 0, amod = 0, slbg = 0, alp = 0;
++            int bg[3] = {};
++        };
++        bool ringReady();
++        bool initRing();
++        PresentationFrame presentToRing(const GSPresentationRequest &request);
++        bool composeOnGpu(const GSPresentationRequest &request, ComposeParams &params, PresentationFrame &meta, int &reason);
++        int displaySource(const CrtcCircuit &circuit, bool needAlpha, GLuint &tex);
++        void drawCompose(int slot, const ComposeParams &params);
++        void uploadToRing(int slot, const std::vector<uint8_t> &pixels);
 +
 +        GLFWwindow *m_context = nullptr;
 +        bool m_compare = false;
@@ -11773,6 +12312,17 @@ index 0000000..88b5cc6
 +        uint64_t m_gpuPrims = 0u, m_flushes = 0u, m_readbacks = 0u, m_uploads = 0u, m_texUploads = 0u;
 +        std::chrono::steady_clock::time_point m_lastStats = std::chrono::steady_clock::now();
 +        uint64_t m_frames = 0u;
++
++        // RAIDOU: GPU presenter (GS context objects; the ring textures themselves are shared with the window).
++        int m_ringState = 0; // 0 not tried yet, 1 ready, -1 off / failed
++        GlSyncApi m_sync{};
++        GLuint m_composeProgram = 0u, m_composeVao = 0u;
++        GLuint m_ringTex[kRingSlots] = {};
++        GLuint m_ringFbo[kRingSlots] = {};
++        struct ComposeUniforms
++        {
++            GLint mode, circ1, circ2, opaque, pmode, bg;
++        } m_cu{};
 +    };
 +
 +    // The GL thread is the one that presents (the async GS worker): `claim` is set only by Present. Before that,
@@ -11793,6 +12343,9 @@ index 0000000..88b5cc6
 +            {
 +                m_glFailed = true;
 +                std::fprintf(stderr, "[gs-gl] GL init failed: CPU rasteriser only\n");
++                // RAIDOU: no GL thread, no presentation ring: the window goes back to the CPU presenter.
++                int expected = static_cast<int>(GsPresenterStatus::Waiting);
++                g_presenterStatus.compare_exchange_strong(expected, static_cast<int>(GsPresenterStatus::Failed));
 +                return false;
 +            }
 +        }
@@ -11806,7 +12359,7 @@ index 0000000..88b5cc6
 +            return false;
 +        std::fprintf(stderr, "[gs-gl] OpenGL %s on %s%s\n", reinterpret_cast<const char *>(gl.GetString(GL_VERSION)),
 +                     reinterpret_cast<const char *>(gl.GetString(GL_RENDERER)), m_compare ? " (compare mode)" : "");
-+        m_program = compileProgram();
++        m_program = compileProgram(kVertexShader, kFragmentShader);
 +        if (!m_program)
 +            return false;
 +        m_u.target = gl.GetUniformLocation(m_program, "uTarget");
@@ -11885,6 +12438,19 @@ index 0000000..88b5cc6
 +            if (!t.depth && t.base == frame.fbp)
 +                return t.pages();
 +        return pagesOf(frame.fbp * 32u, frame.fbw, frame.psm, 0u, 1u);
++    }
++
++    // RAIDOU: the pages a CPU fallback draw / clear into `ctx.frame` may write. Without a GL target for the frame,
++    // targetPages gives only its first page row; with the GPU presenter (no per-latch read-back of every target to
++    // hide it) a display target overlapping the further rows must see them as changed, so take the scissor's rows.
++    // Unchanged with the CPU presenter.
++    PageRange GSGLBackend::drawPages(const GSContext &ctx) const
++    {
++        for (const Target &t : m_targets)
++            if (!t.depth && t.base == ctx.frame.fbp)
++                return t.pages();
++        const uint32_t rows = m_ringState == 1 ? static_cast<uint32_t>(std::max(static_cast<int>(ctx.scissor.y1) + 1, 1)) : 1u;
++        return pagesOf(ctx.frame.fbp * 32u, ctx.frame.fbw, ctx.frame.psm, 0u, rows);
 +    }
 +
 +    GSGLBackend::Target *GSGLBackend::target(bool depth, uint32_t base, uint32_t bw, uint32_t psm, int rowsNeeded)
@@ -12133,14 +12699,14 @@ index 0000000..88b5cc6
 +        const GSContext &ctx = batch.state.context;
 +        if (!m_compare)
 +        {
-+            readBackOverlapping(targetPages(ctx.frame), true);
++            readBackOverlapping(drawPages(ctx), true); // RAIDOU: drawPages (= targetPages with the CPU presenter)
 +            if (batch.state.prim.tme)
 +                readBackOverlapping(pagesOf(ctx.tex0.tbp0, ctx.tex0.tbw, ctx.tex0.psm, 0u, batch.state.textureHeight), true);
 +        }
 +        m_cpu.Submit(batch);
 +        if (!m_compare)
 +        {
-+            bumpPages(targetPages(ctx.frame));
++            bumpPages(drawPages(ctx));
 +            for (const Target &t : m_targets)
 +                if (t.depth && t.base == ctx.zbuf.zbp)
 +                    bumpPages(t.pages());
@@ -12488,11 +13054,15 @@ index 0000000..88b5cc6
 +    PresentationFrame GSGLBackend::Present(const GSPresentationRequest &request)
 +    {
 +        flushBatch();
++        t_presentTookFrame = false; // RAIDOU
 +        if (glThread())
 +        {
++            // RAIDOU: with the GPU presenter the picture is composed from the targets: no read-back for it here
++            // (frames it cannot compose read everything back in presentToRing, as below).
++            const bool toRing = !m_compare && ringReady();
 +            if (m_compare)
 +                compareFrame(request);
-+            else
++            else if (!toRing)
 +                for (Target &t : m_targets)
 +                    if (!t.depth)
 +                        readBackTarget(t);
@@ -12512,8 +13082,328 @@ index 0000000..88b5cc6
 +                m_fallbacks.clear();
 +                m_frames = m_gpuPrims = m_flushes = m_readbacks = m_uploads = m_texUploads = 0u;
 +            }
++            if (toRing)
++                return presentToRing(request);
 +        }
 +        return m_cpu.Present(request);
++    }
++
++    // RAIDOU: GPU presenter. Set up on the first present on the GL thread when gsGlPresenterConfigure ran.
++    bool GSGLBackend::ringReady()
++    {
++        if (m_ringState == 0)
++        {
++            m_ringState = -1;
++            if (g_presenterStatus.load(std::memory_order_acquire) != static_cast<int>(GsPresenterStatus::Waiting))
++                return false; // not configured (PS2X_PRESENT=cpu and the like)
++            if (initRing())
++                m_ringState = 1;
++            else
++            {
++                g_presenterStatus.store(static_cast<int>(GsPresenterStatus::Failed), std::memory_order_release);
++                std::fprintf(stderr, "[present] the GL presentation ring could not be set up: CPU presenter\n");
++            }
++        }
++        else if (m_ringState == 1 && g_presenterStatus.load(std::memory_order_acquire) == static_cast<int>(GsPresenterStatus::Failed))
++            m_ringState = -1; // RAIDOU: the window gave up on the ring (watchdog, fence failure): today's path again
++        return m_ringState == 1;
++    }
++
++    bool GSGLBackend::initRing()
++    {
++        if (!loadGlSync(m_sync))
++            return false;
++        m_composeProgram = compileProgram(kComposeVertexShader, kComposeFragmentShader);
++        if (!m_composeProgram)
++            return false;
++        m_cu.mode = gl.GetUniformLocation(m_composeProgram, "uMode");
++        m_cu.circ1 = gl.GetUniformLocation(m_composeProgram, "uCirc1");
++        m_cu.circ2 = gl.GetUniformLocation(m_composeProgram, "uCirc2");
++        m_cu.opaque = gl.GetUniformLocation(m_composeProgram, "uOpaque");
++        m_cu.pmode = gl.GetUniformLocation(m_composeProgram, "uPmode");
++        m_cu.bg = gl.GetUniformLocation(m_composeProgram, "uBg");
++        gl.UseProgram(m_composeProgram);
++        gl.Uniform1i(gl.GetUniformLocation(m_composeProgram, "uSrc1"), 3); // units 3 / 4: the GS program uses 0-2
++        gl.Uniform1i(gl.GetUniformLocation(m_composeProgram, "uSrc2"), 4);
++        gl.GenVertexArrays(1, &m_composeVao); // no attributes: the triangle comes from gl_VertexID
++
++        // The window draws these with raylib as it drew its own frame texture: same size, filter and wrap mode
++        // (raylib's default GL_REPEAT), so both presenters put the same pixels on screen.
++        const GLint filter = g_presenterNearest ? GL_NEAREST : GL_LINEAR;
++        const std::vector<uint8_t> zeros(static_cast<size_t>(kRingWidth) * kRingHeight * 4u, 0u);
++        bool ok = true;
++        gl.ActiveTexture(GL_TEXTURE0 + 3);
++        for (int i = 0; i < kRingSlots; ++i)
++        {
++            gl.GenTextures(1, &m_ringTex[i]);
++            gl.BindTexture(GL_TEXTURE_2D, m_ringTex[i]);
++            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kRingWidth, kRingHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, zeros.data());
++            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
++            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
++            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
++            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
++            gl.GenFramebuffers(1, &m_ringFbo[i]);
++            gl.BindFramebuffer(GL_FRAMEBUFFER, m_ringFbo[i]);
++            gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_ringTex[i], 0);
++            const GLenum status = gl.CheckFramebufferStatus(GL_FRAMEBUFFER);
++            if (status != GL_FRAMEBUFFER_COMPLETE)
++            {
++                std::fprintf(stderr, "[present] ring framebuffer %d incomplete: 0x%X\n", i, status);
++                ok = false;
++            }
++            std::lock_guard<std::mutex> lock(g_ring.mutex);
++            g_ring.slots[i].tex = m_ringTex[i];
++        }
++        gl.BindTexture(GL_TEXTURE_2D, 0u);
++        gl.ActiveTexture(GL_TEXTURE0);
++        gl.BindFramebuffer(GL_FRAMEBUFFER, 0u);
++        if (ok)
++            std::fprintf(stderr, "[present] GPU presenter: %d x %dx%d presentation textures, %s filter\n", kRingSlots, kRingWidth,
++                         kRingHeight, g_presenterNearest ? "nearest" : "bilinear");
++        return ok;
++    }
++
++    // RAIDOU: the GL target holding a display circuit's pixels exactly as the CPU CRTC would read them from local
++    // memory (CopyFrameToHostRgba). -1 = `tex` is it, else the RingFallback reason. `needAlpha`: the circuit's alpha
++    // is used (circuit 1 of a merge without MMOD).
++    int GSGLBackend::displaySource(const CrtcCircuit &circuit, bool needAlpha, GLuint &tex)
++    {
++        const GSFrameReg &frame = circuit.frame;
++        if (frame.psm != GS_PSM_CT32 && frame.psm != GS_PSM_CT24)
++            return kFbFormat;
++        if (frame.fbp == 0u)
++            return kFbFbp0;
++        if (frame.fbw == 0u)
++            return kFbLayout; // the CPU CRTC reads it as FBW 10
++        for (const Target &t : m_targets)
++        {
++            if (t.depth || t.base != frame.fbp)
++                continue;
++            if (t.bw != frame.fbw || (t.psm != GS_PSM_CT32 && t.psm != GS_PSM_CT24))
++                return kFbLayout;
++            if (needAlpha && frame.psm == GS_PSM_CT32 && t.psm != GS_PSM_CT32)
++                return kFbLayout; // a CT24 target's alpha is not kept on the GPU the way local memory keeps it
++            if (circuit.x + circuit.width > static_cast<uint32_t>(t.width) || circuit.y + circuit.height > static_cast<uint32_t>(t.height))
++                return kFbOutside;
++            // GPU newer (today's present read-back would copy it to local memory) or in sync: the target has the
++            // pixels. Local memory newer: only the CPU path sees them.
++            if (!t.gpuDirty && (t.syncedGen == 0u || maxGen(t.pages()) > t.syncedGen))
++                return kFbStale;
++            // RAIDOU: another colour target with newer GPU pixels over the displayed rows: the CPU path's read-back of
++            // every target would put its pixels there (in m_targets order), this texture does not have them.
++            const PageRange shown = pagesOf(frame.fbp * 32u, frame.fbw, frame.psm, circuit.y, circuit.height);
++            for (const Target &o : m_targets)
++                if (&o != &t && !o.depth && o.gpuDirty && overlaps(o.pages(), shown))
++                    return kFbAlias;
++            tex = t.tex;
++            return -1;
++        }
++        return kFbNoTarget;
++    }
++
++    // RAIDOU: the CPU CRTC's composition (PresentFromLocalMemory) as compose parameters, when every circuit it reads
++    // has its pixels in a GL target. `meta` gets what the CPU path's PresentationFrame would say (no pixels).
++    bool GSGLBackend::composeOnGpu(const GSPresentationRequest &request, ComposeParams &params, PresentationFrame &meta, int &reason)
++    {
++        const CrtcCircuit c1 = crtcCircuit((request.pmode & 0x1ull) != 0ull, request.dispfb1, request.display1);
++        const CrtcCircuit c2 = crtcCircuit((request.pmode & 0x2ull) != 0ull, request.dispfb2, request.display2);
++        const bool interlaced = (request.smode2 & 0x1ull) != 0ull, frameMode = ((request.smode2 >> 1) & 0x1ull) != 0ull;
++        const bool oddField = (request.vsyncTick & 1ull) != 0ull;
++        params = {};
++        meta = {};
++        if (!c1.valid && !c2.valid)
++        {
++            params.mode = 0; // no frame: the window shows black (the CPU path's 640x448 black picture)
++            return true;
++        }
++        params.field = (interlaced && !frameMode) ? (oddField ? 2 : 1) : 0;
++        auto setCircuit = [](int (&out)[4], const CrtcCircuit &c)
++        {
++            out[0] = static_cast<int>(c.x);
++            out[1] = static_cast<int>(c.y);
++            out[2] = static_cast<int>(c.width);
++            out[3] = static_cast<int>(c.height);
++        };
++        if (c1.valid && c2.valid)
++        {
++            params.mmod = ((request.pmode >> 5) & 1u) != 0u ? 1 : 0;
++            params.amod = ((request.pmode >> 6) & 1u) != 0u ? 1 : 0;
++            params.slbg = ((request.pmode >> 7) & 1u) != 0u ? 1 : 0;
++            params.alp = static_cast<int>((request.pmode >> 8) & 0xFFu);
++            if ((reason = displaySource(c1, params.mmod == 0, params.src1)) >= 0)
++                return false;
++            if ((reason = displaySource(c2, false, params.src2)) >= 0)
++                return false;
++            params.mode = 2;
++            params.width = static_cast<int>(std::max(c1.width, c2.width));
++            params.height = static_cast<int>(std::max(c1.height, c2.height));
++            setCircuit(params.circ1, c1);
++            setCircuit(params.circ2, c2);
++            params.opaque1 = c1.frame.psm == GS_PSM_CT24 ? 1 : 0;
++            params.opaque2 = c2.frame.psm == GS_PSM_CT24 ? 1 : 0;
++            params.bg[0] = static_cast<int>(request.bgcolor & 0xFFu);
++            params.bg[1] = static_cast<int>((request.bgcolor >> 8) & 0xFFu);
++            params.bg[2] = static_cast<int>((request.bgcolor >> 16) & 0xFFu);
++            meta.displayFbp = meta.sourceFbp = c1.frame.fbp;
++        }
++        else
++        {
++            const CrtcCircuit &c = c1.valid ? c1 : c2;
++            if (request.hasPreferredSource && request.preferredDestFbp == c.frame.fbp &&
++                (request.preferredSource.fbw != 0u || request.preferredSource.fbp != c.frame.fbp))
++            {
++                reason = kFbPreferred;
++                return false;
++            }
++            if ((reason = displaySource(c, false, params.src1)) >= 0)
++                return false;
++            params.src2 = params.src1;
++            params.mode = 1;
++            params.width = static_cast<int>(c.width);
++            params.height = static_cast<int>(c.height);
++            setCircuit(params.circ1, c);
++            meta.displayFbp = meta.sourceFbp = c.frame.fbp;
++        }
++        meta.width = static_cast<uint32_t>(params.width);
++        meta.height = static_cast<uint32_t>(params.height);
++        return true;
++    }
++
++    void GSGLBackend::drawCompose(int slot, const ComposeParams &p)
++    {
++        gl.BindFramebuffer(GL_FRAMEBUFFER, m_ringFbo[slot]);
++        gl.Viewport(0, 0, kRingWidth, kRingHeight);
++        gl.Disable(GL_SCISSOR_TEST);
++        gl.Disable(GL_DEPTH_TEST);
++        gl.Disable(GL_BLEND);
++        gl.ColorMask(1, 1, 1, 1);
++        gl.UseProgram(m_composeProgram);
++        gl.Uniform4i(m_cu.mode, p.mode, p.width, p.height, p.field);
++        gl.Uniform4i(m_cu.circ1, p.circ1[0], p.circ1[1], p.circ1[2], p.circ1[3]);
++        gl.Uniform4i(m_cu.circ2, p.circ2[0], p.circ2[1], p.circ2[2], p.circ2[3]);
++        gl.Uniform4i(m_cu.opaque, p.opaque1, p.opaque2, 0, 0);
++        gl.Uniform4i(m_cu.pmode, p.mmod, p.amod, p.slbg, p.alp);
++        gl.Uniform4i(m_cu.bg, p.bg[0], p.bg[1], p.bg[2], 0);
++        gl.ActiveTexture(GL_TEXTURE0 + 3);
++        gl.BindTexture(GL_TEXTURE_2D, p.src1);
++        gl.ActiveTexture(GL_TEXTURE0 + 4);
++        gl.BindTexture(GL_TEXTURE_2D, p.src2);
++        gl.BindVertexArray(m_composeVao);
++        gl.DrawArrays(GL_TRIANGLES, 0, 3);
++        // Leave no target bound on a unit (flushBatch renders into them) and unit 0 active, as the GS path expects.
++        gl.BindTexture(GL_TEXTURE_2D, 0u);
++        gl.ActiveTexture(GL_TEXTURE0 + 3);
++        gl.BindTexture(GL_TEXTURE_2D, 0u);
++        gl.ActiveTexture(GL_TEXTURE0);
++    }
++
++    void GSGLBackend::uploadToRing(int slot, const std::vector<uint8_t> &pixels)
++    {
++        const size_t bytes = static_cast<size_t>(kRingWidth) * kRingHeight * 4u;
++        std::vector<uint8_t> padded;
++        const uint8_t *data = pixels.data();
++        if (pixels.size() < bytes) // the CPU CRTC always returns a full 640x512 frame; be safe anyway
++        {
++            padded.assign(bytes, 0u);
++            std::memcpy(padded.data(), pixels.data(), pixels.size());
++            data = padded.data();
++        }
++        gl.ActiveTexture(GL_TEXTURE0 + 3);
++        gl.BindTexture(GL_TEXTURE_2D, m_ringTex[slot]);
++        gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kRingWidth, kRingHeight, GL_RGBA, GL_UNSIGNED_BYTE, data);
++        gl.BindTexture(GL_TEXTURE_2D, 0u);
++        gl.ActiveTexture(GL_TEXTURE0);
++    }
++
++    // RAIDOU: the latched frame into the presentation ring: composed on the GPU from the targets when possible, else
++    // exactly today's path for this one frame (every colour target read back, CPU CRTC) and uploaded. The returned
++    // frame has the size and frame buffer numbers the CPU path would report, but no pixels.
++    PresentationFrame GSGLBackend::presentToRing(const GSPresentationRequest &request)
++    {
++        // RAIDOU: today's per-latch read-back of every colour target also re-synced colour targets that alias each
++        // other (a read-back bumps the shared pages, the other target re-uploads them at its next draw). Keep doing
++        // that, in the same m_targets order, for the targets that overlap another colour target; the rest need no
++        // read-back for presentation any more.
++        uint64_t aliasResyncs = 0u;
++        for (Target &t : m_targets)
++        {
++            if (t.depth || !t.gpuDirty)
++                continue;
++            const PageRange pages = t.pages();
++            for (const Target &o : m_targets)
++                if (&o != &t && !o.depth && overlaps(o.pages(), pages))
++                {
++                    readBackTarget(t);
++                    ++aliasResyncs;
++                    break;
++                }
++        }
++        if (aliasResyncs != 0u)
++        {
++            std::lock_guard<std::mutex> lock(g_ring.mutex);
++            g_ring.aliasResyncs += aliasResyncs;
++        }
++
++        GsPresentEntry entry{};
++        entry.vsyncTick = request.vsyncTick;
++        entry.vblankHostNs = t_latchVblankHostNs;
++        entry.vblankIdealNs = t_latchVblankIdealNs;
++        ComposeParams params;
++        PresentationFrame meta{};
++        int reason = -1;
++        RingKind kind = kRingGpu;
++        // RAIDOU: decided (no GL work) and, for a CPU-fallback frame, composed exactly as today before a slot is
++        // claimed. Claiming never makes this context wait (no glWaitSync), so the read-backs here and later never
++        // wait for the window's GPU either.
++        const bool onGpu = composeOnGpu(request, params, meta, reason);
++        PresentationFrame cpu{};
++        if (onGpu)
++            kind = params.mode == 0 ? kRingBlack : kRingGpu;
++        else
++        {
++            kind = kRingCpu;
++            for (Target &t : m_targets)
++                if (!t.depth)
++                    readBackTarget(t);
++            cpu = m_cpu.Present(request);
++            if (cpu)
++            {
++                meta.width = cpu.width;
++                meta.height = cpu.height;
++                meta.displayFbp = cpu.displayFbp;
++                meta.sourceFbp = cpu.sourceFbp;
++                meta.usedPreferred = cpu.usedPreferred;
++            }
++        }
++        g_ringLatchAttempts.fetch_add(1u, std::memory_order_relaxed);
++        const int slot = ringBeginWrite(m_sync);
++        t_presentTookFrame = true; // the CPU latch slot is not used either way
++        if (slot < 0)
++            return meta; // every free slot is still being read by the window's GPU: this latch is not shown
++        if (onGpu)
++            drawCompose(slot, params);
++        else if (cpu)
++            uploadToRing(slot, cpu.pixels);
++        else
++        {
++            params = {}; // the CPU CRTC found nothing to show: black
++            drawCompose(slot, params);
++        }
++        if (meta.width != 0u && meta.height != 0u)
++        {
++            entry.picture.width = meta.width;
++            entry.picture.height = meta.height;
++        }
++        else
++        {
++            entry.picture.width = 640u; // what the window draws without a frame (UploadFrame's black picture)
++            entry.picture.height = 448u;
++        }
++        entry.picture.aspect = gsPresentDisplayAspect(entry.picture.width, entry.picture.height);
++        entry.displayFbp = meta.displayFbp;
++        entry.gpuComposed = kind == kRingGpu;
++        ringPublish(m_sync, slot, entry, kind, reason);
++        return meta;
 +    }
 +
 +    // PS2X_GS=compare: the GPU's copy of each displayed frame buffer against the CPU rasteriser's (local memory).
@@ -12597,6 +13487,253 @@ index 0000000..88b5cc6
 +std::unique_ptr<GSRasterBackend> gsCreateGlBackend(GLFWwindow *context, bool compareMode)
 +{
 +    return std::make_unique<GSGLBackend>(context, compareMode);
++}
++
++// ---- RAIDOU: GPU presenter API (gs_gl_backend.h) ----
++
++float gsPresentDisplayAspect(uint32_t width, uint32_t height)
++{
++    // RAIDOU: the PS2 shows its 640x448 (or 512x448...) frame on a 4:3 screen, so pixels aren't square;
++    // PS2X_ASPECT=raw keeps square pixels. (Moved here from ps2_runtime.cpp's present loop, same arithmetic.)
++    static const bool s_rawAspect = []() { const char *e = std::getenv("PS2X_ASPECT"); return e && std::strcmp(e, "raw") == 0; }();
++    const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, width));
++    const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, height));
++    return s_rawAspect ? srcWidth / srcHeight : 4.0f / 3.0f;
++}
++
++bool gsGlPresenterConfigure(bool nearestFilter, bool boundRenderAhead)
++{
++    if (!glfwGetCurrentContext() || !loadGlSync(g_glMainSync))
++        return false;
++    g_presenterNearest = nearestFilter;
++    g_presenterBoundAhead = boundRenderAhead;
++    g_presenterStatus.store(static_cast<int>(GsPresenterStatus::Waiting), std::memory_order_release);
++    return true;
++}
++
++// RAIDOU: render-ahead bound (PS2X_PRESENT_RENDERAHEAD): the fence gsGlPresenterAfterSwap placed after the last
++// swap, waited for here on the window thread only (it holds no lock), so the driver queues about one frame.
++bool gsGlPresenterWaitFrame()
++{
++    if (!g_frameFence)
++        return false;
++    constexpr GLuint64 kTimeoutNs = 50000000ull; // 50 ms: a stuck GPU must not freeze the window loop
++    g_glMainSync.ClientWaitSync(g_frameFence, GL_SYNC_FLUSH_COMMANDS_BIT, kTimeoutNs);
++    g_glMainSync.DeleteSync(g_frameFence);
++    g_frameFence = nullptr;
++    return true;
++}
++
++GsPresenterStatus gsGlPresenterStatus()
++{
++    return static_cast<GsPresenterStatus>(g_presenterStatus.load(std::memory_order_acquire));
++}
++
++bool gsGlPresenterAcquire(GsPresentEntry &newest, GsPresentEntry *older)
++{
++    if (older)
++        *older = GsPresentEntry{};
++    if (gsGlPresenterStatus() != GsPresenterStatus::Active || !g_glMainSync.ClientWaitSync)
++        return false;
++    // RAIDOU: no GL call while the lock is held (the GS worker needs it at every latch, and a driver call of this
++    // context may wait behind its vsync'd swap). 1) copy the fences of the published, not yet complete slots;
++    // 2) test them unlocked (write fences are deleted on this thread only, gsGlPresenterAfterSwap, so they stay
++    // valid); 3) mark the ones that signalled, if the slot still holds that picture. A published slot is usable once
++    // its fence has signalled (seen from this context: then binding the texture here shows the GS context's writes).
++    struct Poll
++    {
++        int slot;
++        uint64_t seq;
++        GLsync fence;
++        GLenum result;
++    };
++    Poll polls[kRingSlots];
++    int count = 0;
++    {
++        std::lock_guard<std::mutex> lock(g_ring.mutex);
++        for (int i = 0; i < kRingSlots; ++i)
++        {
++            const RingSlot &s = g_ring.slots[i];
++            if (s.ready && !s.complete && s.writeFence)
++                polls[count++] = Poll{i, s.entry.seq, s.writeFence, GL_TIMEOUT_EXPIRED};
++        }
++    }
++    bool waitFailed = false;
++    for (int k = 0; k < count; ++k)
++    {
++        polls[k].result = g_glMainSync.ClientWaitSync(polls[k].fence, 0u, 0ull);
++        waitFailed = waitFailed || polls[k].result == GL_WAIT_FAILED;
++    }
++    if (waitFailed)
++    {
++        presenterFail("a presentation fence wait failed");
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(g_ring.mutex);
++    for (int k = 0; k < count; ++k)
++    {
++        RingSlot &s = g_ring.slots[polls[k].slot];
++        if (s.ready && s.entry.seq == polls[k].seq && s.writeFence == polls[k].fence && syncSignalled(polls[k].result))
++            s.complete = true;
++    }
++    int newer = -1; // the newest completed entry after the one shown last
++    for (int i = 0; i < kRingSlots; ++i)
++    {
++        const RingSlot &s = g_ring.slots[i];
++        if (!s.ready || s.entry.seq <= g_ring.shownSeq || !s.complete)
++            continue;
++        if (newer < 0 || s.entry.seq > g_ring.slots[newer].entry.seq)
++            newer = i;
++    }
++    // RAIDOU: watchdog. The GS worker latches 60 pictures a second into the ring; if none of them completes for
++    // ~2 s while this loop keeps running (fences that never signal, a lost GPU), the window would freeze on its
++    // last picture. A gap between calls (minimised: PollInputEvents blocks; a window drag's modal loop) restarts it.
++    {
++        static uint64_t s_baseLatches = 0u;
++        static auto s_lastCall = std::chrono::steady_clock::time_point{};
++        const auto now = std::chrono::steady_clock::now();
++        const uint64_t latches = g_ringLatchAttempts.load(std::memory_order_relaxed);
++        if (newer >= 0 || now - s_lastCall > std::chrono::milliseconds(500) || latches < s_baseLatches)
++            s_baseLatches = latches;
++        s_lastCall = now;
++        if (latches - s_baseLatches > 120u)
++        {
++            presenterFail("the presentation ring stalled (no completed picture for 120 latches)");
++            return false;
++        }
++    }
++    const int shown = newer >= 0 ? newer : g_ring.held[0]; // nothing newer: the same one again (held, so intact)
++    if (shown < 0)
++        return false;
++    // The latest completed entry before it, for an interpolator (and held, so it stays intact too).
++    const uint64_t shownSeq = g_ring.slots[shown].entry.seq;
++    int before = -1;
++    for (int i = 0; i < kRingSlots; ++i)
++    {
++        const RingSlot &s = g_ring.slots[i];
++        if (i == shown || !s.ready || s.entry.seq >= shownSeq || !s.complete)
++            continue;
++        if (before < 0 || s.entry.seq > g_ring.slots[before].entry.seq)
++            before = i;
++    }
++    g_ring.held[0] = shown;
++    g_ring.held[1] = before;
++    g_ring.shownSeq = shownSeq;
++    newest = g_ring.slots[shown].entry;
++    if (older && before >= 0)
++        *older = g_ring.slots[before].entry;
++    return true;
++}
++
++void gsGlPresenterAfterSwap()
++{
++    if (gsGlPresenterStatus() != GsPresenterStatus::Active || !g_glMainSync.FenceSync)
++        return;
++    int held[2];
++    std::vector<GLsync> retiredWrite;
++    {
++        std::lock_guard<std::mutex> lock(g_ring.mutex);
++        held[0] = g_ring.held[0];
++        held[1] = g_ring.held[1];
++        retiredWrite.swap(g_ring.retiredWriteFences);
++    }
++    // RAIDOU: write fences the GS worker replaced; only this thread tests them (gsGlPresenterAcquire), so they are
++    // deleted here, outside the lock (sync objects are shared: deleting another context's is fine).
++    for (GLsync f : retiredWrite)
++        g_glMainSync.DeleteSync(f);
++    // After the swap, so the fences come after every draw of this refresh that may have read the textures. One per
++    // slot: each slot's read fence is deleted on its own (by the GS worker).
++    GLsync fences[2] = {nullptr, nullptr};
++    bool missing = false;
++    for (int k = 0; k < 2; ++k)
++        if (held[k] >= 0)
++        {
++            fences[k] = g_glMainSync.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0u);
++            missing = missing || !fences[k];
++        }
++    // RAIDOU: the interpolator's fence (it owns it) and the render-ahead bound's fence (gsGlPresenterWaitFrame).
++    void *user = nullptr;
++    const GsPresentAfterSwapFn afterSwap = g_presentAfterSwap.load(std::memory_order_acquire);
++    if (afterSwap)
++        user = g_presentInterpolatorUser.load(std::memory_order_relaxed);
++    GLsync interpolatorFence = afterSwap ? g_glMainSync.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0u) : nullptr;
++    if (g_presenterBoundAhead)
++    {
++        if (g_frameFence) // not waited for (the loop did not call gsGlPresenterWaitFrame): replace it
++            g_glMainSync.DeleteSync(g_frameFence);
++        g_frameFence = g_glMainSync.FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0u);
++    }
++    g_glMainSync.Flush(); // the GS context tests these: they must reach the GPU
++    if (missing || (afterSwap && !interpolatorFence))
++        g_glMainSync.Finish(); // RAIDOU: no fence: the reads are done once this returns (null read fence = done)
++    {
++        std::lock_guard<std::mutex> lock(g_ring.mutex);
++        for (int k = 0; k < 2; ++k)
++            if (held[k] >= 0)
++            {
++                // The replaced fence may be under test on the GS worker: it deletes it (ringBeginWrite).
++                if (GLsync old = g_ring.slots[held[k]].readFence)
++                    g_ring.retiredReadFences.push_back(old);
++                g_ring.slots[held[k]].readFence = fences[k];
++            }
++    }
++    if (afterSwap)
++        afterSwap(interpolatorFence, user);
++}
++
++void gsGlPresenterTakeStats(GsPresenterStats &out)
++{
++    out = GsPresenterStats{};
++    std::lock_guard<std::mutex> lock(g_ring.mutex);
++    out.gpuComposed = g_ring.gpuComposed;
++    out.cpuFallback = g_ring.cpuFallback;
++    out.black = g_ring.black;
++    out.ringFull = g_ring.ringFull;
++    out.aliasResyncs = g_ring.aliasResyncs;
++    out.latches = g_ring.latches;
++    out.latchAvgMs = g_ring.latches ? g_ring.latchSumMs / static_cast<double>(g_ring.latches) : 0.0;
++    out.latchMaxMs = g_ring.latchMaxMs;
++    size_t at = 0u;
++    for (int i = 0; i < kFbCount; ++i)
++    {
++        if (g_ring.reasons[i] == 0u || at + 1u >= sizeof(out.fallbackReasons))
++            continue;
++        const int n = std::snprintf(out.fallbackReasons + at, sizeof(out.fallbackReasons) - at, " %s=%llu", kRingFallbackNames[i],
++                                    static_cast<unsigned long long>(g_ring.reasons[i]));
++        if (n > 0)
++            at = std::min(sizeof(out.fallbackReasons) - 1u, at + static_cast<size_t>(n));
++    }
++    g_ring.gpuComposed = g_ring.cpuFallback = g_ring.black = g_ring.ringFull = g_ring.aliasResyncs = g_ring.latches = 0u;
++    g_ring.latchSumMs = g_ring.latchMaxMs = 0.0;
++    std::fill(std::begin(g_ring.reasons), std::end(g_ring.reasons), 0ull);
++}
++
++void gsGlPresenterSetInterpolator(GsPresentInterpolateFn fn, GsPresentAfterSwapFn afterSwap, void *user)
++{
++    g_presentInterpolatorUser.store(user, std::memory_order_relaxed);
++    g_presentAfterSwap.store(afterSwap, std::memory_order_release);
++    g_presentInterpolator.store(fn, std::memory_order_release);
++}
++
++GsPresentInterpolateFn gsGlPresenterInterpolator(void **user)
++{
++    GsPresentInterpolateFn fn = g_presentInterpolator.load(std::memory_order_acquire);
++    if (user)
++        *user = g_presentInterpolatorUser.load(std::memory_order_relaxed);
++    return fn;
++}
++
++void gsGlPresentSetLatchTimes(int64_t vblankHostNs, int64_t vblankIdealNs)
++{
++    t_latchVblankHostNs = vblankHostNs;
++    t_latchVblankIdealNs = vblankIdealNs;
++}
++
++bool gsGlPresentTookFrame()
++{
++    const bool took = t_presentTookFrame;
++    t_presentTookFrame = false;
++    return took;
 +}
 diff --git a/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp b/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
 index c0507c7..d2ab3f4 100644
@@ -13518,7 +14655,7 @@ index 37b6a4d..433aadb 100644
                 (ctrl & 0x8u);
          return stat;
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index 45cb9d2..28328a3 100644
+index 45cb9d2..64a7662 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -5,6 +5,7 @@
@@ -13798,10 +14935,337 @@ index 45cb9d2..28328a3 100644
          UpdateTexture(tex, blank.data);
          UnloadImage(blank);
          outWidth = FB_WIDTH;
-@@ -477,10 +688,52 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -477,10 +688,379 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      s_hasUploadedFrame = true;
  }
  
++// RAIDOU: host presenter, PS2X_PRESENT:
++//  - "cpu": UploadFrame above (the CPU-composed latch slot, uploaded on each new vblank tick), 60 fps cap, no vsync:
++//    the loop as it always was. Also used with the CPU GS, PS2X_GS=compare, PS2X_GS_VERIFY=1, PS2X_VBLANK_LATCH=0,
++//    PS2X_GS_ASYNC=0, or when GL presentation is unavailable.
++//  - "gl" (default with PS2X_GS=gl): the GS worker composes every latched frame on the GPU into a ring of textures
++//    shared with this window (gs_gl_backend.h); each refresh draws the newest completed one, picked by sequence
++//    number (never an older one, no tick race). Vsync at the monitor's refresh, no 60 fps cap (a safety cap at twice
++//    the refresh, and just above the refresh if vsync turns out not to limit the loop while the window is in front).
++//    PS2X_PRESENT_VSYNC=0: no vsync, 60 fps cap. The driver's render-ahead is bounded to about one frame (a fence
++//    after each swap, waited for before the next refresh; PS2X_PRESENT_RENDERAHEAD=0 leaves it to the driver).
++//    Input is polled by EndDrawing as before, now once per refresh.
++// The guest never waits on this loop: its vblanks come from the EE scheduler, and the ring never blocks the GS
++// worker (it composes into a slot the window does not hold, or skips the latch when every free one is still read).
++#if defined(PLATFORM_VITA)
++namespace
++{
++    struct HostPresent // the Vita build keeps the CPU presenter
++    {
++        bool gl = false;
++        uint32_t lastCpuWidth = FB_WIDTH, lastCpuHeight = DEFAULT_DISPLAY_HEIGHT;
++    };
++    HostPresent g_hostPresent;
++    bool hostPresentGlFrame(Texture2D &, uint32_t &, uint32_t &, float &) { return false; }
++    void hostPresentAfterSwap() {}
++}
++#else
++namespace
++{
++    struct HostPresent
++    {
++        bool gl = false;      // GPU presenter
++        bool vsync = false;   // vsync requested
++        bool boundAhead = false; // RAIDOU: render-ahead bound (gsGlPresenterWaitFrame each refresh)
++        int monitorHz = 0;    // GetMonitorRefreshRate of the window's monitor (0 = unknown)
++        int capFps = 0;       // SetTargetFPS value in gl mode
++        bool vsyncCapped = false; // vsync did not limit the loop: capped just above the refresh
++        int fastSeconds = 0;
++        // RAIDOU: the window state the monitor refresh was last read for (re-read only when it changes).
++        bool queryRefresh = false; // F11 toggled: read it again
++        bool wasActive = false;    // focused and not minimised
++        float queryX = 0.0f, queryY = 0.0f;
++        int queryWidth = 0, queryHeight = 0;
++        uint32_t lastCpuWidth = FB_WIDTH, lastCpuHeight = DEFAULT_DISPLAY_HEIGHT; // the CPU path's last picture
++        uint64_t lastSeq = 0u;
++        bool showedNew = false;     // this refresh shows an entry for the first time
++        int64_t shownVblankNs = 0;  // its vblank time
++        int64_t pendingVblankNs = 0; // RAIDOU: render-ahead bound: sampled once that refresh's GPU work is done
++        // statistics
++        std::chrono::steady_clock::time_point statsSince{}, rateSince{};
++        uint64_t presents = 0u, ringPresents = 0u, newFrames = 0u, repeats = 0u, skipped = 0u, ratePresents = 0u;
++        uint64_t latencyCount = 0u;
++        double latencySumMs = 0.0, latencyMaxMs = 0.0;
++    };
++    HostPresent g_hostPresent;
++
++    int64_t hostSteadyNs()
++    {
++        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    }
++
++    // Twice the refresh (60 Hz -> 120): never reached while vsync works, a bound on the GPU load if it does not.
++    int hostPresentSafetyCap(int monitorHz)
++    {
++        return std::clamp(2 * (monitorHz > 0 ? monitorHz : 60), 120, 600);
++    }
++
++    void hostPresentApplyCap()
++    {
++        HostPresent &p = g_hostPresent;
++        // RAIDOU: when vsync does not limit the loop, a cap a little above the refresh (GLFW reports 59.94 Hz modes
++        // as 59: a cap below the true refresh would drop a refresh every second); the PSU only needs a bound.
++        const int hz = p.monitorHz > 0 ? p.monitorHz : 60;
++        const int cap = p.vsyncCapped ? hz + std::max(3, hz / 10) : hostPresentSafetyCap(p.monitorHz);
++        if (cap != p.capFps)
++        {
++            p.capFps = cap;
++            SetTargetFPS(cap);
++        }
++    }
++
++    // RAIDOU: the monitor refresh, read with the window state it belongs to. Each read enumerates the display modes
++    // of every monitor (milliseconds on some systems), so hostPresentAfterSwap calls this only when that state changed.
++    void hostPresentReadRefresh()
++    {
++        HostPresent &p = g_hostPresent;
++        const Vector2 pos = GetWindowPosition();
++        p.queryX = pos.x;
++        p.queryY = pos.y;
++        p.queryWidth = GetScreenWidth();
++        p.queryHeight = GetScreenHeight();
++        p.queryRefresh = false;
++        const int hz = GetMonitorRefreshRate(GetCurrentMonitor());
++        if (hz != p.monitorHz)
++        {
++            p.monitorHz = hz;
++            p.vsyncCapped = false; // a new mode: give vsync another chance
++            p.fastSeconds = 0;
++        }
++    }
++
++    // RAIDOU: the run loop, after F11 (borderless fullscreen toggle): the window may be on another mode / monitor.
++    void hostPresentWindowChanged()
++    {
++        HostPresent &p = g_hostPresent;
++        if (!p.gl || !p.vsync)
++            return;
++        p.queryRefresh = true;
++        p.vsyncCapped = false; // re-armed: the fast-loop check decides again
++        p.fastSeconds = 0;
++    }
++
++    // initialize(), after the GS backend is chosen. `glGsBackend`: the GL GS backend exists (gl or compare mode).
++    void hostPresentConfigure(bool glGsBackend, bool compareMode)
++    {
++        const char *mode = std::getenv("PS2X_PRESENT");
++        if (mode && std::strcmp(mode, "cpu") == 0)
++            return; // today's presenter, unchanged
++        const bool asked = mode && std::strcmp(mode, "gl") == 0;
++        const char *why = nullptr;
++        auto envIs = [](const char *name, char first) // the first character, as the GS frontend reads these switches
++        {
++            const char *e = std::getenv(name);
++            return e && e[0] == first;
++        };
++        if (!glGsBackend)
++        {
++            if (asked)
++                std::fprintf(stderr, "[present] PS2X_PRESENT=gl needs the GL GS backend (PS2X_GS=gl): CPU presenter\n");
++            return; // CPU GS: the CPU presenter, as always
++        }
++        if (compareMode)
++            why = "PS2X_GS=compare";
++        else if (envIs("PS2X_GS_VERIFY", '1'))
++            why = "PS2X_GS_VERIFY=1";
++        else if (envIs("PS2X_VBLANK_LATCH", '0'))
++            why = "PS2X_VBLANK_LATCH=0";
++        else if (envIs("PS2X_GS_ASYNC", '0'))
++            why = "PS2X_GS_ASYNC=0";
++        else if (const char *m = std::getenv("PS2X_GS_ASYNC_MASK"); m && (static_cast<uint32_t>(std::strtoul(m, nullptr, 0)) & 0x1Fu) != 0x1Fu)
++            why = "PS2X_GS_ASYNC_MASK"; // RAIDOU: masked GS work runs inline on the EE thread, where the GL backend
++                                        // draws with the CPU rasteriser without marking local memory newer
++        const char *filter = std::getenv("PS2X_FILTER");
++        const bool boundAhead = !envIs("PS2X_PRESENT_RENDERAHEAD", '0'); // RAIDOU: 0 = the driver's own queue depth
++        if (!why && !gsGlPresenterConfigure(filter && std::strcmp(filter, "nearest") == 0, boundAhead))
++            why = "no GL sync objects in the window context";
++        if (why)
++        {
++            std::fprintf(stderr, "[present] CPU presenter (%s)\n", why);
++            return;
++        }
++        HostPresent &p = g_hostPresent;
++        p.gl = true;
++        p.vsync = !envIs("PS2X_PRESENT_VSYNC", '0');
++        p.boundAhead = boundAhead;
++        p.statsSince = p.rateSince = std::chrono::steady_clock::now();
++        if (p.vsync)
++        {
++            SetWindowState(FLAG_VSYNC_HINT); // glfwSwapInterval(1) on the window's context
++            hostPresentReadRefresh();
++            p.wasActive = IsWindowFocused() && !IsWindowMinimized();
++            hostPresentApplyCap();
++            std::fprintf(stderr, "[present] GPU presenter (PS2X_PRESENT=gl): vsync on, monitor %d Hz, safety cap %d fps, render-ahead %s\n",
++                         p.monitorHz, p.capFps, p.boundAhead ? "1 frame" : "driver (PS2X_PRESENT_RENDERAHEAD=0)");
++        }
++        else
++        {
++            p.capFps = 60; // SetTargetFPS(60) stays
++            std::fprintf(stderr, "[present] GPU presenter (PS2X_PRESENT=gl): vsync off (PS2X_PRESENT_VSYNC=0), 60 fps cap, render-ahead %s\n",
++                         p.boundAhead ? "1 frame" : "driver (PS2X_PRESENT_RENDERAHEAD=0)");
++        }
++    }
++
++    void hostPresentRecordLatency(int64_t vblankNs)
++    {
++        HostPresent &p = g_hostPresent;
++        const double ms = static_cast<double>(hostSteadyNs() - vblankNs) / 1.0e6;
++        ++p.latencyCount;
++        p.latencySumMs += ms;
++        p.latencyMaxMs = std::max(p.latencyMaxMs, ms);
++    }
++
++    // RAIDOU: where between two latched frames this refresh lies, for an interpolator (no behaviour yet: none is
++    // registered). Guest time of an entry = its vblank's ideal deadline (else when the EE processed it); the newer
++    // frame is reached one guest period after its vblank. The interpolation stage replaces this with the predicted
++    // display time of the refresh.
++    double hostPresentPhase(const GsPresentEntry &older, const GsPresentEntry &newer)
++    {
++        auto guestNs = [](const GsPresentEntry &e) { return e.vblankIdealNs != 0 ? e.vblankIdealNs : e.vblankHostNs; };
++        const int64_t t0 = guestNs(older), t1 = guestNs(newer);
++        if (t0 == 0 || t1 <= t0)
++            return 1.0;
++        constexpr int64_t kGuestPeriodNs = 16667000; // EeScheduler's vblank period
++        const double t = static_cast<double>(hostSteadyNs() - kGuestPeriodNs - t0) / static_cast<double>(t1 - t0);
++        return std::clamp(t, 0.0, 1.0);
++    }
++
++    // PS2X_PRESENT=gl, before BeginDrawing: the picture of this refresh. false = take the CPU latch slot
++    // (UploadFrame): before the GS worker's first ring entry, and for good once GL presentation failed. true with
++    // `tex` untouched = keep the last CPU picture (the ring's first entry is not complete yet).
++    bool hostPresentGlFrame(Texture2D &tex, uint32_t &width, uint32_t &height, float &aspect)
++    {
++        HostPresent &p = g_hostPresent;
++        ++p.presents;
++        p.showedNew = false;
++        const GsPresenterStatus status = gsGlPresenterStatus();
++        if (status == GsPresenterStatus::Failed)
++        {
++            if (p.vsync)
++                ClearWindowState(FLAG_VSYNC_HINT);
++            SetTargetFPS(60);
++            p.gl = false;
++            std::fprintf(stderr, "[present] GL presentation unavailable: CPU presenter (60 fps, no vsync)\n");
++            return false;
++        }
++        if (status != GsPresenterStatus::Active)
++            return false;
++        // RAIDOU: render-ahead bound: the GPU finishes the previous refresh before this one picks its entry (this
++        // thread only waits; the GS worker and the EE never do). That refresh's latency sample is taken here.
++        const int64_t pendingVblankNs = p.pendingVblankNs;
++        p.pendingVblankNs = 0;
++        if (gsGlPresenterWaitFrame() && pendingVblankNs != 0)
++            hostPresentRecordLatency(pendingVblankNs);
++        GsPresentEntry entry{}, older{};
++        if (!gsGlPresenterAcquire(entry, &older))
++        {
++            width = p.lastCpuWidth;
++            height = p.lastCpuHeight;
++            return true;
++        }
++        ++p.ringPresents;
++        if (entry.seq != p.lastSeq)
++        {
++            if (p.lastSeq != 0u && entry.seq > p.lastSeq + 1u)
++                p.skipped += entry.seq - p.lastSeq - 1u;
++            p.lastSeq = entry.seq;
++            ++p.newFrames;
++            p.showedNew = true;
++            p.shownVblankNs = entry.vblankHostNs;
++        }
++        else
++            ++p.repeats;
++        GsPresentPicture picture = entry.picture;
++        void *user = nullptr;
++        if (GsPresentInterpolateFn interpolate = gsGlPresenterInterpolator(&user); interpolate && older.seq != 0u)
++        {
++            GsPresentPicture between{};
++            if (interpolate(older, entry, hostPresentPhase(older, entry), between, user) && between.texture != 0u)
++                picture = between;
++        }
++        tex = Texture2D{picture.texture, picture.texWidth, picture.texHeight, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
++        width = picture.width;
++        height = picture.height;
++        aspect = picture.aspect;
++        return true;
++    }
++
++    // PS2X_PRESENT=gl, after EndDrawing (swap + input poll): read fences, statistics, the refresh / vsync check.
++    void hostPresentAfterSwap()
++    {
++        HostPresent &p = g_hostPresent;
++        gsGlPresenterAfterSwap();
++        if (p.showedNew && p.shownVblankNs != 0)
++        {
++            if (p.boundAhead && gsGlPresenterStatus() == GsPresenterStatus::Active)
++                p.pendingVblankNs = p.shownVblankNs; // RAIDOU: sampled when this refresh's GPU work is done
++            else
++                hostPresentRecordLatency(p.shownVblankNs);
++        }
++        ++p.ratePresents;
++        const auto now = std::chrono::steady_clock::now();
++        const double rateSecs = std::chrono::duration<double>(now - p.rateSince).count();
++        if (rateSecs >= 1.0)
++        {
++            // Once a second: whether vsync really limits the loop (a driver setting can force it off; this PC's
++            // power supply wants a cap either way), and the window's monitor refresh when the window changed.
++            if (p.vsync)
++            {
++                const double fps = static_cast<double>(p.ratePresents) / rateSecs;
++                // RAIDOU: many drivers stop blocking the swap while the window is hidden / not in front: only a
++                // focused, visible window's fast seconds count, and focus coming back re-arms the check.
++                const bool active = IsWindowFocused() && !IsWindowMinimized();
++                const Vector2 pos = GetWindowPosition();
++                if (p.queryRefresh || active != p.wasActive || pos.x != p.queryX || pos.y != p.queryY || GetScreenWidth() != p.queryWidth ||
++                    GetScreenHeight() != p.queryHeight)
++                    hostPresentReadRefresh();
++                if (active && !p.wasActive)
++                {
++                    p.vsyncCapped = false;
++                    p.fastSeconds = 0;
++                }
++                p.wasActive = active;
++                const int ref = p.monitorHz > 0 ? p.monitorHz : 60;
++                p.fastSeconds = active && fps > ref * 1.25 + 5.0 ? p.fastSeconds + 1 : 0;
++                if (p.fastSeconds >= 2 && !p.vsyncCapped)
++                {
++                    p.vsyncCapped = true;
++                    std::fprintf(stderr, "[present] vsync does not limit the loop (%.0f fps on a %d Hz monitor): capped at %d fps\n", fps,
++                                 p.monitorHz, ref + std::max(3, ref / 10));
++                }
++                hostPresentApplyCap();
++            }
++            p.ratePresents = 0u;
++            p.rateSince = now;
++        }
++        const double secs = std::chrono::duration<double>(now - p.statsSince).count();
++        if (secs >= 5.0)
++        {
++            GsPresenterStats gs;
++            gsGlPresenterTakeStats(gs);
++            std::fprintf(stderr,
++                         "[present] gl, vsync %s, monitor %d Hz, cap %d: %.1f presents/s (%.1f from the ring), %.1f new frames/s, %.1f repeats/s, "
++                         "%.1f skipped frames/s; GS: %.1f GPU-composed/s, %.1f CPU-fallback/s, %.1f black/s, %llu ring full, "
++                         "%llu alias re-syncs (fallbacks:%s); vblank->%s avg %.1f ms max %.1f ms; vblank->composed avg %.1f ms max %.1f ms\n",
++                         p.vsync ? (p.vsyncCapped ? "on (not limiting)" : "on") : "off", p.monitorHz, p.capFps, p.presents / secs,
++                         p.ringPresents / secs, p.newFrames / secs, p.repeats / secs, p.skipped / secs, gs.gpuComposed / secs,
++                         gs.cpuFallback / secs, gs.black / secs, static_cast<unsigned long long>(gs.ringFull),
++                         static_cast<unsigned long long>(gs.aliasResyncs), gs.fallbackReasons[0] ? gs.fallbackReasons : " none",
++                         p.boundAhead ? "GPU done" : "swap", p.latencyCount ? p.latencySumMs / p.latencyCount : 0.0, p.latencyMaxMs,
++                         gs.latchAvgMs, gs.latchMaxMs);
++            p.presents = p.ringPresents = p.newFrames = p.repeats = p.skipped = p.latencyCount = 0u;
++            p.latencySumMs = p.latencyMaxMs = 0.0;
++            p.statsSince = now;
++        }
++    }
++}
++#endif
++
 +// RAIDOU: the IOP of the (single) runtime, for HLE stubs that drive IOP hardware (sceSdRemote block transfers).
 +static ps2x::iop::IopSubsystem *g_raidouIopSubsystem = nullptr;
 +ps2x::iop::IopSubsystem *raidouIopSubsystem() { return g_raidouIopSubsystem; }
@@ -13851,7 +15315,7 @@ index 45cb9d2..28328a3 100644
  
      m_eeScheduler = std::make_unique<EeScheduler>(*this);
  
-@@ -500,11 +753,12 @@ PS2Runtime::PS2Runtime()
+@@ -500,11 +1080,12 @@ PS2Runtime::PS2Runtime()
      m_guestHeapBlocks.clear();
      m_guestHeapBase = kGuestHeapDefaultBase;
      m_guestHeapEnd = kGuestHeapDefaultBase;
@@ -13867,7 +15331,7 @@ index 45cb9d2..28328a3 100644
  }
  
  void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
-@@ -529,6 +783,10 @@ PS2Runtime::~PS2Runtime()
+@@ -529,6 +1110,10 @@ PS2Runtime::~PS2Runtime()
      try
      {
          requestStop();
@@ -13878,7 +15342,7 @@ index 45cb9d2..28328a3 100644
          m_iopSubsystem.reset();
          m_iopHost.reset();
  #if defined(PLATFORM_VITA)
-@@ -605,9 +863,57 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
+@@ -605,9 +1190,57 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
      m_iopSubsystem->onSifTransfer(transfer);
  }
  
@@ -13937,7 +15401,7 @@ index 45cb9d2..28328a3 100644
  }
  
  void PS2Runtime::resetIop()
-@@ -664,12 +970,50 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -664,12 +1297,50 @@ bool PS2Runtime::syncCoreSubsystems()
          return true;
      }
  
@@ -13989,7 +15453,7 @@ index 45cb9d2..28328a3 100644
                                       R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
                                       if (!cpuContext)
                                       {
-@@ -679,15 +1023,92 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -679,15 +1350,92 @@ bool PS2Runtime::syncCoreSubsystems()
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
@@ -14085,7 +15549,7 @@ index 45cb9d2..28328a3 100644
                                       R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
                                       if (!cpuContext)
                                       {
-@@ -735,8 +1156,17 @@ bool PS2Runtime::initialize(const char *title)
+@@ -735,8 +1483,23 @@ bool PS2Runtime::initialize(const char *title)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
          InitAudioDevice();
          m_audioBackend.setAudioReady(IsAudioDeviceReady());
@@ -14094,16 +15558,22 @@ index 45cb9d2..28328a3 100644
          SetTargetFPS(60);
 +#if !defined(PLATFORM_VITA)
 +        // RAIDOU: PS2X_GS=gl draws with the OpenGL GS backend, PS2X_GS=compare with both (differences logged).
++        bool glGsBackend = false, glGsCompare = false; // RAIDOU: for the presenter choice below
 +        if (const char *gsMode = std::getenv("PS2X_GS"); gsMode && (std::strcmp(gsMode, "gl") == 0 || std::strcmp(gsMode, "compare") == 0))
 +        {
 +            if (GLFWwindow *glContext = gsGlCreateSharedContext())
-+                m_gs.setRasterBackend(gsCreateGlBackend(glContext, std::strcmp(gsMode, "compare") == 0));
++            {
++                glGsCompare = std::strcmp(gsMode, "compare") == 0;
++                m_gs.setRasterBackend(gsCreateGlBackend(glContext, glGsCompare));
++                glGsBackend = true;
++            }
 +        }
++        hostPresentConfigure(glGsBackend, glGsCompare); // RAIDOU: PS2X_PRESENT (GPU presenter + vsync, or as before)
 +#endif
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -962,7 +1392,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -962,7 +1725,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
          std::lock_guard<std::mutex> lock(m_guestHeapMutex);
          if (!m_guestHeapConfigured)
          {
@@ -14112,7 +15582,7 @@ index 45cb9d2..28328a3 100644
              m_guestHeapSuggestedBase = std::min(suggestedHeapBase, hardLimit);
              m_guestHeapBase = m_guestHeapSuggestedBase;
              m_guestHeapEnd = m_guestHeapSuggestedBase;
-@@ -971,9 +1401,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -971,9 +1734,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
      }
      {
          std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
@@ -14124,7 +15594,7 @@ index 45cb9d2..28328a3 100644
      }
  
      LoadedModule module;
-@@ -1064,6 +1493,13 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+@@ -1064,6 +1826,13 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
          paths.cdRoot = paths.elfDirectory;
          paths.mcRoot = paths.elfDirectory / "mc0";
      }
@@ -14138,7 +15608,7 @@ index 45cb9d2..28328a3 100644
  
      setIoPaths(paths);
  }
-@@ -1324,6 +1760,49 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
+@@ -1324,6 +2093,49 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
          }
      }
  
@@ -14188,7 +15658,7 @@ index 45cb9d2..28328a3 100644
      if (firstReport && policy == MissingFunctionPolicy::BreakOnce)
      {
  #if defined(_MSC_VER)
-@@ -1622,13 +2101,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
+@@ -1622,13 +2434,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
      {
          normalized &= PS2_RAM_MASK;
      }
@@ -14204,7 +15674,7 @@ index 45cb9d2..28328a3 100644
      if (guestLimit == 0u || guestLimit > hardLimit)
      {
          return hardLimit;
-@@ -1804,6 +2283,16 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
+@@ -1804,6 +2616,16 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
      coalesceGuestHeapLocked();
  }
  
@@ -14221,7 +15691,7 @@ index 45cb9d2..28328a3 100644
  void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
  {
      std::lock_guard<std::mutex> lock(m_guestHeapMutex);
-@@ -2361,6 +2850,11 @@ void PS2Runtime::run()
+@@ -2361,6 +3183,11 @@ void PS2Runtime::run()
      Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
      Texture2D frameTex = LoadTextureFromImage(blank);
      UnloadImage(blank);
@@ -14233,7 +15703,7 @@ index 45cb9d2..28328a3 100644
  
      std::atomic<bool> gameThreadFinished{false};
  
-@@ -2410,6 +2904,10 @@ void PS2Runtime::run()
+@@ -2410,6 +3237,10 @@ void PS2Runtime::run()
                                                 << " gp=0x" << dbgGp
                                                 << " dispfb1=0x" << gs.dispfb1
                                                 << " display1=0x" << gs.display1
@@ -14244,7 +15714,7 @@ index 45cb9d2..28328a3 100644
                                                 << std::dec
                                                 << " activeThreads=" << eeSnapshot.threads.size()
                                                 << " dma=" << curDma
-@@ -2417,6 +2915,19 @@ void PS2Runtime::run()
+@@ -2417,34 +3248,66 @@ void PS2Runtime::run()
                                                 << " gsw=" << curGs
                                                 << " vif=" << curVif
                                                 << std::endl);
@@ -14264,29 +15734,70 @@ index 45cb9d2..28328a3 100644
  
              }
          });
-@@ -2428,11 +2939,19 @@ void PS2Runtime::run()
+         uint32_t presentWidth = FB_WIDTH;
+         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+-        UploadFrame(frameTex, this, presentWidth, presentHeight);
++        Texture2D presentTex = frameTex; // RAIDOU: a presentation ring texture with PS2X_PRESENT=gl
++        float presentAspect = 0.0f;      // RAIDOU: 0 = gsPresentDisplayAspect of the picture size
++        if (!g_hostPresent.gl || !hostPresentGlFrame(presentTex, presentWidth, presentHeight, presentAspect))
++        {
++            UploadFrame(frameTex, this, presentWidth, presentHeight);
++            g_hostPresent.lastCpuWidth = presentWidth; // RAIDOU: kept on screen until the ring's first entry is ready
++            g_hostPresent.lastCpuHeight = presentHeight;
++        }
+ 
+         BeginDrawing();
          ClearBackground(BLACK);
          const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
 +#if !defined(PLATFORM_VITA)
 +        if (IsKeyPressed(KEY_F11)) // RAIDOU: borderless fullscreen toggle
++        {
 +            ToggleBorderlessWindowed();
++            hostPresentWindowChanged(); // RAIDOU: gl presenter: re-read the refresh, re-arm the vsync check
++        }
 +#endif
          const float screenWidth = static_cast<float>(GetScreenWidth());
          const float screenHeight = static_cast<float>(GetScreenHeight());
 -        const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
 -        const float dstWidth = srcWidth * scale;
 -        const float dstHeight = srcHeight * scale;
-+        // RAIDOU: the PS2 shows its 640x448 (or 512x448...) frame on a 4:3 screen, so pixels aren't square;
-+        // PS2X_ASPECT=raw keeps square pixels.
-+        static const bool s_rawAspect = []() { const char *e = std::getenv("PS2X_ASPECT"); return e && std::strcmp(e, "raw") == 0; }();
-+        const float displayAspect = s_rawAspect ? srcWidth / srcHeight : 4.0f / 3.0f;
++        // RAIDOU: 4:3 (PS2X_ASPECT=raw: square pixels), decided in one place (gsPresentDisplayAspect) for both
++        // presenters; a ring entry carries the aspect its compositor chose.
++        const float displayAspect = presentAspect > 0.0f ? presentAspect : gsPresentDisplayAspect(presentWidth, presentHeight);
 +        const float scale = std::min(screenWidth / displayAspect, screenHeight);
 +        const float dstWidth = scale * displayAspect;
 +        const float dstHeight = scale;
          const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
          const Rectangle dstRect{
              (screenWidth - dstWidth) * 0.5f,
+             (screenHeight - dstHeight) * 0.5f,
+             dstWidth,
+             dstHeight};
+-        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        DrawTexturePro(presentTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+         if (m_debugUiInitialized && m_debugUiDrawCallback)
+         {
+             m_debugUiDrawCallback(*this, m_debugUiUserData);
+         }
+         EndDrawing();
++        if (g_hostPresent.gl) // RAIDOU: fences for the ring textures just drawn, [present] statistics
++            hostPresentAfterSwap();
+ 
+         if (WindowShouldClose())
+         {
+@@ -2459,6 +3322,11 @@ void PS2Runtime::run()
+     {
+         gameThread.join();
+     }
++    // RAIDOU: CloseWindow (glfwTerminate) also destroys the GS worker's shared GL context. Finish the VIF1 worker
++    // (its XGKICK batches feed the GS queue; idempotent with ~PS2Runtime's call) and drain the GS queue first, so
++    // no queued draw or present latch runs GL calls on a destroyed context.
++    ps2vif1w::shutdown();
++    m_gs.asyncFence();
+ 
+     if (m_debugUiInitialized && m_debugUiShutdownCallback)
+     {
 diff --git a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp b/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp
 index f872edd..c54e564 100644
 --- a/ps2xRuntime/src/lib/ps2_vif1_interpreter.cpp

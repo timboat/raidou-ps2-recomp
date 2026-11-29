@@ -552,6 +552,15 @@ which looks like a VIF parse desync.
 - `PS2X_CHAIN_DUMP=<s>,<n>[,<s>,<n>...]` (ps2_vif1_worker.cpp): writes <n> consecutive VIF1 jobs after <s> seconds
   to `run/chaindump/` (chain bytes + segments, VU1 data before the job, the GIF packets it produced, VU1 code).
   Game data: local only.
+- **GPU presenter (2026-11-29, `PS2X_PRESENT=gl`, default with the GL GS; `cpu` = old path):** the GL backend composes
+  the latched display (PMODE/DISPFB/DISPLAY rules of the CPU path, as a shader) into a ring of 6 640x512 textures
+  with fences; the raylib window shares them and draws the newest finished one with VSync at the monitor refresh
+  (no 60 cap; safety cap 2x refresh; `PS2X_PRESENT_VSYNC=0` = old 60 cap). No per-frame VRAM read-back for
+  presentation any more (read-backs 300 -> 20 per 5 s). Frames the GPU cannot compose fall back to the CPU
+  composition for that frame. `[present]` line: Hz, presents, new frames, repeats, GPU/CPU composed, latency.
+  Hook for a later interpolator (gsGlPresenterSetInterpolator) and one display-aspect function
+  (gsPresentDisplayAspect). Run 267: 100 Hz monitor, 100 presents/s, 60 new frames/s, all GPU-composed, battles
+  60; run 268 (cpu presenter) screenshots match.
 
 - **Toward playable (2026-11-25):**
   - **Name entry flickered** between the menu and its light-ray background. The host window thread latched the
