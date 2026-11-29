@@ -487,6 +487,65 @@ which looks like a VIF parse desync.
     more vblanks by distance (CD.cpp cdSeekVblanks). 0 = old behaviour. Before: 10 of 12 gl route runs crashed or
     double-freed (runs 235-247); after: runs 248-251 clean (battle, death, tutorial restart, second battle).
 
+- **Battle speed, round 1 (2026-11-28): EE thread spare time per vblank in battle 3.1 ms -> 10.4 ms.**
+  - Before (run 254, gl): battles 48-57 new frames/s. The game's own code was a small part of the EE host thread;
+    the sampler (`PS2X_SAMPLE=1`) showed VU1 ~34% (interpreter helpers still called from compiled code, compiled
+    blocks, VIF1), SPU2 mixing ~10%, IOP stepping ~7%, log writes ~6%, waits/wakes ~12%.
+  - Analysis and the changes were made by agent workflows (7 analysts + adversarial reviewers, then 5 implementers
+    with disjoint files + reviewers); every change is exact or behind a switch, with a check mode:
+    - **Logs:** the `[vif1] MSCAL` debug counting (std::map per VU1 program + 18 unbuffered writes per line) is off
+      (`PS2X_LOG_VIF1=1`, or `PS2X_DEBUG_LOGS=1` for all debug logs); `int` log counters that would wrap after 2^31
+      events (then log every VIF1 command) are 64-bit; IOP log lines are one write; `[spu2-voices]` per-voice lines
+      need `PS2X_LOG_SPU2_VOICES=1`; `[gs-prim]` needs `PS2X_LOG_GS_PRIM=1`; `[ee-sample]` every 20000 dispatches
+      (`PS2X_EE_SAMPLE_EVERY`); `[iop-sample]` every ~11 s (`PS2X_IOP_SAMPLE_CYCLES`).
+    - **IOP:** exact idle horizon: when no IOP thread, timer, DMA or callback can be due, runCycles is O(1)
+      (epoch-validated cache; `PS2X_IOP_IDLE_CACHE=0` off, `PS2X_IOP_BATCH_VERIFY=1` checks every fast path).
+    - **SPU2:** inline step gate (`PS2X_SPU2_GATE`, IOP cycles, default 768; exact in `PS2X_SPU2_CLOCK=iop` mode,
+      real-time mode mixes at most ~1 sample later), Off voices only move their fetch position (`skipSilent`),
+      voice-major chunk mixing, a power-of-two PCM ring, cached IRQ block; a voice parked on a one-block loop (18
+      silent core-0 voices sit on 0x2800 at pitch 0x3FFF) skips its no-op block ends. `PS2X_SPU2_VERIFY=1` runs the
+      old per-sample mixer as a reference on every advance.
+    - **EE scheduler:** no unordered_map lookup per checkpoint for GIF_STAT FQC (`PS2X_FQC_VERIFY=1`); early out in
+      processPendingEvents (`PS2X_EVENT_EARLY_OUT`, 2 = verify); no clock read per dispatch; kernel snapshot only on
+      demand; vblank deadlines are met with a high-resolution waitable timer + short spin instead of a condition
+      variable (late by 0.5-2 ms before, ~0.2 ms now; `PS2X_IDLE_SPIN_US=0` = old waits). `[vblank-rate]` now shows
+      vblank lateness, checkpoints/s, dispatches/s, throws/s; `[prof]` uses rdtsc (PROFILE=1 no longer skews).
+    - **GS queue:** the EE notifies the GS worker only when it is parked (was one wake syscall per XGKICK packet,
+      ~170k/s), the worker spins 30 us before parking (`PS2X_GS_ASYNC_SPIN_US`), rounding read from MXCSR; the GIF
+      arbiter hands a lone packet straight through (no vector, sort or std::function).
+    - **VU1:** VU1 generator 2: inline exact FMAC fix-ups (zero results used to take the exact double path), inline
+      CLIP, 16-byte partial-dest stores, vectorised FTOI, self-looping blocks; runtime: bulk XGKICK transfer, skip
+      resetScheduler clears that cannot matter, MXCSR instead of fesetround. Switches `PS2X_VU1_BULKXG`,
+      `PS2X_VU1_RESETSKIP`, `PS2X_VU1_MXCSR`, `PS2X_VU1_FASTFIX` (0 = old); checks `PS2X_VU1_FLUSHCHECK`,
+      `PS2X_VU1_RESETCHECK`, `PS2X_VU1_FIXCHECK`, `PS2X_VU1_VERIFY`. Generator 2 output was re-emitted (run 256) and
+      copied to src/runner; the generator-1 files are kept in `recompiled/vu1/c_gen1/`.
+    - **VIF1:** UNPACK fast path (`PS2X_VIF1_FAST=0` off, `PS2X_VIF1_VERIFY=1` compares with the general loop).
+  - Checks: run 255 (all check switches): SPU2 reference 0 mismatches, IOP fast path 0, VIF1 181M UNPACKs 0, VU1
+    fix-ups 2 billion calls 0, resets 0 violations, event early-out 0. Run 257 (`PS2X_VU1_VERIFY=1`, generator 2):
+    21M programs, 0 mismatched.
+  - Result (run 258 vs 254, same route): battle 1 and 2 at 60.0 new frames/s (lowest 5 s window 59.2), EE idle per
+    vblank 10.4 ms (was 3.1); field 12.0 ms (was 5.9). `[prof]` EE idle in battle ~52%. Audio levels match.
+  - `PS2X_SAMPLE_LINES=1` adds `[sample-line]` lines (hottest source lines) to the sampler; `PS2X_SAMPLE=123`
+    samples the EE, GS and VIF1-worker threads in one run.
+
+- **Battle speed, round 2 (2026-11-28): VIF1 DMA + VU1 on a worker thread (`ps2_vif1_worker.cpp`, `PS2X_VIF1_WORKER`).**
+  - The render thread (0x35BED0) kicks one VIF1 chain per frame (~1 MB, ~2.4k VU1 programs); all of it ran inside
+    the guest's D1_CHCR store. Now the EE still walks and snapshots the chain and completes the DMA at that store
+    (STR=0, CIS1, the DMAC cause-1 handler: exactly as before), and the worker runs VIF1 + VU1 + XGKICK/PATH1 +
+    DIRECT/PATH2 on the snapshot. What the game reads after a kick comes from EE state: CHCR (tag ID), VIF1_STAT
+    (m_ioRegisters), GIF_STAT M3P (a header-only pre-scan of the chain on the EE mirrors MSKPATH3).
+  - Every EE path that could see or reorder with worker output drains it first (`ps2vif1w::drain(site)`): EE GS
+    enqueues/uploads/clears, vsync present, fences and CSR, PATH3 / masked-PATH3 / native GIF chains, the GIF branch
+    of processPendingTransfers, VU1 memory mapping, VIF1 register / FIFO writes, reset, rebind, shutdown, queue
+    limit (4 jobs or 32 MB). GS threads never drain; the worker never waits for the EE. The worker keeps
+    round-toward-zero; PATH2 packets carry the EE's rounding as before. VU1-capturing debug modes (PRIMDUMP,
+    VU1_EMIT, VU1_VERIFY, VU1_FLUSHCHECK, GS_ASYNC=0) force the old synchronous path. `PS2X_VIF1_WORKER=0` = old
+    path, `=2` = hand-off and wait at once; `PS2X_VIF1_WORKER_VERIFY=1` checks each job against the pre-scan;
+    `[vif1w]` line every 5 s (jobs/s, worker busy %, job ms, EE waits per drain site); `PS2X_SAMPLE=3` samples it.
+  - Run 262 (gl, route): battles 60 new frames/s, EE idle per vblank 13.6 ms (round 1: 10.4; before: 3.1), `[prof]`
+    EE idle ~82%; worker 60 jobs/s, busy ~23%, job 3.8 ms avg (max 5.7), EE waited 0 ms/s; verify 0 mismatches;
+    both battles, death and restart fine; screenshots match run 258.
+
 - **Toward playable (2026-11-25):**
   - **Name entry flickered** between the menu and its light-ray background. The host window thread latched the
     displayed frame whenever it saw a new vblank, at an arbitrary point in the EE's next frame; with the GS thread a
