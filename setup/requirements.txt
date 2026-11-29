@@ -1,0 +1,3 @@
+cmake>=3.28       # Ninja Multi-Config; CMake 4 builds PS2Recomp's fetched projects too
+ninja>=1.11
+zstandard>=0.22   # the portable LLVM download (.tar.zst)

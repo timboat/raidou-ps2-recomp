@@ -713,7 +713,7 @@ enum : int {
     ID_MIN = 100, ID_CLOSE, ID_STATUS,
     ID_TAB = 110,   // + page
     ID_SUM1 = 200, ID_SUM2, ID_NOTICE_T, ID_NOTICE_B, ID_EXTRACT, ID_SAVES_L, ID_SAVES_P, ID_LOGS_L, ID_LOGS_P,
-    ID_OPEN_SAVES, ID_OPEN_LOGS, ID_PLAY_HINT,
+    ID_OPEN_SAVES, ID_OPEN_LOGS, ID_PLAY_HINT, ID_SETUP,
     ID_PICTURE_L = 300, ID_PICTURE, ID_RES_L, ID_RES, ID_RES_HINT, ID_WINDOW_L, ID_WINDOW, ID_FULLSCREEN, ID_SMOOTH,
     ID_SMOOTH_HINT, ID_SHARP,
     ID_VOLUME_L = 400, ID_VOLUME, ID_VOLUME_V, ID_MUTE, ID_SOUND_HINT,
@@ -755,7 +755,7 @@ static HBITMAP g_head_bmp, g_head_old;
 static wstring g_shot_name;
 static std::vector<wstring> g_clip;   // text that did not fit its place, controls that overlap
 static int g_fake_focus;             // the control drawn as focused in a screenshot
-static bool g_fake_running, g_fake_extract;
+static bool g_fake_running, g_fake_extract, g_fake_noexe, g_fake_nogame;
 
 static Ctl* find_ctl(int id) {
     for (Ctl& c : g_ctls)
@@ -1000,6 +1000,8 @@ static void create_controls() {
     add_text(ID_SUM2, P_PLAY, L"", PX + 20, 198, PR - PX - 40, 36, F_SMALL, col::DIM, 0, true);
     add_text(ID_NOTICE_T, P_PLAY, L"", PX + 20, 134, PR - PX - 40, 26, F_SUMMARY, col::PAPER, SS_CENTERIMAGE, true);
     add_text(ID_NOTICE_B, P_PLAY, L"", PX + 20, 160, PR - PX - 40, 52, F_SMALL, col::DIM, 0, true);
+    // not built: SETUP.bat (it extracts the disc too); built but the game files are missing: extract them
+    add_push(ID_SETUP, P_PLAY, L"Set up the game (SETUP.bat)\u2026", PX + 20, 214, 236, 30, true);
     add_push(ID_EXTRACT, P_PLAY, L"Extract from my disc image\u2026", PX + 20, 214, 236, 30, true);
     add_text(ID_SAVES_L, P_PLAY, L"Saves", PX, 266, 56, 20, F_HEAD, col::GOLD, SS_CENTERIMAGE);
     add_text(ID_SAVES_P, P_PLAY, L"", PX + 60, 266, PR - PX - 60, 20, F_UI, col::PAPER, SS_OWNERDRAW);   // draw_path
@@ -1101,7 +1103,8 @@ static bool ctl_wanted(const Ctl& c) {
     case ID_SUM2: return !notice_shown();
     case ID_NOTICE_T:
     case ID_NOTICE_B: return notice_shown();
-    case ID_EXTRACT: return notice_shown() && !g_have_game && g_block != B_EXTRACTING;
+    case ID_SETUP: return g_block == B_NOEXE;
+    case ID_EXTRACT: return g_block == B_NOGAME;
     }
     return true;
 }
@@ -1178,7 +1181,7 @@ static void update_status() {
         kind = 2;
         break;
     case B_NOEXE:
-        t = L"Not built yet: build the runtime first (see README).";
+        t = L"Not built yet: run SETUP.bat (Play page) with your disc image.";
         kind = 1;
         break;
     case B_NOGAME:
@@ -1242,11 +1245,12 @@ static void update_play_texts() {
                                       (g_have_exe ? L"; PLAY unlocks when it is done." : L".");
     } else if (g_block == B_NOEXE) {
         title = L"Not built yet";
-        body = L"Build the runtime first (see README.md): build\\runtime\\ps2xRuntime\\Release\\ps2EntryRunner.exe is not there.";
-        if (!g_have_game) body += L" The game files are missing too.";
+        body = L"SETUP.bat builds the game from your own disc image (SLUS-21431): it extracts the game files, "
+               L"recompiles the code and builds it, in about 15 to 40 minutes the first time.";
     } else if (g_block == B_NOGAME) {
         title = L"Game files missing";
-        body = L"game\\SLUS_214.31 is not there. Extract your own disc image (SLUS-21431) into the game folder.";
+        body = L"game\\SLUS_214.31 is not there. Extract your own disc image (SLUS-21431) into the game folder, or run "
+               L"SETUP.bat with it (it extracts the game files too).";
     }
     set_text(ID_NOTICE_T, title);
     set_text(ID_NOTICE_B, body);
@@ -1256,8 +1260,8 @@ static void update_play_texts() {
 }
 
 static void refresh_state() {
-    g_have_exe = is_file(exe_path());
-    g_have_game = is_file(elf_path());
+    g_have_exe = !g_fake_noexe && is_file(exe_path());
+    g_have_game = !g_fake_nogame && is_file(elf_path());
     const bool running = g_game || g_fake_running || process_running(GAME_EXE);
     const Block b = running ? B_RUNNING : (g_extract || g_fake_extract) ? B_EXTRACTING : !g_have_exe ? B_NOEXE
                   : !g_have_game ? B_NOGAME : B_NONE;
@@ -2033,7 +2037,8 @@ static void on_extract() {
     of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_DONTADDTORECENT;
     if (GetOpenFileNameW(&of)) start_extract(file.data());
 }
-// tools\extract_iso.py <iso> <root>\game\.extracting with Python (py -3, else python), hidden, in a job (closing the
+// tools\extract_iso.py <iso> <root>\game\.extracting with Python (the one SETUP.bat set up in .venv or deps\python,
+// else py -3, else python on PATH), hidden, in a job (closing the
 // launcher stops it); its output through a pipe (shown when it fails); progress = the size of that folder, from
 // extract_thread; on_extract_done moves the files into game\.
 static void start_extract(const wstring& iso) {
@@ -2044,9 +2049,14 @@ static void start_extract(const wstring& iso) {
     wstring manual = L"py -3 " + by_hand;
     if (!is_file(script)) return extract_failed(L"tools\\extract_iso.py is missing.", manual);
     wstring py, pre;
-    if (find_on_path(L"py.exe", &py)) pre = L" -3";
+    if (is_file(at(L".venv\\Scripts\\python.exe"))) py = at(L".venv\\Scripts\\python.exe");   // SETUP.bat's Python
+    else if (is_file(at(L"deps\\python\\tools\\python.exe"))) py = at(L"deps\\python\\tools\\python.exe");
+    if (!py.empty()) manual = quote_arg(py) + L" " + by_hand;
+    else if (find_on_path(L"py.exe", &py)) pre = L" -3";
     else if (find_on_path(L"python.exe", &py)) manual = L"python " + by_hand;
-    else return extract_failed(L"Python 3 was not found. Install it from python.org (tick \"Add python.exe to PATH\").", manual);
+    else return extract_failed(L"Python 3 was not found. Run SETUP.bat with your disc image instead: it extracts the game "
+                               L"files (and gets a Python of its own). Or install Python from python.org (tick \"Add "
+                               L"python.exe to PATH\").", manual);
     remove_part_dir(part);   // what a stopped or failed extraction left: start from nothing
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
@@ -2116,7 +2126,7 @@ static void on_extract_done(Extraction* x) {
                                   L"into game\\: " + sys_message(err) + L".\n\nMove everything in game\\.extracting into "
                                   L"game\\ by hand (SLUS_214.31 last), or extract it again.", manual);
         if (g_have_exe) flash(L"The game files are extracted: ready to play.");
-        else flash(L"The game files are extracted. Build the runtime next (see README.md).", 1);   // PLAY stays locked
+        else flash(L"The game files are extracted. Run SETUP.bat next: it builds the game.", 1);   // PLAY stays locked
         if (IsWindowEnabled(item(ID_PLAY))) SetFocus(item(ID_PLAY));
         return;
     }
@@ -2127,6 +2137,42 @@ static void on_extract_done(Extraction* x) {
                                : L"The extraction stopped (exit code " + exit_code_text(code) + L").";
     if (!said.empty()) why += L"\n\nIt said:\n" + said;
     extract_failed(why, manual);
+}
+
+// "Set up the game (SETUP.bat)...": SETUP.bat in a console window of its own, as a double-click on it opens it (the
+// window closes when it is done). It asks for the disc image, extracts it, recompiles and builds; the state timer
+// unlocks PLAY when ps2EntryRunner.exe appears.
+static HANDLE g_setup_proc;   // the SETUP.bat window this launcher started, while it runs
+static void on_setup() {
+    if (g_no_spawn || g_game) return;
+    if (g_setup_proc) {
+        if (WaitForSingleObject(g_setup_proc, 0) == WAIT_TIMEOUT) {   // a second click: one setup at a time
+            flash(L"SETUP.bat is already running in its own window (it may be behind this one).", 2);
+            return;
+        }
+        CloseHandle(g_setup_proc);
+        g_setup_proc = nullptr;
+    }
+    const wstring bat = at(L"SETUP.bat");
+    if (!is_file(bat)) {
+        MessageBoxW(g_wnd, (L"SETUP.bat is not in\n" + g_root + L"\n\nDownload the whole folder again.").c_str(),
+                    L"Raidou Kuzunoha", MB_ICONWARNING);
+        return;
+    }
+    SHELLEXECUTEINFOW ei{};
+    ei.cbSize = sizeof ei;
+    ei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS;
+    ei.hwnd = g_wnd;
+    ei.lpVerb = L"open";
+    ei.lpFile = bat.c_str();
+    ei.lpDirectory = g_root.c_str();
+    ei.nShow = SW_SHOWNORMAL;
+    if (ShellExecuteExW(&ei)) {
+        g_setup_proc = ei.hProcess;   // may be null (no process handle given): then clicks are not held back
+        flash(L"SETUP.bat is running in its own window: PLAY unlocks when it has built the game.", 2);
+    } else
+        MessageBoxW(g_wnd, (L"SETUP.bat could not be started (" + sys_message(GetLastError()) + L").\n\nDouble-click "
+                            L"it in\n" + g_root + L"\ninstead.").c_str(), L"Raidou Kuzunoha", MB_ICONWARNING);
 }
 
 static void on_shortcut() {
@@ -2213,6 +2259,7 @@ static LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         case ID_CLOSE: PostMessageW(w, WM_CLOSE, 0, 0); return 0;
         case ID_MIN: ShowWindow(w, SW_MINIMIZE); return 0;
         case ID_EXTRACT: on_extract(); return 0;
+        case ID_SETUP: on_setup(); return 0;
         case ID_OPEN_SAVES: open_folder(saves_dir()); return 0;
         case ID_OPEN_LOGS: open_folder(logs_dir()); return 0;
         case ID_SHORTCUT: on_shortcut(); return 0;
@@ -2508,6 +2555,7 @@ static int run_screenshots(const wstring& dir) {
         {L"play_extracting", P_PLAY, 2}, {L"display_cpu", P_DISPLAY, 3}, {L"display_wide", P_DISPLAY, 4},
         {L"sound_muted", P_SOUND, 5},  {L"advanced_keep", P_ADVANCED, 6},
         {L"display_small_screen", P_DISPLAY, 7}, {L"play_small_screen", P_PLAY, 7},   // a 1366x768 laptop
+        {L"play_not_built", P_PLAY, 8},  {L"play_no_game", P_PLAY, 9},   // what a fresh folder shows
     };
     const Settings saved = g_set;
     const MonitorInfo saved_mon = g_mon;
@@ -2527,6 +2575,8 @@ static int run_screenshots(const wstring& dir) {
         }
         g_fake_running = s.variant == 1;
         g_fake_extract = s.variant == 2;
+        g_fake_noexe = s.variant == 8;
+        g_fake_nogame = s.variant == 9;
         g_extract_mb = s.variant == 2 ? 1234 : -1;
         g_extract_total_mb = 4301;
         g_flash.clear();
@@ -2564,6 +2614,7 @@ static int run_screenshots(const wstring& dir) {
     }
     g_set = saved;
     g_mon = saved_mon;
+    g_fake_noexe = g_fake_nogame = false;
     std::string rep = "RaidouLauncher --screenshot at " + std::to_string(g_dpi * 100 / 96) + "% (" + std::to_string(g_dpi) +
                       " dpi), root ";
     {
@@ -2602,10 +2653,13 @@ static int play_now() {
             problem = L"The game is already running.";
             icon = MB_ICONINFORMATION;
         } else if (!is_file(exe_path())) {
-            problem = L"The game is not built yet: build the runtime first (see README.md).\n\nMissing: " + exe_path();
+            problem = L"The game is not built yet. Run SETUP.bat in " + g_root + L" (drag your disc image onto it, or "
+                      L"double-click it): it extracts your disc, recompiles the game and builds it.\n\nMissing: " +
+                      exe_path();
         } else if (!is_file(elf_path())) {
-            problem = L"The game files are missing (game\\SLUS_214.31). Open RaidouLauncher.exe and use \"Extract from my "
-                      L"disc image\" on the Play page.";
+            problem = L"The game files are missing (game\\SLUS_214.31). Run SETUP.bat with your disc image (it extracts "
+                      L"the game files), or open RaidouLauncher.exe and use \"Extract from my disc image\" on the Play "
+                      L"page.";
         } else if (!(h = start_game(g_set, &why))) {
             problem = L"The game could not be started.\n\n" + why;
             icon = MB_ICONERROR;

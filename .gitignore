@@ -11,6 +11,9 @@
 *.bin
 # Third-party tools (cloned / downloaded)
 /deps/
+# The setup's Python environment (SETUP.bat makes it)
+/.venv/
+__pycache__/
 # Logs and test output
 /logs/
 *.log

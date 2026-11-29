@@ -3770,10 +3770,24 @@ index d0fc95d..887d382 100644
                          inst.rd, inst.rt, inst.rt, shuffle_pattern);
                  }
 diff --git a/ps2xRuntime/CMakeLists.txt b/ps2xRuntime/CMakeLists.txt
-index 589d768..d16e498 100644
+index 589d768..1e46e3c 100644
 --- a/ps2xRuntime/CMakeLists.txt
 +++ b/ps2xRuntime/CMakeLists.txt
-@@ -383,6 +383,7 @@ add_library(ps2_runtime STATIC
+@@ -34,6 +34,13 @@ endif()
+ 
+ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/ReleaseMode.cmake")
+ 
++# RAIDOU: clang-cl (the one-click setup's compiler) only allows SSE4.1 / SSSE3 intrinsics (_mm_insert_epi8,
++# _mm_extract_epi32, _mm_shuffle_epi8, ...) when the target has them; MSVC's cl.exe emits them without a flag, so
++# a cl.exe build already needs an SSE4.1 CPU. Same baseline for clang-cl.
++if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT PS2X_IS_ARM_TARGET)
++    add_compile_options(-msse4.1)
++endif()
++
+ set(PS2X_IS_VITA OFF)
+ 
+ if((CMAKE_C_COMPILER MATCHES "arm-vita-eabi") OR
+@@ -383,6 +390,7 @@ add_library(ps2_runtime STATIC
      src/lib/gs/ps2_gs_memory.cpp
      src/lib/gs/gs_frontend.cpp
      src/lib/gs/gs_cpu_backend.cpp
@@ -3781,7 +3795,7 @@ index 589d768..d16e498 100644
      src/lib/ps2_iop_host.cpp
      src/lib/ps2_memory.cpp
      src/lib/ps2_pad.cpp
-@@ -390,9 +391,11 @@ add_library(ps2_runtime STATIC
+@@ -390,9 +398,11 @@ add_library(ps2_runtime STATIC
      src/lib/ps2_vfs.cpp
      src/lib/ps2_runtime.cpp
      src/lib/ps2_vif1_interpreter.cpp
@@ -3793,7 +3807,7 @@ index 589d768..d16e498 100644
      src/lib/games_database.cpp
  )
  
-@@ -469,6 +472,13 @@ if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
+@@ -469,6 +479,13 @@ if(PS2X_ENABLE_RUNNER_UNITY_BUILD)
      )
  endif()
  
@@ -3807,7 +3821,7 @@ index 589d768..d16e498 100644
  if(PS2X_ENABLE_RUNNER_PCH)
      set(PS2X_RUNNER_PCH_HEADERS
          "${CMAKE_CURRENT_SOURCE_DIR}/include/ps2_runtime_macros.h"
-@@ -507,6 +517,11 @@ target_include_directories(ps2_runtime PUBLIC
+@@ -507,6 +524,11 @@ target_include_directories(ps2_runtime PUBLIC
  )
  
  target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
@@ -3819,7 +3833,26 @@ index 589d768..d16e498 100644
  target_link_libraries(ps2EntryRunner
      PRIVATE
      ps2_runtime
-@@ -605,6 +620,13 @@ if(WIN32 AND PS2X_ENABLE_FFMPEG)
+@@ -591,6 +613,18 @@ if(PS2X_IS_ANDROID)
+     target_sources(ps2EntryRunner PRIVATE src/lib/ps2_android_runtime.cpp)
+ endif()
+ 
++# RAIDOU: offline VU1 code generator: ps2_vu1_emit <game ELF> <vu1c_entries_<hash>.txt> <output folder> writes the
++# zz_vu1c_<hash>* files a game run with PS2X_VU1_EMIT=1 writes, from the ELF's VU1 microcode (src/tools/ps2_vu1_emit.cpp).
++# The runtime library only, no recompiled game code: a setup runs it before the ps2EntryRunner build. Not in ALL.
++if(NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
++    add_executable(ps2xVu1Emit src/tools/ps2_vu1_emit.cpp)
++    set_target_properties(ps2xVu1Emit PROPERTIES
++        OUTPUT_NAME ps2_vu1_emit
++        EXCLUDE_FROM_ALL TRUE
++    )
++    target_link_libraries(ps2xVu1Emit PRIVATE ps2_runtime)
++endif()
++
+ install(TARGETS ps2_runtime ps2EntryRunner
+     RUNTIME DESTINATION bin
+     LIBRARY DESTINATION lib
+@@ -605,6 +639,13 @@ if(WIN32 AND PS2X_ENABLE_FFMPEG)
      )
  endif()
  
@@ -29565,5 +29598,452 @@ index 0000000..91d71da
 +    default:
 +        reportReservedInstruction(true, instr);
 +        return;
++    }
++}
+diff --git a/ps2xRuntime/src/tools/ps2_vu1_emit.cpp b/ps2xRuntime/src/tools/ps2_vu1_emit.cpp
+new file mode 100644
+index 0000000..61c931f
+--- /dev/null
++++ b/ps2xRuntime/src/tools/ps2_vu1_emit.cpp
+@@ -0,0 +1,441 @@
++// RAIDOU: ps2_vu1_emit, the offline VU1 code generator (CMake target ps2xVu1Emit).
++//
++//   ps2_vu1_emit <game ELF> <vu1c_entries_<hash>.txt> <output folder>
++//
++// Writes the zz_vu1c_<hash>.h / .cpp / _pN.cpp files that a game run with PS2X_VU1_EMIT=1 writes (see
++// ps2_vu1_compiler.cpp), without running the game, so a setup can make them before the one big ps2EntryRunner build.
++// Built from the game's own microcode like the in-game output: never commit or publish them.
++//
++// The code image comes from the ELF: a chain of VIF MPG blocks (VIFcode bits 24-30 = 0x4A, bits 16-23 = instruction
++// pairs (0 = 256), bits 0-15 = load address in 8-byte units; the next MPG follows the data, possibly after a few
++// NOP / FLUSH words) that, loaded into a zeroed 16 KB VU1 micro memory the way the VIF1 interpreter loads MPG data,
++// gives the hash in the entries file's name (FNV-1a 64 over the 16 KB, as selectAot hashes the code memory). The
++// program entries are the entries file's hex addresses (& 0x3FF8, as selectAot reads them).
++//
++// The generator is the in-game one, unchanged: the image goes into a PS2Memory's VU1 code memory and a zero-cycle
++// VU1Interpreter::execute() with PS2X_VU1_EMIT=1 runs selectAot, which reads vu1c_entries_<hash>.txt from the working
++// folder and emits there. Nothing of the microcode runs. The working folder is a private folder in the output folder;
++// only the zz_vu1c_<hash>* files are moved out of it. Links the runtime library only, not the recompiled game code
++// (no CompiledImage is registered, so selectAot never picks compiled code here).
++#include "ps2_runtime.h"
++#include "runtime/ps2_vu1.h"
++#include "runtime/ps2_memory.h"
++#include "runtime/gs/gs_frontend.h"
++
++#include <algorithm>
++#include <cstdarg>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <memory>
++#include <set>
++#include <sstream>
++#include <string>
++#include <system_error>
++#include <vector>
++
++#if defined(_WIN32)
++#include <io.h>
++#else
++#include <unistd.h>
++#endif
++
++namespace fs = std::filesystem;
++
++// The dense function table ps2_runtime.cpp uses, generated with the game code (register_functions.cpp): empty here,
++// as ps2xRecomp writes it for no functions. No guest code runs in this tool.
++extern const uint32_t g_ps2RecompiledFunctionTableBase = 0u;
++extern const uint32_t g_ps2RecompiledFunctionTableEnd = 0u;
++extern const uint32_t g_ps2RecompiledFunctionTableSlotCount = 0u;
++PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable[1u] = {};
++
++namespace
++{
++    constexpr uint32_t kCodeSize = PS2_VU1_CODE_SIZE; // 16 KB VU1 micro memory
++    constexpr uint32_t kVifMpg = 0x4Au;
++    constexpr uint32_t kMaxPaddingWords = 8u;
++    const char *const kTempFolder = "ps2_vu1_emit.tmp";
++    const char *const kLogName = "ps2_vu1_emit.log";
++
++    int fail(const char *format, ...)
++    {
++        std::fflush(stdout);
++        std::fputs("ps2_vu1_emit: error: ", stderr);
++        va_list args;
++        va_start(args, format);
++        std::vfprintf(stderr, format, args);
++        va_end(args);
++        std::fputc('\n', stderr);
++        return 1;
++    }
++
++    std::string show(const fs::path &path)
++    {
++        const std::u8string text = path.u8string();
++        return std::string(text.begin(), text.end());
++    }
++
++    uint64_t fnv1a64(const uint8_t *data, size_t size)
++    {
++        uint64_t hash = 1469598103934665603ull;
++        for (size_t i = 0; i < size; ++i)
++            hash = (hash ^ data[i]) * 1099511628211ull;
++        return hash;
++    }
++
++    bool readFile(const fs::path &path, std::vector<uint8_t> &out)
++    {
++        std::ifstream in(path, std::ios::binary);
++        if (!in)
++            return false;
++        in.seekg(0, std::ios::end);
++        const std::streamoff size = in.tellg();
++        if (size < 0)
++            return false;
++        in.seekg(0, std::ios::beg);
++        out.resize(static_cast<size_t>(size));
++        return size == 0 || static_cast<bool>(in.read(reinterpret_cast<char *>(out.data()), size));
++    }
++
++    uint32_t wordAt(const std::vector<uint8_t> &file, size_t offset)
++    {
++        return static_cast<uint32_t>(file[offset]) | (static_cast<uint32_t>(file[offset + 1u]) << 8) |
++               (static_cast<uint32_t>(file[offset + 2u]) << 16) | (static_cast<uint32_t>(file[offset + 3u]) << 24);
++    }
++
++    bool isMpg(uint32_t vifcode) { return ((vifcode >> 24) & 0x7Fu) == kVifMpg; }
++
++    // VIFcodes that may sit between two MPGs of one upload: NOP, FLUSHE, FLUSH, FLUSHA.
++    bool isPadding(uint32_t vifcode)
++    {
++        const uint32_t cmd = (vifcode >> 24) & 0x7Fu;
++        return cmd == 0x00u || cmd == 0x10u || cmd == 0x11u || cmd == 0x13u;
++    }
++
++    struct FoundImage
++    {
++        size_t offset = 0;
++        uint32_t blocks = 0;
++        uint32_t pairs = 0;
++        std::vector<uint8_t> image;
++    };
++
++    // Loads the MPG chain at `start` into a zeroed image block by block and hashes it after each block. Returns the
++    // number of blocks after which the image hashes to `hash` (0: never); `offsets` gets each block's VIFcode offset.
++    uint32_t followChain(const std::vector<uint8_t> &elf, size_t start, uint64_t hash, std::vector<uint8_t> &image,
++                         std::vector<size_t> &offsets, uint32_t &pairs)
++    {
++        std::fill(image.begin(), image.end(), uint8_t{0});
++        offsets.clear();
++        pairs = 0;
++        size_t at = start;
++        for (;;)
++        {
++            const uint32_t vifcode = wordAt(elf, at);
++            const uint32_t num = ((vifcode >> 16) & 0xFFu) != 0u ? ((vifcode >> 16) & 0xFFu) : 256u;
++            const uint32_t dest = (vifcode & 0xFFFFu) * 8u;
++            const size_t data = at + 4u;
++            if (dest >= kCodeSize || data + num * 8u > elf.size())
++                return 0;
++            // As the VIF1 interpreter loads MPG data: clipped at the end of micro memory.
++            const uint32_t bytes = std::min<uint32_t>(num * 8u, kCodeSize - dest);
++            std::memcpy(image.data() + dest, elf.data() + data, bytes);
++            offsets.push_back(at);
++            pairs += bytes / 8u;
++            if (fnv1a64(image.data(), image.size()) == hash)
++                return static_cast<uint32_t>(offsets.size());
++            at = data + num * 8u;
++            uint32_t padding = 0;
++            while (at + 4u <= elf.size() && padding < kMaxPaddingWords && !isMpg(wordAt(elf, at)) &&
++                   isPadding(wordAt(elf, at)))
++            {
++                at += 4u;
++                ++padding;
++            }
++            if (at + 4u > elf.size() || !isMpg(wordAt(elf, at)))
++                return 0;
++        }
++    }
++
++    // Every MPG VIFcode in the file starts a candidate chain. A match is reported as its shortest tail that still
++    // gives the hash (blocks that later blocks overwrite completely don't count).
++    bool findImage(const std::vector<uint8_t> &elf, uint64_t hash, FoundImage &found)
++    {
++        std::vector<uint8_t> image(kCodeSize);
++        std::vector<size_t> offsets, tailOffsets;
++        uint32_t pairs = 0;
++        for (size_t start = 0; start + 4u <= elf.size(); start += 4u)
++        {
++            if (!isMpg(wordAt(elf, start)))
++                continue;
++            const uint32_t blocks = followChain(elf, start, hash, image, offsets, pairs);
++            if (blocks == 0u)
++                continue;
++            for (uint32_t first = blocks; first-- > 0u;)
++            {
++                if (followChain(elf, offsets[first], hash, image, tailOffsets, pairs) != blocks - first)
++                    continue;
++                found.offset = offsets[first];
++                found.blocks = blocks - first;
++                found.pairs = pairs;
++                found.image = image;
++                return true;
++            }
++        }
++        return false;
++    }
++
++    // "vu1c_entries_<16 hex digits>.txt" -> the hash.
++    bool hashFromEntriesName(const fs::path &path, uint64_t &hash)
++    {
++        const std::string name = show(path.filename());
++        const std::string prefix = "vu1c_entries_", suffix = ".txt";
++        if (name.size() != prefix.size() + 16u + suffix.size() || name.compare(0, prefix.size(), prefix) != 0 ||
++            name.compare(prefix.size() + 16u, suffix.size(), suffix) != 0)
++            return false;
++        hash = 0;
++        for (size_t i = prefix.size(); i < prefix.size() + 16u; ++i)
++        {
++            const char c = name[i];
++            uint32_t digit = 0;
++            if (c >= '0' && c <= '9')
++                digit = static_cast<uint32_t>(c - '0');
++            else if (c >= 'a' && c <= 'f')
++                digit = static_cast<uint32_t>(c - 'a' + 10);
++            else if (c >= 'A' && c <= 'F')
++                digit = static_cast<uint32_t>(c - 'A' + 10);
++            else
++                return false;
++            hash = (hash << 4) | digit;
++        }
++        return true;
++    }
++
++    // The runtime reports on stderr ("[vu1c] code image ...: interpreted", the zero-cycle "[vu1-budget]" line, the
++    // generator's summary); this keeps that out of the console and shows it only when something went wrong.
++    class StderrCapture
++    {
++    public:
++        bool begin(const char *name)
++        {
++            std::fflush(stderr);
++            m_file = std::fopen(name, "w+");
++            if (!m_file)
++                return false;
++#if defined(_WIN32)
++            m_saved = _dup(2);
++            if (m_saved < 0 || _dup2(_fileno(m_file), 2) != 0)
++#else
++            m_saved = dup(2);
++            if (m_saved < 0 || dup2(fileno(m_file), 2) < 0)
++#endif
++            {
++                end();
++                return false;
++            }
++            return true;
++        }
++        std::string end()
++        {
++            std::string text;
++            std::fflush(stderr);
++            if (m_saved >= 0)
++            {
++#if defined(_WIN32)
++                _dup2(m_saved, 2);
++                _close(m_saved);
++#else
++                dup2(m_saved, 2);
++                close(m_saved);
++#endif
++                m_saved = -1;
++            }
++            if (m_file)
++            {
++                std::fflush(m_file);
++                std::rewind(m_file);
++                char buffer[4096];
++                size_t got = 0;
++                while ((got = std::fread(buffer, 1, sizeof(buffer), m_file)) != 0u)
++                    text.append(buffer, got);
++                std::fclose(m_file);
++                m_file = nullptr;
++            }
++            return text;
++        }
++        ~StderrCapture() { (void)end(); }
++
++    private:
++        std::FILE *m_file = nullptr;
++        int m_saved = -1;
++    };
++
++    void setEmitEnv()
++    {
++#if defined(_WIN32)
++        _putenv_s("PS2X_VU1_EMIT", "1");
++#else
++        setenv("PS2X_VU1_EMIT", "1", 1);
++#endif
++    }
++
++    int run(const fs::path &elfArg, const fs::path &entriesArg, const fs::path &outArg)
++    {
++        std::error_code ec;
++        const fs::path elfPath = fs::absolute(elfArg, ec);
++        const fs::path entriesPath = fs::absolute(entriesArg, ec);
++        const fs::path outPath = fs::absolute(outArg, ec);
++        if (ec)
++            return fail("bad path: %s", ec.message().c_str());
++
++        uint64_t hash = 0;
++        if (!hashFromEntriesName(entriesPath, hash))
++            return fail("the entries file must be named vu1c_entries_<16 hex digits>.txt (the code image hash): %s",
++                        show(entriesPath).c_str());
++
++        std::set<uint32_t> entries;
++        {
++            std::ifstream in(entriesPath);
++            if (!in)
++                return fail("cannot read the entries file %s", show(entriesPath).c_str());
++            unsigned value = 0;
++            while (in >> std::hex >> value)
++                entries.insert(value & 0x3FF8u);
++            if (!in.eof())
++                return fail("the entries file %s is not a list of hex addresses", show(entriesPath).c_str());
++        }
++
++        std::vector<uint8_t> elf;
++        if (!readFile(elfPath, elf))
++            return fail("cannot read the game ELF %s", show(elfPath).c_str());
++        if (elf.size() < 4u || std::memcmp(elf.data(), "\x7F" "ELF", 4) != 0)
++            return fail("%s is not an ELF file (expected the game's SLUS_214.31 from the disc)", show(elfPath).c_str());
++
++        FoundImage found;
++        if (!findImage(elf, hash, found))
++            return fail("no chain of VIF MPG blocks in %s gives VU1 code image %016llx: a different game, disc "
++                        "version or modified ELF, or a different entries file",
++                        show(elfPath).c_str(), static_cast<unsigned long long>(hash));
++        std::printf("ps2_vu1_emit: VU1 code image %016llx: %u MPG blocks (%u instruction pairs) at ELF offset 0x%zX, "
++                    "%zu program entries\n",
++                    static_cast<unsigned long long>(hash), found.blocks, found.pairs, found.offset, entries.size());
++
++        // The generator works in the current folder: a private one inside the output folder.
++        fs::create_directories(outPath, ec);
++        if (ec || !fs::is_directory(outPath))
++            return fail("cannot create the output folder %s", show(outPath).c_str());
++        const fs::path tempPath = outPath / kTempFolder;
++        fs::remove_all(tempPath, ec);
++        fs::create_directories(tempPath, ec);
++        if (ec)
++            return fail("cannot create %s: %s", show(tempPath).c_str(), ec.message().c_str());
++        {
++            char name[64];
++            std::snprintf(name, sizeof(name), "vu1c_entries_%016llx.txt", static_cast<unsigned long long>(hash));
++            std::ofstream out(tempPath / name);
++            for (uint32_t pc : entries)
++            {
++                char line[16];
++                std::snprintf(line, sizeof(line), "%04X\n", pc);
++                out << line;
++            }
++            if (!out)
++                return fail("cannot write %s", show(tempPath / name).c_str());
++        }
++        const fs::path startFolder = fs::current_path(ec);
++        fs::current_path(tempPath, ec);
++        if (ec)
++            return fail("cannot enter %s: %s", show(tempPath).c_str(), ec.message().c_str());
++
++        std::string runtimeLog;
++        bool memoryOk = false;
++        {
++            setEmitEnv(); // read once, by selectAot's first call
++            auto memory = std::make_unique<PS2Memory>();
++            auto gs = std::make_unique<GS>();
++            auto vu1 = std::make_unique<VU1Interpreter>(VU1Interpreter::Unit::VU1);
++            StderrCapture capture;
++            const bool captured = capture.begin(kLogName);
++            memoryOk = memory->initialize();
++            if (memoryOk)
++            {
++                std::memcpy(memory->getVU1Code(), found.image.data(), kCodeSize);
++                memory->markVU1CodeModified();
++                // Zero cycles: selectAot (hash, entries file, generator) and nothing else.
++                vu1->execute(memory->getVU1Code(), kCodeSize, memory->getVU1Data(), PS2_VU1_DATA_SIZE, *gs,
++                             memory.get(), 0u, 0u, 0u, 0u);
++            }
++            if (captured)
++                runtimeLog = capture.end();
++        }
++        if (!startFolder.empty())
++            fs::current_path(startFolder, ec);
++        if (!memoryOk)
++            return fail("cannot allocate the PS2 memory");
++
++        char baseName[64];
++        std::snprintf(baseName, sizeof(baseName), "zz_vu1c_%016llx", static_cast<unsigned long long>(hash));
++        const std::string base = baseName;
++        std::vector<fs::path> made;
++        for (const fs::directory_entry &entry : fs::directory_iterator(tempPath, ec))
++        {
++            const std::string name = show(entry.path().filename());
++            if (entry.is_regular_file() && name.compare(0, base.size(), base) == 0 && fs::file_size(entry.path(), ec) != 0u)
++                made.push_back(entry.path());
++        }
++        std::sort(made.begin(), made.end());
++        const bool haveHeader = fs::exists(tempPath / (base + ".h"), ec);
++        const bool haveMain = fs::exists(tempPath / (base + ".cpp"), ec);
++        if (!haveHeader || !haveMain || made.size() < 3u)
++        {
++            std::fflush(stdout);
++            std::fputs(runtimeLog.c_str(), stderr);
++            return fail("the generator did not write %s.h / .cpp / _pN.cpp in %s", base.c_str(), show(tempPath).c_str());
++        }
++        for (const fs::path &file : made)
++        {
++            fs::rename(file, outPath / file.filename(), ec);
++            if (ec)
++                return fail("cannot move %s to %s: %s", show(file).c_str(), show(outPath).c_str(), ec.message().c_str());
++        }
++        fs::remove_all(tempPath, ec);
++
++        // The generator's own summary line.
++        std::istringstream lines(runtimeLog);
++        for (std::string line; std::getline(lines, line);)
++            if (line.rfind("[vu1c] wrote ", 0) == 0)
++                std::printf("ps2_vu1_emit: %s\n", line.c_str());
++        std::printf("ps2_vu1_emit: wrote %zu files to %s\n", made.size(), show(outPath).c_str());
++        return 0;
++    }
++
++    int usage()
++    {
++        std::fprintf(stderr,
++                     "usage: ps2_vu1_emit <game ELF> <vu1c_entries_<hash>.txt> <output folder>\n"
++                     "Writes the zz_vu1c_<hash>* VU1 code files (as PS2X_VU1_EMIT=1 in a game run) from the ELF's VU1\n"
++                     "microcode. Built from game data: never commit or publish them.\n");
++        return 2;
++    }
++}
++
++#if defined(_WIN32)
++int wmain(int argc, wchar_t **argv)
++#else
++int main(int argc, char **argv)
++#endif
++{
++    if (argc != 4)
++        return usage();
++    try
++    {
++        return run(fs::path(argv[1]), fs::path(argv[2]), fs::path(argv[3]));
++    }
++    catch (const std::exception &e)
++    {
++        return fail("%s", e.what());
 +    }
 +}

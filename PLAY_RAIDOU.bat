@@ -7,11 +7,14 @@ cd /d "%~dp0"
 set "EXE=%~dp0build\runtime\ps2xRuntime\Release\ps2EntryRunner.exe"
 if not exist "%EXE%" (
     echo The game is not built yet: %EXE% is missing.
+    echo Run SETUP.bat first ^(drag your disc image onto it, or double-click it^): it extracts your disc,
+    echo recompiles the game and builds it.
     pause
     exit /b 1
 )
 if not exist "%~dp0game\SLUS_214.31" (
-    echo game\SLUS_214.31 is missing: extract your disc into game\ first ^(tools\extract_iso.py^).
+    echo game\SLUS_214.31 is missing: run SETUP.bat with your disc image ^(it extracts the game files^),
+    echo or extract it into game\ with RaidouLauncher.exe or tools\extract_iso.py.
     pause
     exit /b 1
 )

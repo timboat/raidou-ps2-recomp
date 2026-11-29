@@ -679,6 +679,33 @@ which looks like a VIF parse desync.
     confirmed by a second agent and fixed. Checked here: a test-profile start (16:9, 3x, 1600x900, volume 40: the
     runtime log shows each), fullscreen start + F11 back to a 1280x960 window, the live window; the player's saves,
     logs and ini untouched. Not checked: a real ISO extraction, the crash dialog, the desktop shortcut.
+- **One-click setup (2026-11-29, `SETUP.bat` + `setup/`):** drag the disc image onto SETUP.bat (or double-click: an
+  .iso next to the folder, a file dialog, a mounted image / the disc's own files); it does every manual step:
+  checks the disc (SYSTEM.CNF -> SLUS_214.31, ELF size + CRC32 58ECD41E) and extracts it (game\.extracting, ELF moved
+  last), fetches PS2Recomp at e563698 + applies patches/0001 (records the applied patch; after an update it swaps
+  old patch -> new in a private git index; any other local change stops it), builds ps2_recomp, recompiles
+  (compare-and-replace: unchanged files keep their links and dates), syncs the runner, makes the VU1 code offline,
+  builds ps2EntryRunner and the launcher, offers a desktop shortcut and starts the launcher. Every step skips when
+  done (stamps with the patch + pin), `SETUP.bat --check` reports without changing anything, logs\setup.log keeps
+  everything, one setup at a time (logs\setup.lock). Modelled on the Gauntlet setup.
+  - Compiler: clang-cl + lld-link (installed LLVM >= 20 and new enough for the STL it pairs with, else a portable
+    LLVM) with Visual Studio's SDK / CRT when installed, else Microsoft's CRT + SDK fetched by xwin (the person
+    accepts Microsoft's license); Ninja Multi-Config, static CRT. Existing Visual Studio build folders (this dev
+    tree) are reused as they are. clang-cl needed `-msse4.1` for the runtime (MSVC allows SSE4.1 intrinsics without
+    it): ps2xRuntime/CMakeLists.txt, clang only. Portable Python + MinGit when missing.
+  - Offline VU1 code: the game's one VU1 image (hash 5b052fb121990f94) is in the ELF: 8 VIF MPG blocks at file offset
+    0x2AA494 (1,884 pairs). `ps2_vu1_emit <ELF> config/vu1c_entries_5b052fb121990f94.txt <dir>` (new target
+    ps2xVu1Emit, ps2xRuntime/src/tools/ps2_vu1_emit.cpp, links only the runtime library) finds the chain whose
+    image has that hash and runs the same generator as PS2X_VU1_EMIT: its 10 files are byte-identical to the ones
+    from the in-game emit, so no game run is needed. The entries list (47 program entries / JR targets) is in config/.
+  - Tested: a fresh 37-file copy on this PC (installed Python / Git / LLVM 23 + VS 18 SDK): disc -> booting game in
+    3:48 (ps2_recomp build 1:11, recompile 0:27, VU1 0:44, game 1:05 with 12 jobs), a second run skips all in 5 s,
+    recompiled + VU1 output identical to the dev tree's, the built game boots (GPU, 4x auto, compiled VU1). Reviewed
+    by four agents (data safety, other PCs, build parity, wording): 21 confirmed findings fixed (configure that
+    failed half-way, interrupted .venv, network shares, LLVM < 20 vs the VS 2026 STL, OEM code page in vcvars, mounted
+    images / physical disc, OneDrive, Smart App Control up front, the license prompt, two setups at once).
+  - The first sandbox run failed: its network came up after the logon script started and fetch.ps1 gave up after
+    ~15 s; it now tries 5 times over about a minute and says when the PC seems offline.
 
 - **Toward playable (2026-11-25):**
   - **Name entry flickered** between the menu and its light-ray background. The host window thread latched the

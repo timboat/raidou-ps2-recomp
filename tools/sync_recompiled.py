@@ -2,6 +2,7 @@
 .h -> ps2xRuntime/include. Removes stale generated .cpp files from the runner first (keeps zz_* overrides).
 Re-run cmake's configure step afterwards when the set of files changed (the runner globs its sources)."""
 import os
+import shutil
 import sys
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -24,6 +25,9 @@ for name in os.listdir(gen):
             os.remove(dst)
     else:
         continue
-    os.link(src, dst)
+    try:
+        os.link(src, dst)
+    except OSError:   # a drive without hard links (FAT32 / exFAT): a copy with the same time instead
+        shutil.copy2(src, dst)
     linked += 1
 print(f'removed {removed} old runner .cpp, linked {linked} files')
