@@ -12,6 +12,15 @@ endif()
 
 # try_compile projects re-read this file without the -D values of the main configure
 list(APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES RAIDOU_LLVM_BIN RAIDOU_MSVC_COMPAT)
+# Project-mode try_compile (CheckIPOSupported's LTO test, used by PS2Recomp's ReleaseMode.cmake) does not get the
+# platform variables above: hand them on through the environment, which its child cmake inherits.
+foreach(_raidou_var RAIDOU_LLVM_BIN RAIDOU_MSVC_COMPAT)
+    if(${_raidou_var})
+        set(ENV{${_raidou_var}} "${${_raidou_var}}")
+    elseif(DEFINED ENV{${_raidou_var}})
+        set(${_raidou_var} "$ENV{${_raidou_var}}")
+    endif()
+endforeach()
 if(NOT RAIDOU_LLVM_BIN)
     message(FATAL_ERROR "RAIDOU_LLVM_BIN (the LLVM bin folder with clang-cl and lld-link) is not set; build with SETUP.bat")
 endif()

@@ -704,8 +704,14 @@ which looks like a VIF parse desync.
     by four agents (data safety, other PCs, build parity, wording): 21 confirmed findings fixed (configure that
     failed half-way, interrupted .venv, network shares, LLVM < 20 vs the VS 2026 STL, OEM code page in vcvars, mounted
     images / physical disc, OneDrive, Smart App Control up front, the license prompt, two setups at once).
-  - The first sandbox run failed: its network came up after the logon script started and fetch.ps1 gave up after
-    ~15 s; it now tries 5 times over about a minute and says when the PC seems offline.
+  - Clean Windows (Windows Sandbox, no Python / Git / VS / LLVM; scratch\raidou_sandbox, VPN off: ExpressVPN blocks
+    the sandbox's network): portable Python + MinGit + LLVM 23 + xwin CRT/SDK, disc -> game + launcher + 10 VU1 files
+    in 16.8 min (ps2_recomp 3:02, recompile 1:25, VU1 3:47, game 7:53 at 8 jobs), second run builds nothing. It
+    found three bugs, fixed: fetch.ps1 gave up after ~15 s while a network was still coming up (now 5 tries over
+    about a minute, "seems offline" message); git refused a repo folder owned by another account ("not in a git
+    directory": an external drive, a sandbox mapping) -> safe.directory=* for the setup's own git processes; the
+    xwin toolchain lost its compiler path in CheckIPOSupported's project-mode try_compile -> handed on through the
+    environment.
 
 - **Toward playable (2026-11-25):**
   - **Name entry flickered** between the menu and its light-ray background. The host window thread latched the

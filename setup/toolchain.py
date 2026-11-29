@@ -98,7 +98,12 @@ def git_longpaths(env):
     n = int(c) if c.isdigit() else 0
     env[f'GIT_CONFIG_KEY_{n}'] = 'core.longpaths'
     env[f'GIT_CONFIG_VALUE_{n}'] = 'true'
-    env['GIT_CONFIG_COUNT'] = str(n + 1)
+    # A repo folder owned by another account (an external / NTFS drive from another PC, a Windows Sandbox mapped
+    # folder): git 2.35.2+ then refuses every repository in it ("not in a git directory", "dubious ownership").
+    # Only for the git processes this setup starts; nothing is written to the person's git config.
+    env[f'GIT_CONFIG_KEY_{n + 1}'] = 'safe.directory'
+    env[f'GIT_CONFIG_VALUE_{n + 1}'] = '*'
+    env['GIT_CONFIG_COUNT'] = str(n + 2)
     return env
 
 

@@ -612,7 +612,8 @@ def git(*args, cwd=None, check=True, env=None):
         raise Stop('Git is missing: run SETUP.bat (it finds Git or downloads a portable one)')
     e = dict(env or os.environ, GIT_TERMINAL_PROMPT='0')
     toolchain.log_write(f'> git {" ".join(args)}  (in {rel(cwd)})\n')
-    r = subprocess.run([exe, '-c', 'advice.detachedHead=false', '-c', 'core.longpaths=true', *args], cwd=cwd,
+    # safe.directory: see toolchain.git_longpaths (a folder owned by another account).
+    r = subprocess.run([exe, '-c', 'advice.detachedHead=false', '-c', 'core.longpaths=true', '-c', 'safe.directory=*', *args], cwd=cwd,
                        capture_output=True, text=True, errors='replace', env=e, stdin=subprocess.DEVNULL)
     toolchain.log_write((r.stdout or '') + (r.stderr or ''))
     if check and r.returncode:
