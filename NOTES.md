@@ -546,6 +546,13 @@ which looks like a VIF parse desync.
     EE idle ~82%; worker 60 jobs/s, busy ~23%, job 3.8 ms avg (max 5.7), EE waited 0 ms/s; verify 0 mismatches;
     both battles, death and restart fine; screenshots match run 258.
 
+- **Purple (magenta) screen at boot (fixed 2026-11-28):** until the game sets up its display (~5 s of boot) there is
+  no latched PS2 frame, and the host presenter filled the window with a magenta debug placeholder (upstream). Now
+  black, as a PS2 shows then (ps2_runtime.cpp, frame upload). Run 266: black at 2/4/6 s, title by 12 s.
+- `PS2X_CHAIN_DUMP=<s>,<n>[,<s>,<n>...]` (ps2_vif1_worker.cpp): writes <n> consecutive VIF1 jobs after <s> seconds
+  to `run/chaindump/` (chain bytes + segments, VU1 data before the job, the GIF packets it produced, VU1 code).
+  Game data: local only.
+
 - **Toward playable (2026-11-25):**
   - **Name entry flickered** between the menu and its light-ray background. The host window thread latched the
     displayed frame whenever it saw a new vblank, at an arbitrary point in the EE's next frame; with the GS thread a

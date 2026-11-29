@@ -12815,7 +12815,7 @@ index 89d8576..73a571c 100644
      void log(ps2x::iop::LogLevel level, std::string_view message) override;
  
 diff --git a/ps2xRuntime/src/lib/ps2_memory.cpp b/ps2xRuntime/src/lib/ps2_memory.cpp
-index 37b6a4d..8a36fe6 100644
+index 37b6a4d..433aadb 100644
 --- a/ps2xRuntime/src/lib/ps2_memory.cpp
 +++ b/ps2xRuntime/src/lib/ps2_memory.cpp
 @@ -2,6 +2,9 @@
@@ -13375,7 +13375,7 @@ index 37b6a4d..8a36fe6 100644
      if (m_path3Masked || m_path3MaskedFifo.empty())
          return;
  
-@@ -1945,6 +2216,9 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
+@@ -1945,8 +2216,13 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
  
  void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately, bool path2DirectHl)
  {
@@ -13384,8 +13384,12 @@ index 37b6a4d..8a36fe6 100644
 +    ps2vif1w::drain(ps2vif1w::SiteGifSubmit);
      if (!data || sizeBytes < 16)
          return;
++    if (ps2vif1w::t_gifDump) [[unlikely]] // RAIDOU-DEBUG: PS2X_CHAIN_DUMP (worker thread only)
++        ps2vif1w::dumpGifPacket(static_cast<int>(pathId), data, sizeBytes);
  
-@@ -1969,6 +2243,7 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
+     if (pathId == GifPathId::Path3)
+     {
+@@ -1969,6 +2245,7 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t
  
  void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)
  {
@@ -13393,7 +13397,7 @@ index 37b6a4d..8a36fe6 100644
      if (!m_rdram || qwCount == 0)
          return;
      const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
-@@ -1995,6 +2270,7 @@ void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)
+@@ -1995,6 +2272,7 @@ void PS2Memory::processGIFPacket(uint32_t srcPhysAddr, uint32_t qwCount)
  
  void PS2Memory::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
  {
@@ -13401,7 +13405,7 @@ index 37b6a4d..8a36fe6 100644
      if (m_gifArbiter)
          submitGifPacket(GifPathId::Path3, data, sizeBytes);
      else if (m_gifPacketCallback && data && sizeBytes >= 16)
-@@ -2006,6 +2282,7 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
+@@ -2006,6 +2284,7 @@ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint3
      static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
      static constexpr uint32_t D_STAT = 0x1000E010u;
      static constexpr uint32_t D_CTRL = 0x1000E000u;
@@ -13409,7 +13413,7 @@ index 37b6a4d..8a36fe6 100644
  
      if (!m_rdram || !m_gsVRAM || m_path3Masked)
          return false;
-@@ -2198,6 +2475,7 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
+@@ -2198,6 +2477,7 @@ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t c
      static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
      static constexpr uint32_t D_STAT = 0x1000E010u;
      static constexpr uint32_t D_CTRL = 0x1000E000u;
@@ -13417,7 +13421,7 @@ index 37b6a4d..8a36fe6 100644
  
      if (!m_rdram || !m_gsVRAM || m_path3Masked)
          return false;
-@@ -2285,6 +2563,35 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2285,6 +2565,35 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
      if (decodeEeTimerRegister(address, timerIndex, timerOffset))
      {
          const EeTimer &timer = m_eeTimers[timerIndex];
@@ -13453,7 +13457,7 @@ index 37b6a4d..8a36fe6 100644
          switch (timerOffset)
          {
          case kEeTimerCountOffset:
-@@ -2306,6 +2613,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2306,6 +2615,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
          // path above; kept correct for direct callers.
          const uint32_t off = address & 7u;
          const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
@@ -13461,7 +13465,7 @@ index 37b6a4d..8a36fe6 100644
          if (regOff == kGsCsrRegOffset)
          {
              return static_cast<uint32_t>((gs_regs.csr.load() >> (off * 8u)) & 0xFFFFFFFFull);
-@@ -2317,26 +2625,25 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2317,26 +2627,25 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
          return 0u;
      }
  
@@ -13498,7 +13502,7 @@ index 37b6a4d..8a36fe6 100644
      }
  
      if (address == 0x10003020u) // GIF_STAT
-@@ -2347,9 +2654,13 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
+@@ -2347,9 +2656,13 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
  
          // M3R and IMT mirror GIF_MODE, PSE mirrors GIF_CTRL, and M3P is the
          // effective PATH3 mask controlled by the VIF1 MSKPATH3 command.
@@ -13514,7 +13518,7 @@ index 37b6a4d..8a36fe6 100644
                 (ctrl & 0x8u);
          return stat;
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index 45cb9d2..2be80c1 100644
+index 45cb9d2..28328a3 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -5,6 +5,7 @@
@@ -13783,7 +13787,18 @@ index 45cb9d2..2be80c1 100644
          s_lastPresentationTick = currentTick;
          s_hasLatchedInitialFrame = true;
      }
-@@ -477,10 +686,52 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -414,7 +623,9 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+                                                    &sourceFbp,
+                                                    &usedPreferredDisplaySource))
+     {
+-        Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
++        // RAIDOU: black, as a PS2 shows while no display circuit is set up (the first ~5 s of boot, or whenever the
++        // game turns PMODE off); upstream showed a magenta debug placeholder here.
++        Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLACK);
+         UpdateTexture(tex, blank.data);
+         UnloadImage(blank);
+         outWidth = FB_WIDTH;
+@@ -477,10 +688,52 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      s_hasUploadedFrame = true;
  }
  
@@ -13836,7 +13851,7 @@ index 45cb9d2..2be80c1 100644
  
      m_eeScheduler = std::make_unique<EeScheduler>(*this);
  
-@@ -500,11 +751,12 @@ PS2Runtime::PS2Runtime()
+@@ -500,11 +753,12 @@ PS2Runtime::PS2Runtime()
      m_guestHeapBlocks.clear();
      m_guestHeapBase = kGuestHeapDefaultBase;
      m_guestHeapEnd = kGuestHeapDefaultBase;
@@ -13852,7 +13867,7 @@ index 45cb9d2..2be80c1 100644
  }
  
  void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
-@@ -529,6 +781,10 @@ PS2Runtime::~PS2Runtime()
+@@ -529,6 +783,10 @@ PS2Runtime::~PS2Runtime()
      try
      {
          requestStop();
@@ -13863,7 +13878,7 @@ index 45cb9d2..2be80c1 100644
          m_iopSubsystem.reset();
          m_iopHost.reset();
  #if defined(PLATFORM_VITA)
-@@ -605,9 +861,57 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
+@@ -605,9 +863,57 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
      m_iopSubsystem->onSifTransfer(transfer);
  }
  
@@ -13922,7 +13937,7 @@ index 45cb9d2..2be80c1 100644
  }
  
  void PS2Runtime::resetIop()
-@@ -664,12 +968,50 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -664,12 +970,50 @@ bool PS2Runtime::syncCoreSubsystems()
          return true;
      }
  
@@ -13974,7 +13989,7 @@ index 45cb9d2..2be80c1 100644
                                       R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
                                       if (!cpuContext)
                                       {
-@@ -679,15 +1021,92 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -679,15 +1023,92 @@ bool PS2Runtime::syncCoreSubsystems()
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
@@ -14070,7 +14085,7 @@ index 45cb9d2..2be80c1 100644
                                       R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
                                       if (!cpuContext)
                                       {
-@@ -735,8 +1154,17 @@ bool PS2Runtime::initialize(const char *title)
+@@ -735,8 +1156,17 @@ bool PS2Runtime::initialize(const char *title)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
          InitAudioDevice();
          m_audioBackend.setAudioReady(IsAudioDeviceReady());
@@ -14088,7 +14103,7 @@ index 45cb9d2..2be80c1 100644
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -962,7 +1390,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -962,7 +1392,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
          std::lock_guard<std::mutex> lock(m_guestHeapMutex);
          if (!m_guestHeapConfigured)
          {
@@ -14097,7 +14112,7 @@ index 45cb9d2..2be80c1 100644
              m_guestHeapSuggestedBase = std::min(suggestedHeapBase, hardLimit);
              m_guestHeapBase = m_guestHeapSuggestedBase;
              m_guestHeapEnd = m_guestHeapSuggestedBase;
-@@ -971,9 +1399,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -971,9 +1401,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
      }
      {
          std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
@@ -14109,7 +14124,7 @@ index 45cb9d2..2be80c1 100644
      }
  
      LoadedModule module;
-@@ -1064,6 +1491,13 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+@@ -1064,6 +1493,13 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
          paths.cdRoot = paths.elfDirectory;
          paths.mcRoot = paths.elfDirectory / "mc0";
      }
@@ -14123,7 +14138,7 @@ index 45cb9d2..2be80c1 100644
  
      setIoPaths(paths);
  }
-@@ -1324,6 +1758,49 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
+@@ -1324,6 +1760,49 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
          }
      }
  
@@ -14173,7 +14188,7 @@ index 45cb9d2..2be80c1 100644
      if (firstReport && policy == MissingFunctionPolicy::BreakOnce)
      {
  #if defined(_MSC_VER)
-@@ -1622,13 +2099,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
+@@ -1622,13 +2101,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
      {
          normalized &= PS2_RAM_MASK;
      }
@@ -14189,7 +14204,7 @@ index 45cb9d2..2be80c1 100644
      if (guestLimit == 0u || guestLimit > hardLimit)
      {
          return hardLimit;
-@@ -1804,6 +2281,16 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
+@@ -1804,6 +2283,16 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
      coalesceGuestHeapLocked();
  }
  
@@ -14206,7 +14221,7 @@ index 45cb9d2..2be80c1 100644
  void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
  {
      std::lock_guard<std::mutex> lock(m_guestHeapMutex);
-@@ -2361,6 +2848,11 @@ void PS2Runtime::run()
+@@ -2361,6 +2850,11 @@ void PS2Runtime::run()
      Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
      Texture2D frameTex = LoadTextureFromImage(blank);
      UnloadImage(blank);
@@ -14218,7 +14233,7 @@ index 45cb9d2..2be80c1 100644
  
      std::atomic<bool> gameThreadFinished{false};
  
-@@ -2410,6 +2902,10 @@ void PS2Runtime::run()
+@@ -2410,6 +2904,10 @@ void PS2Runtime::run()
                                                 << " gp=0x" << dbgGp
                                                 << " dispfb1=0x" << gs.dispfb1
                                                 << " display1=0x" << gs.display1
@@ -14229,7 +14244,7 @@ index 45cb9d2..2be80c1 100644
                                                 << std::dec
                                                 << " activeThreads=" << eeSnapshot.threads.size()
                                                 << " dma=" << curDma
-@@ -2417,6 +2913,19 @@ void PS2Runtime::run()
+@@ -2417,6 +2915,19 @@ void PS2Runtime::run()
                                                 << " gsw=" << curGs
                                                 << " vif=" << curVif
                                                 << std::endl);
@@ -14249,7 +14264,7 @@ index 45cb9d2..2be80c1 100644
  
              }
          });
-@@ -2428,11 +2937,19 @@ void PS2Runtime::run()
+@@ -2428,11 +2939,19 @@ void PS2Runtime::run()
          ClearBackground(BLACK);
          const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
          const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
@@ -15245,10 +15260,10 @@ index f872edd..c54e564 100644
  
 diff --git a/ps2xRuntime/src/lib/ps2_vif1_worker.cpp b/ps2xRuntime/src/lib/ps2_vif1_worker.cpp
 new file mode 100644
-index 0000000..8783d86
+index 0000000..80252ca
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/ps2_vif1_worker.cpp
-@@ -0,0 +1,778 @@
+@@ -0,0 +1,882 @@
 +// RAIDOU: VIF1 DMA + VU1 worker thread (PS2X_VIF1_WORKER). See ps2_vif1_worker.h for the contract.
 +//
 +// Battle: one VIF1 kick per frame carries ~2.4k VU1 programs; running them (and their XGKICK packets into the GS
@@ -15271,6 +15286,8 @@ index 0000000..8783d86
 +#include <cstring>
 +#include <deque>
 +#include <exception>
++#include <system_error>
++#include <filesystem>
 +#include <mutex>
 +#include <thread>
 +#include <utility>
@@ -15285,6 +15302,8 @@ index 0000000..8783d86
 +
 +void raidouStartSamplerForCurrentThread(char mode, const char *label); // Kernel/RaidouSampler.cpp (PS2X_SAMPLE=3)
 +
++extern std::atomic<uint64_t> g_raidouVblankTick; // RAIDOU-DEBUG: PS2X_CHAIN_DUMP file notes
++
 +namespace ps2vif1w
 +{
 +    std::atomic<uint32_t> g_inFlight{0};
@@ -15292,6 +15311,52 @@ index 0000000..8783d86
 +    constinit thread_local bool t_onWorker = false;
 +    constinit thread_local int t_roundingOverride = -1;
 +    constinit thread_local uint32_t t_jobFbrst = 0u;
++    constinit thread_local std::FILE *t_gifDump = nullptr;
++
++    // RAIDOU-DEBUG: PS2X_CHAIN_DUMP=<seconds>,<count>[,<seconds>,<count>...] writes, for <count> consecutive jobs
++    // starting at the first job after <seconds> of host time, the job's bytes + segments (run/chaindump/j<seq>.chain,
++    // .txt), the VU1 data memory before the job (.vu1data), the GIF packets it produced (.gif: per packet a u32 path
++    // and a u32 size, then the bytes) and once the VU1 code (vu1code.bin). Game data: local only, never commit.
++    struct ChainDumpPlan
++    {
++        std::vector<std::pair<double, uint32_t>> bursts;
++        size_t next = 0u;
++        uint32_t left = 0u;
++        bool codeWritten = false;
++        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
++    };
++    ChainDumpPlan &chainDumpPlan()
++    {
++        static ChainDumpPlan plan = []()
++        {
++            ChainDumpPlan p;
++            if (const char *e = std::getenv("PS2X_CHAIN_DUMP"))
++            {
++                double seconds = 0.0;
++                unsigned count = 0u;
++                const char *c = e;
++                while (*c && std::sscanf(c, "%lf,%u", &seconds, &count) == 2)
++                {
++                    p.bursts.emplace_back(seconds, count);
++                    for (int commas = 0; *c && commas < 2; ++c)
++                        if (*c == ',')
++                            ++commas;
++                }
++            }
++            return p;
++        }();
++        return plan;
++    }
++
++    void dumpGifPacket(int path, const uint8_t *data, uint32_t sizeBytes)
++    {
++        if (std::FILE *f = t_gifDump)
++        {
++            const uint32_t head[2] = {static_cast<uint32_t>(path), sizeBytes};
++            std::fwrite(head, sizeof(head), 1, f);
++            std::fwrite(data, 1, sizeBytes, f);
++        }
++    }
 +    bool g_verify = []()
 +    {
 +        const char *e = std::getenv("PS2X_VIF1_WORKER_VERIFY");
@@ -15608,6 +15673,55 @@ index 0000000..8783d86
 +            g_vuStartsSeen = 0u;
 +        const auto start = Clock::now();
 +        const char *thrown = nullptr;
++        {
++            // RAIDOU-DEBUG: PS2X_CHAIN_DUMP (see chainDumpPlan).
++            ChainDumpPlan &plan = chainDumpPlan();
++            if (plan.left == 0u && plan.next < plan.bursts.size() &&
++                std::chrono::duration<double>(start - plan.start).count() >= plan.bursts[plan.next].first)
++                plan.left = plan.bursts[plan.next++].second;
++            if (plan.left != 0u)
++            {
++                --plan.left;
++                std::error_code ec;
++                std::filesystem::create_directories("chaindump", ec);
++                char name[96];
++                const uint64_t tick = g_raidouVblankTick.load(std::memory_order_relaxed);
++                std::snprintf(name, sizeof(name), "chaindump/j%06llu.chain", static_cast<unsigned long long>(job.seq));
++                if (std::FILE *f = std::fopen(name, "wb"))
++                {
++                    std::fwrite(job.bytes.data(), 1, job.bytes.size(), f);
++                    std::fclose(f);
++                }
++                std::snprintf(name, sizeof(name), "chaindump/j%06llu.txt", static_cast<unsigned long long>(job.seq));
++                if (std::FILE *f = std::fopen(name, "w"))
++                {
++                    std::fprintf(f, "seq %llu vblank %llu bytes %zu\n", static_cast<unsigned long long>(job.seq),
++                                 static_cast<unsigned long long>(tick), job.bytes.size());
++                    for (const auto &[offset, size] : job.segments)
++                        std::fprintf(f, "segment %u %u\n", offset, size);
++                    std::fclose(f);
++                }
++                std::snprintf(name, sizeof(name), "chaindump/j%06llu.vu1data", static_cast<unsigned long long>(job.seq));
++                if (std::FILE *f = std::fopen(name, "wb"))
++                {
++                    std::fwrite(job.memory->getVU1Data(), 1, 16u * 1024u, f);
++                    std::fclose(f);
++                }
++                if (!plan.codeWritten)
++                {
++                    plan.codeWritten = true;
++                    if (std::FILE *f = std::fopen("chaindump/vu1code.bin", "wb"))
++                    {
++                        std::fwrite(job.memory->getVU1Code(), 1, 16u * 1024u, f);
++                        std::fclose(f);
++                    }
++                }
++                std::snprintf(name, sizeof(name), "chaindump/j%06llu.gif", static_cast<unsigned long long>(job.seq));
++                t_gifDump = std::fopen(name, "wb");
++                std::fprintf(stderr, "[chaindump] job %llu at vblank %llu: %zu bytes\n", static_cast<unsigned long long>(job.seq),
++                             static_cast<unsigned long long>(tick), job.bytes.size());
++            }
++        }
 +        try
 +        {
 +            for (const auto &[offset, size] : job.segments)
@@ -15642,6 +15756,11 @@ index 0000000..8783d86
 +                             static_cast<unsigned long long>(job.seq), thrown);
 +        }
 +        t_roundingOverride = -1;
++        if (t_gifDump)
++        {
++            std::fclose(t_gifDump);
++            t_gifDump = nullptr;
++        }
 +        const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
 +        g_stats.busyNs.fetch_add(ns, std::memory_order_relaxed);
 +        g_stats.jobsDone.fetch_add(1u, std::memory_order_relaxed);
@@ -16029,10 +16148,10 @@ index 0000000..8783d86
 +}
 diff --git a/ps2xRuntime/src/lib/ps2_vif1_worker.h b/ps2xRuntime/src/lib/ps2_vif1_worker.h
 new file mode 100644
-index 0000000..9aa4213
+index 0000000..9b411d8
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/ps2_vif1_worker.h
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,130 @@
 +#ifndef PS2_VIF1_WORKER_H
 +#define PS2_VIF1_WORKER_H
 +
@@ -16051,6 +16170,7 @@ index 0000000..9aa4213
 +
 +#include <atomic>
 +#include <cstdint>
++#include <cstdio>
 +#include <vector>
 +
 +class PS2Memory;
@@ -16099,6 +16219,10 @@ index 0000000..9aa4213
 +    extern uint32_t g_vuStartsSeen;      // VERIFY: MSCAL/MSCALF/MSCNT the interpreter ran (one thread at a time)
 +
 +    inline bool onWorker() { return t_onWorker; }
++
++    // RAIDOU-DEBUG (PS2X_CHAIN_DUMP): the GIF packets the job being dumped produces (PATH1 XGKICK, PATH2 DIRECT).
++    extern constinit thread_local std::FILE *t_gifDump;
++    void dumpGifPacket(int path, const uint8_t *data, uint32_t sizeBytes);
 +    inline bool busy() { return g_inFlight.load(std::memory_order_acquire) != 0u; }
 +    inline bool busyFor(const PS2Memory *memory) { return g_owner.load(std::memory_order_relaxed) == memory && busy(); }
 +
