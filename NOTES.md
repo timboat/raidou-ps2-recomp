@@ -561,7 +561,7 @@ which looks like a VIF parse desync.
   Hook for a later interpolator (gsGlPresenterSetInterpolator) and one display-aspect function
   (gsPresentDisplayAspect). Run 267: 100 Hz monitor, 100 presents/s, 60 new frames/s, all GPU-composed, battles
   60; run 268 (cpu presenter) screenshots match.
-- **16:9 mode (2026-11-29, `PS2X_WIDESCREEN=1`, `PLAY_RAIDOU_WIDESCREEN.bat`; 0 = exact 4:3 behaviour):**
+- **16:9 mode (2026-11-29, `PS2X_WIDESCREEN=1`, the launcher's Display page; 0 = exact 4:3 behaviour):**
   - Study (agent workflow, reports kept out of the repo): the whole 3D projection comes from 0x003686B0 (camera in
     a0; P at +0x30, only P[0][0] scales x; aspect +0x04 = 1.165, W +0x18 = 512). Cameras: main 0x3AD460, overlay
     0x3AD810, offscreen 0x3AD640 (render-to-texture, never touched). Every EE/VU0/VU1 cull and clip derives from P.
@@ -650,6 +650,35 @@ which looks like a VIF parse desync.
     misses were most likely other load on the PC at the time (not traced: the trace came later); the early opening
     (title, movie) misses a few at every scale (there the window waits 5-9 ms on the GPU). `PS2X_PRESENT_TRACE=1` (RAIDOU-DEBUG) prints, per missed refresh,
     where the window loop's time went. `PLAY_RAIDOU.bat` sets `auto` (`set PS2X_RES_SCALE=1` first for 1x).
+- **Launcher (2026-11-29, `RaidouLauncher.exe`, source `launcher/`):** one window instead of the bats (the 16:9 bat is
+  gone; `PLAY_RAIDOU.bat` stays as the plain default start). Win32 + GDI+, static CRT, per-monitor-v2 DPI, frameless
+  ink / gold / crimson look; the crest is original (`tools/make_launcher_icon.py` draws `launcher/raidou.ico`).
+  Pages: Play (summary of the choices, saves / logs), Display (4:3 / 16:9 / 16:9 cropped to narrow paintings,
+  resolution Auto or 1-6x, window size filtered by the main monitor's work area, start fullscreen, smooth motion,
+  sharp pixels), Sound (volume, mute), Controls (the real map, see below), Advanced (renderer, close or keep the
+  launcher, desktop shortcut to `--play`, reset). Settings in `launcher.ini` (git-ignored). Every variable it owns is
+  set or removed on each start (`PS2X_MC_ROOT`, `_GS`, `_INTERP`, `_RES_SCALE`, `_WIDESCREEN(_FIT)`, `_WINDOW`,
+  `_FULLSCREEN`, `_FILTER`, `_AUDIO_MUTE`, `_VOLUME`); others pass through. Starts ps2EntryRunner exactly like the
+  bat (cwd `run\`, logs `play_out/err.txt`, the previous run kept as `*_prev.txt`), no console window, waits for it:
+  a non-zero exit shows a crash report with the log's end. Single instance per folder; a start lock against two
+  `--play`s. Paths the runtime can't read through its narrow `main` / `getenv` (outside the ANSI code page) go as
+  8.3 short names. Missing `game\SLUS_214.31`: "Extract from my disc image..." runs `tools\extract_iso.py` (py -3 /
+  python) into `game\.extracting`, moved into `game\` with SLUS_214.31 last when it succeeds.
+  - Runtime additions for it: `PS2X_FULLSCREEN=1` (borderless fullscreen at start = F11, before the presenter reads
+    the refresh), `PS2X_VOLUME=0..100` (raylib master volume), and `SetExitKey(KEY_NULL)`: Esc used to close the game
+    at once (raylib's default exit key) although ps2_pad.cpp maps it to Circle; now Esc is Circle, Alt+F4 / the close
+    button quit.
+  - Real key map = ps2_pad.cpp's `PSPadBackend` (Pad.cpp's `applyKeyboardState` is dead: the backend never returns
+    false): arrows or WASD = D-pad, X/Space = Cross, C/Esc = Circle, Z/Numpad 0 = Square, V/Numpad 1 = Triangle, Q/E
+    = L1/R1, Left/Right Shift = L2/R2, Enter = Start, Tab = Select; no sticks or L3/R3 on the keyboard, and the
+    keyboard is not read while a pad is connected. README and PLAY_RAIDOU.bat had an older map (fixed).
+  - Test hooks: `--screenshot <dir> [--dpi N]` (renders every page and state to PNG + a layout report, can't start
+    anything, writes no ini), `--root <dir>`, `--test-profile` (run\launcher_test.ini, run\mc0_test,
+    logs\launcher_test_*.txt, always muted) with `--quit-after <s> [--quit-code n]`. Built by two agents, reviewed by
+    four (Win32, parity with the bat and runtime, what a player sees, the runtime switches), 25 of 26 findings
+    confirmed by a second agent and fixed. Checked here: a test-profile start (16:9, 3x, 1600x900, volume 40: the
+    runtime log shows each), fullscreen start + F11 back to a 1280x960 window, the live window; the player's saves,
+    logs and ini untouched. Not checked: a real ISO extraction, the crash dialog, the desktop shortcut.
 
 - **Toward playable (2026-11-25):**
   - **Name entry flickered** between the menu and its light-ray background. The host window thread latched the
