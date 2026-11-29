@@ -582,6 +582,47 @@ which looks like a VIF parse desync.
   - Runs 269 (4:3, unchanged, battles 60), 270 (16:9) and 271 (FIT): battles and the cutscene fill 16:9 with correct
     proportions, HUD/text boxes keep their shape inside the 4:3 centre, movies pillarboxed; along the route the
     painting always covered the full width.
+- **Frame interpolation (2026-11-29, `PS2X_INTERP=1`; 0 = exact GPU-presenter behaviour):** the game logic runs per
+  vblank, so more than 60 frames/s of game would be fast-forward; instead the window shows in-between pictures at the
+  monitor refresh (only with VSync limiting the loop, render-ahead 1 and a monitor above 61 Hz; else off, reason
+  logged).
+  - Recorder (GS worker, gs_gl_backend.cpp): per displayed buffer a "take" = GPU copies of its colour + up to 4 depth
+    targets before the first draw, then every GL batch (state, blend, CLUT, the exact texture name sampled: a texture
+    re-decoded while a live take sampled it gets a new name, the old one is kept until the take is returned) and its
+    vertices (after the 16:9 squeeze) with keys from the frontend (path, packet ordinal, XYZ ordinal incl. ADC).
+    Takes that cannot be replayed are shown as real pictures: read-backs (render to texture, movies), uploads into
+    the target, CPU fallback draws, CPU/merged composition, limits (192 MB, `PS2X_INTERP_MEM_MB`).
+  - Replayer (window thread, raylib's context, own programs/VAO/FBOs): the newer take re-drawn with each paired
+    vertex moved from the older picture's position (screen space; Q linear, S/Q T/Q as ratios; colours of the newer
+    one, `PS2X_INTERP_COLOR=1` blends them) and composed like the ring picture. ~0.3 ms CPU / 1-2 ms GPU per picture.
+  - Pairing (analyse()): keys renumbered per take (n-th packet of its path in the take: raw ordinals counted from the
+    latch and included packets drawn elsewhere, so the background paired nothing in every other pair); packets
+    aligned by ordinal, a 3D packet kept only if its first triangle's texture coordinates match (else nearest fit
+    within 16: one added/dropped packet shifted all later ones); vertices by key + texcoords (2 texels), triangles
+    of packets whose count changed by texcoord triple. Motion statistics only from vertices on screen (scissor + 16
+    px: off-screen vertices near the camera plane swing by tens of px). Blended primitives (flames, particles) that
+    moved farther than their own size are drawn at the newer position (the pairing took another particle). Per
+    texture group: under 80% paired -> drawn at B (clipped models at the screen edge); a jump (> 24 px from rest,
+    reversal of a real common motion, > 72 px) -> drawn at B. Whole-picture cut (newer picture shown): under half
+    pairs, motion-snapped groups hold a quarter of what moves on screen, or the moving 3D vertices' median > 24 px.
+    `PS2X_INTERP_SNAP_PX`, `PS2X_INTERP_SNAP_SHARE`.
+  - Scheduling (ps2_runtime.cpp): a refresh clock phase-locked to the swaps; each refresh shows guest time = clock -
+    D (D adaptive: 16.7 ms + p95 lag to the picture being complete + 2 ms, slewed 0.5 ms per refresh; ~28 ms here;
+    `PS2X_INTERP_DELAY_MS` fixed, max 3 frames); never extrapolates (late = newest real picture). Cost: the picture
+    reaches the screen ~10 ms later than without (vblank -> GPU done 26 vs 16 ms).
+  - Debug: `[interp]` line (in-between/s, replayable % and reasons, paired %, cuts by reason, replay CPU/GPU ms,
+    memory) + GS-side read-back / re-decode times; `[present]` interp part (D, added latency, holds, missed
+    refreshes). `PS2X_INTERP_CHECK=1` replays a real picture at t = 1 every 2 s and compares (near-exact: typically
+    10-70 of 115k pixels differ by 1-6 levels in 3D scenes, exact in 2D; `PS2X_INTERP_CHECK_DUMP=1` writes the first
+    12 as PPM). `PS2X_INTERP_LOG=1`: `[interp-pair]` group lines for cut pairs. `PS2X_INTERP_DUMP="s,n;s,n"`: n
+    in-between pictures after s seconds as PPM triptychs (older / in-between / newer) to run\interp_dump\.
+  - Runs 272-277 (100 Hz monitor, the route to the end of the tutorial battle): the game at 60 new frames/s
+    throughout, no missed refreshes, no over-budget pauses. 3D scenes 99-100 in-between pictures/s; whole run avg
+    87/s (movies, still screens and render-to-texture frames show real pictures). False cuts 9.3/s (run 272) -> 0.2/s
+    (275, 276 = 16:9 mode + interpolation); pairing work 78 -> 58/s (= latches: three cached pairs, the oldest
+    replaced). Dumps (273/274) showed the fixed artefacts: flames with shapes neither picture had (particles paired
+    with other particles), groups that never blended in every other pair (latch-relative keys). Run 277: off = as
+    before. `PLAY_RAIDOU.bat` turns it on (`set PS2X_INTERP=0` first to turn it off); 60 Hz monitors: no effect.
 
 - **Toward playable (2026-11-25):**
   - **Name entry flickered** between the menu and its light-ray background. The host window thread latched the
