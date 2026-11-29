@@ -25,7 +25,9 @@ one heavy event scene still drops to 31-45 (the game slows down rather than skip
 | L3 / R3 | Left Ctrl / Right Ctrl |
 
 A game pad also works (Xbox layout: A = Cross, B = Circle, X = Square, Y = Triangle). F11 toggles fullscreen;
-the window can be resized (the picture stays 4:3).
+the window can be resized (the picture stays 4:3). The 3D is drawn at a multiple of the PS2's resolution picked
+from your monitor (`set PS2X_RES_SCALE=1` before running for the PS2's own, or 2-6 for a fixed one); the painted
+backgrounds and text stay as on the PS2.
 
 Known issues: see "What's missing" in [NOTES.md](NOTES.md) (saving untested). `PLAY_RAIDOU.bat` draws with the GPU (OpenGL 3.3)
 renderer; `set PS2X_GS=cpu` first to use the software one.

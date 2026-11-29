@@ -623,6 +623,33 @@ which looks like a VIF parse desync.
     replaced). Dumps (273/274) showed the fixed artefacts: flames with shapes neither picture had (particles paired
     with other particles), groups that never blended in every other pair (latch-relative keys). Run 277: off = as
     before. `PLAY_RAIDOU.bat` turns it on (`set PS2X_INTERP=0` first to turn it off); 60 Hz monitors: no effect.
+- **Render scale (2026-11-29, `PS2X_RES_SCALE=N|auto`, GPU presenter only; default 1 = exactly as before):** every GL
+  render target, depth target, interpolation target copy and presentation texture is N x N times its GS size
+  (gs_gl_backend.cpp; `auto` = the smallest N whose 448 lines reach the primary monitor's height, 1080p 3, 1440p 4,
+  2160p 5, at most 6; N capped by GL_MAX_TEXTURE_SIZE / 2048). Nothing GS-side changes: vertices, scissor, page
+  ranges and local memory stay in GS pixels (`uTarget` = GS size; viewport and scissor x N).
+  - Local memory <-> target syncs (uploads, read-backs) go through a GS-sized staging texture + a nearest-filter
+    blit: up = each pixel repeated, down = the sample nearest each GS pixel's centre. In 3D play there are none (0
+    read-backs / uploads per 5 s); menus, the title and screen transitions (render to texture, "texture reads its
+    target" CPU fallbacks) still read back, so those effects work at GS resolution, as before.
+  - Sprites sample their texture at the GS pixel centre (fragment shader: stq + dFdx/dFdy x the offset to the
+    centre; a sprite's two triangles share one affine plane, so this is exact): 2D art, text, the painted
+    backgrounds and their tiles look exactly as at 1x (no bilinear seams between tiles, no softened text);
+    triangles (3D) use the fragment's own coordinates.
+  - Presenter: the compose shader works in GS pixels (`uScale`: GS pixel = output / N, sub-pixel offset into the
+    target); CPU-composed frames are blitted up; GsPresentPicture sizes are texture pixels, the aspect comes from the
+    GS size. Frame interpolation's scratch targets / viewport / scissor follow; its memory cap default scales with N
+    squared (192 MB x N^2, at most 4 GB; `PS2X_INTERP_MEM_MB` still wins).
+  - Window: a picture with more pixels than its place on screen is drawn with an area filter (k x k bilinear taps
+    over each screen pixel's footprint, ps2_runtime.cpp) instead of one bilinear tap; smaller pictures as before.
+  - Runs 278-281 (4090, 100 Hz, route to the end of the tutorial battle): 3x / 4x play like 1x (game 60, in-between
+    pictures 95 vs 96/s over 105-590 s, interpolation check as near-exact as at 1x: median 0.003% of pixels off by a
+    level or two), GPU 20-60 W. Replay GPU time is about the same at 1x and 3x (~2 ms; draw overhead, not pixels).
+    Run 278 (3x) missed ~0.7 refreshes/s in the field where 279 (1x) missed 0.004/s; run 280 (4x) then missed none
+    there and 281 (3x + 16:9) 0.026/s (one every ~40 s, the window loop's own time, not a GPU wait), so 278's
+    misses were most likely other load on the PC at the time (not traced: the trace came later); the early opening
+    (title, movie) misses a few at every scale (there the window waits 5-9 ms on the GPU). `PS2X_PRESENT_TRACE=1` (RAIDOU-DEBUG) prints, per missed refresh,
+    where the window loop's time went. `PLAY_RAIDOU.bat` sets `auto` (`set PS2X_RES_SCALE=1` first for 1x).
 
 - **Toward playable (2026-11-25):**
   - **Name entry flickered** between the menu and its light-ray background. The host window thread latched the

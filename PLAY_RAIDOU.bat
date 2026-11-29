@@ -28,6 +28,10 @@ rem 16:9 mode: run PLAY_RAIDOU_WIDESCREEN.bat (or set PS2X_WIDESCREEN=1 first; P
 rem Smooth motion: on a monitor above 60 Hz, in-between pictures fill the refreshes between the game's 60 frames (the game
 rem itself still runs at its normal speed). The picture is shown about 10 ms later. set PS2X_INTERP=0 before running to turn it off.
 if not defined PS2X_INTERP set "PS2X_INTERP=1"
+rem Render resolution: the 3D is drawn at a multiple of the PS2's 512x448 so edges stay sharp on a big screen; auto
+rem picks it from your monitor (1080p 3x, 1440p 4x, 4K 5x). The 2D art (backgrounds, text) looks as on the PS2.
+rem set PS2X_RES_SCALE=1 before running for the PS2's own resolution, or 2 to 6 for a fixed one.
+if not defined PS2X_RES_SCALE set "PS2X_RES_SCALE=auto"
 if not exist "%~dp0run" mkdir "%~dp0run"
 if not exist "%~dp0logs" mkdir "%~dp0logs"
 echo Controls (keyboard; a game pad works too):

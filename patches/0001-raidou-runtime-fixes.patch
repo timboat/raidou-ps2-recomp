@@ -4662,10 +4662,10 @@ index 4c3f641..b7c0cc7 100644
  #endif
 diff --git a/ps2xRuntime/include/runtime/gs/gs_gl_backend.h b/ps2xRuntime/include/runtime/gs/gs_gl_backend.h
 new file mode 100644
-index 0000000..3a58cd1
+index 0000000..f49b636
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/gs/gs_gl_backend.h
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,189 @@
 +#pragma once
 +// RAIDOU: OpenGL 3.3 GS backend (src/lib/gs/gs_gl_backend.cpp). It keeps a GSCpuBackend as the owner of GS local
 +// memory (uploads, transfers, CLUT loads) and as the fallback rasteriser for anything it does not draw itself;
@@ -4699,6 +4699,11 @@ index 0000000..3a58cd1
 +// uploaded into the ring entry instead. The window thread draws the newest completed entry (never an older one);
 +// the textures are shared between the GS context and raylib's. Ring textures are 640x512 RGBA8 with the picture in
 +// the top-left corner (rows top-down) and transparent black around it, like the CPU path's frame texture.
++// RAIDOU: render scale (PS2X_RES_SCALE=N, 1..8, this presenter only): every GL render target, depth target and ring
++// texture is N times the GS size in each direction (ring textures 640N x 512N, GsPresentPicture sizes in texture
++// pixels, the aspect from the GS size). GS coordinates, page ranges and local memory are unchanged: syncs with local
++// memory go through GS-sized staging textures (nearest-filter blits: each pixel repeated up, the sample nearest each
++// GS pixel's centre back). Sprites sample their texture at the GS pixel centre (2D art as at 1x); 3D gets the detail.
 +// RAIDOU: neither side ever waits for the other: no GL call under the ring's lock, no glWaitSync; when every free
 +// slot is still being read by the window's GPU the latch is simply not shown (the window repeats its entry).
 +// ---------------------------------------------------------------------------------------------------------------
@@ -12501,10 +12506,10 @@ index 9281d5f..0fc2a33 100644
      if (m_hasPreferredDisplaySource && ctx.frame.fbp == m_preferredDisplayDestFbp)
 diff --git a/ps2xRuntime/src/lib/gs/gs_gl_backend.cpp b/ps2xRuntime/src/lib/gs/gs_gl_backend.cpp
 new file mode 100644
-index 0000000..330277e
+index 0000000..d613702
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_gl_backend.cpp
-@@ -0,0 +1,6007 @@
+@@ -0,0 +1,6185 @@
 +// RAIDOU: OpenGL 3.3 GS backend. See include/runtime/gs/gs_gl_backend.h and NOTES.md ("GPU renderer").
 +//
 +// Model: GS local memory (the 4 MB `vram`) stays authoritative for everything the CPU side touches. Draws this
@@ -12535,6 +12540,7 @@ index 0000000..330277e
 +#include <mutex>
 +#include <string>
 +#include <thread>
++#include <tuple> // RAIDOU: render scale staging textures
 +#include <unordered_map>
 +#include <vector>
 +
@@ -12636,6 +12642,7 @@ index 0000000..330277e
 +        void(RGL_APIENTRY *Uniform2f)(GLint, GLfloat, GLfloat);
 +        void(RGL_APIENTRY *Uniform3f)(GLint, GLfloat, GLfloat, GLfloat);
 +        void(RGL_APIENTRY *Uniform4i)(GLint, GLint, GLint, GLint, GLint);
++        void(RGL_APIENTRY *Uniform2i)(GLint, GLint, GLint); // RAIDOU: render scale
 +        void(RGL_APIENTRY *Finish)();
 +        GLenum(RGL_APIENTRY *GetError)();
 +        const GLubyte *(RGL_APIENTRY *GetString)(GLenum);
@@ -12703,6 +12710,7 @@ index 0000000..330277e
 +        load(api.Uniform2f, "glUniform2f");
 +        load(api.Uniform3f, "glUniform3f");
 +        load(api.Uniform4i, "glUniform4i");
++        load(api.Uniform2i, "glUniform2i");
 +        load(api.Finish, "glFinish");
 +        load(api.GetError, "glGetError");
 +        load(api.GetString, "glGetString");
@@ -12824,6 +12832,7 @@ index 0000000..330277e
 +uniform ivec4 uFlags;           // fge, fba, factor source (0 As, 1 FIX), fix
 +uniform vec3 uFogColor;
 +uniform ivec4 uAlphaTest;       // ate, atst, aref, invert
++uniform ivec2 uScale;           // RAIDOU: render scale, 1 = texture coordinates at the GS pixel centre (sprites)
 +int wrapCoord(int c, int size, int mode, int mn, int mx)
 +{
 +    if (mode == 0) return c & (size - 1);
@@ -12842,25 +12851,25 @@ index 0000000..330277e
 +    }
 +    return ivec4(round(texelFetch(uTex, ivec2(u, v), 0) * 255.0));
 +}
-+ivec4 sampleTexture()
++ivec4 sampleTexture(vec3 stq)
 +{
 +    float tu, tv;
 +    if (uTexInfo.w == 1)
 +    {
-+        tu = float(int(vStq.x)) / 16.0;
-+        tv = float(int(vStq.y)) / 16.0;
++        tu = float(int(stq.x)) / 16.0;
++        tv = float(int(stq.y)) / 16.0;
 +    }
 +    else if (uTexInfo.w == 2)
 +    {
-+        tu = floor(vStq.x + 0.5) / 16.0;
-+        tv = floor(vStq.y + 0.5) / 16.0;
++        tu = floor(stq.x + 0.5) / 16.0;
++        tv = floor(stq.y + 0.5) / 16.0;
 +    }
 +    else
 +    {
-+        float q = abs(vStq.z) > 1.0e-8 ? vStq.z : 1.0;
++        float q = abs(stq.z) > 1.0e-8 ? stq.z : 1.0;
 +        float invQ = 1.0 / q;
-+        tu = vStq.x * invQ * float(uTexInfo.x);
-+        tv = vStq.y * invQ * float(uTexInfo.y);
++        tu = stq.x * invQ * float(uTexInfo.x);
++        tv = stq.y * invQ * float(uTexInfo.y);
 +    }
 +    if (uTexInfo.z == 0)
 +        return texel(int(tu), int(tv));
@@ -12891,9 +12900,19 @@ index 0000000..330277e
 +{
 +    ivec4 vc = clamp(ivec4(vColor), 0, 255);
 +    ivec4 c = vc;
++    // RAIDOU: render scale: a sprite's texture coordinates are affine in screen space (its two triangles share one
++    // plane), so the derivatives give their value at the centre of the GS pixel this fragment lies in: 2D art samples
++    // exactly the texels it samples at 1x (no bilinear seams between tiles, no softened text); 3D uses the fragment.
++    vec3 stq = vStq;
++    if (uScale.y != 0 && uScale.x > 1)
++    {
++        vec2 centre = (floor(gl_FragCoord.xy / float(uScale.x)) + 0.5) * float(uScale.x);
++        vec2 d = centre - gl_FragCoord.xy;
++        stq += dFdx(vStq) * d.x + dFdy(vStq) * d.y;
++    }
 +    if (uTexMode != 0)
 +    {
-+        ivec4 t = sampleTexture();
++        ivec4 t = sampleTexture(stq);
 +        bool tcc = uWrap2.w != 0;
 +        c = ivec4(t.rgb, tcc ? t.a : vc.a);
 +        if (uWrap2.z == 0)
@@ -12952,16 +12971,20 @@ index 0000000..330277e
 +uniform ivec4 uOpaque;          // circuit 1 / 2 frame is CT24 (alpha reads as 255)
 +uniform ivec4 uPmode;           // MMOD, AMOD, SLBG, ALP
 +uniform ivec4 uBg;              // BGCOLOR r, g, b
++uniform int uScale;             // RAIDOU: render scale: output and targets are uScale x the GS pixels
++ivec2 sub;                      // RAIDOU: this output pixel's position inside its GS pixel (0, 0 at scale 1)
 +ivec4 fetchCircuit(sampler2D s, ivec4 c, int x, int y, bool opaque)
 +{
-+    ivec4 v = ivec4(round(texelFetch(s, ivec2(c.x + x, c.y + y), 0) * 255.0));
++    ivec4 v = ivec4(round(texelFetch(s, ivec2(c.x + x, c.y + y) * uScale + sub, 0) * 255.0));
 +    if (opaque)
 +        v.a = 255;
 +    return v;
 +}
 +void main()
 +{
-+    ivec2 p = ivec2(gl_FragCoord.xy);
++    ivec2 q = ivec2(gl_FragCoord.xy);
++    ivec2 p = q / uScale; // the GS pixel: the CRTC rules below work on these
++    sub = q - p * uScale;
 +    if (uMode.x == 0)
 +    {
 +        oColor = vec4(0.0, 0.0, 0.0, 1.0);
@@ -13227,8 +13250,14 @@ index 0000000..330277e
 +    // need (GsPresentPair): 8 slots then. g_ringSlotCount is set before the ring exists and never changes afterwards.
 +    constexpr int kRingSlotsMax = 8;
 +    int g_ringSlotCount = kRingSlots;
-+    constexpr int kRingWidth = 640; // the CPU CRTC's host frame size: decodeDisplaySize clamps pictures to it
-+    constexpr int kRingHeight = 512;
++    constexpr int kCpuFrameWidth = 640; // the CPU CRTC's host frame size: decodeDisplaySize clamps pictures to it
++    constexpr int kCpuFrameHeight = 512;
++    // RAIDOU: render scale (PS2X_RES_SCALE=N, GPU presenter only): every GL render target, depth target, target copy
++    // and presentation texture is N x N times the GS size; GS coordinates, page ranges and local memory stay as they
++    // are. Set by gsGlPresenterConfigure (main thread) before the GS worker or the replayer exist; never changes.
++    int g_resScale = 1;
++    int g_ringWidth = kCpuFrameWidth;   // presentation texture size: kCpuFrame* x g_resScale
++    int g_ringHeight = kCpuFrameHeight;
 +    enum RingFallback : int
 +    {
 +        kFbNoTarget = 0, // no GL target for the displayed frame buffer (CPU-drawn, never drawn, movie uploads...)
@@ -13403,8 +13432,8 @@ index 0000000..330277e
 +            std::lock_guard<std::mutex> lock(g_ring.mutex);
 +            RingSlot &s = g_ring.slots[slot];
 +            entry.picture.texture = s.tex;
-+            entry.picture.texWidth = kRingWidth;
-+            entry.picture.texHeight = kRingHeight;
++            entry.picture.texWidth = g_ringWidth;
++            entry.picture.texHeight = g_ringHeight;
 +            entry.seq = ++g_ring.seq;
 +            s.entry = entry;
 +            s.contentId = contentId;
@@ -13441,8 +13470,8 @@ index 0000000..330277e
 +            outWidth = 640u;
 +            outHeight = 448u;
 +        }
-+        outWidth = std::min<uint32_t>(outWidth, static_cast<uint32_t>(kRingWidth));
-+        outHeight = std::min<uint32_t>(outHeight, static_cast<uint32_t>(kRingHeight));
++        outWidth = std::min<uint32_t>(outWidth, static_cast<uint32_t>(g_ringWidth));
++        outHeight = std::min<uint32_t>(outHeight, static_cast<uint32_t>(g_ringHeight));
 +    }
 +    GSFrameReg crtcFrame(uint64_t dispfb64)
 +    {
@@ -13499,6 +13528,7 @@ index 0000000..330277e
 +        bool checkDump = false;          // PS2X_INTERP_CHECK_DUMP=1: also write a differing check's two pictures (PPM)
 +        bool blendColor = false;         // PS2X_INTERP_COLOR=1: blend RGBA and fog too (default: the newer frame's)
 +        uint64_t memCap = 192ull << 20;  // PS2X_INTERP_MEM_MB: GL memory + records the recorder may keep alive
++        bool memCapSet = false;          // RAIDOU: PS2X_INTERP_MEM_MB given (else interpMemCap scales it with the render scale)
 +        double snapShare = 0.8;          // PS2X_INTERP_SNAP_SHARE: a texture group pairing less of its vertices: unblended
 +        double snapPx = 24.0;            // PS2X_INTERP_SNAP_PX: mean motion above this plus a reversal (or 3x it): a snap
 +        // RAIDOU-DEBUG: PS2X_INTERP_LOG=1: the pairing's groups for cut pairs ("[interp-pair]"; every pair inside a dump
@@ -13523,6 +13553,7 @@ index 0000000..330277e
 +            v.checkDump = is1("PS2X_INTERP_CHECK_DUMP");
 +            v.blendColor = is1("PS2X_INTERP_COLOR");
 +            v.memCap = static_cast<uint64_t>(std::clamp(env("PS2X_INTERP_MEM_MB", 192.0), 16.0, 4096.0) * 1048576.0);
++            v.memCapSet = std::getenv("PS2X_INTERP_MEM_MB") != nullptr;
 +            v.snapShare = std::clamp(env("PS2X_INTERP_SNAP_SHARE", 0.8), 0.0, 1.0);
 +            v.snapPx = std::max(1.0, env("PS2X_INTERP_SNAP_PX", 24.0));
 +            v.log = is1("PS2X_INTERP_LOG");
@@ -13548,6 +13579,14 @@ index 0000000..330277e
 +            return v;
 +        }();
 +        return s;
++    }
++    // RAIDOU: the recorder's memory cap: target copies grow with the render scale squared, so the default does too
++    // (interpSettings is read before gsGlPresenterConfigure sets g_resScale: a static initialiser asks for it).
++    uint64_t interpMemCap()
++    {
++        const InterpSettings &s = interpSettings();
++        const uint64_t area = static_cast<uint64_t>(g_resScale) * static_cast<uint64_t>(g_resScale);
++        return s.memCapSet ? s.memCap : std::min<uint64_t>(s.memCap * area, 4096ull << 20);
 +    }
 +
 +    enum InterpWhy : int // why a picture cannot be replayed (kWhyOk = it can)
@@ -13786,7 +13825,8 @@ index 0000000..330277e
 +            uint32_t base = 0u; // pages (FBP / ZBP)
 +            uint32_t bw = 1u;
 +            uint32_t psm = 0u;
-+            int width = 0, height = 0;
++            int width = 0, height = 0;     // GS pixels
++            int glWidth = 0, glHeight = 0; // RAIDOU: the GL texture's size: width / height x the render scale
 +            GLuint tex = 0u;
 +            bool gpuDirty = false;    // GPU newer than local memory
 +            uint32_t syncedGen = 0u;  // local memory generation the texture contents correspond to
@@ -13905,8 +13945,19 @@ index 0000000..330277e
 +        GLuint m_program = 0u, m_vao = 0u, m_vbo = 0u, m_clutTex = 0u;
 +        struct Uniforms
 +        {
-+            GLint target, texMode, tex, index, clut, texInfo, wrap, wrap2, flags, fogColor, alphaTest;
++            GLint target, texMode, tex, index, clut, texInfo, wrap, wrap2, flags, fogColor, alphaTest, scale;
 +        } m_u{};
++        // RAIDOU: render scale (g_resScale; 1 in compare mode). Above 1, local memory <-> target syncs go through a
++        // GS-sized staging texture and a nearest-filter blit (one sample per GS pixel back, each pixel repeated up).
++        int m_scale = 1;
++        GlInterpApi m_sx{}; // the blit functions (loaded when m_scale > 1)
++        struct Staging
++        {
++            GLuint tex = 0u, fbo = 0u;
++        };
++        std::map<std::tuple<bool, int, int>, Staging> m_staging;
++        Staging &staging(bool depth, int width, int height);
++        void blitScaled(GLuint srcTex, GLuint dstTex, bool depth, int srcW, int srcH, int dstW, int dstH);
 +        std::vector<Target> m_targets;
 +        std::map<std::pair<GLuint, GLuint>, GLuint> m_fbos;
 +        std::unordered_map<uint64_t, TexEntry> m_textures;
@@ -13940,7 +13991,7 @@ index 0000000..330277e
 +        GLuint m_ringFbo[kRingSlotsMax] = {};
 +        struct ComposeUniforms
 +        {
-+            GLint mode, circ1, circ2, opaque, pmode, bg;
++            GLint mode, circ1, circ2, opaque, pmode, bg, scale; // RAIDOU: + render scale
 +        } m_cu{};
 +
 +        // RAIDOU: frame interpolation recorder state (GS worker only).
@@ -14019,10 +14070,19 @@ index 0000000..330277e
 +        m_u.flags = gl.GetUniformLocation(m_program, "uFlags");
 +        m_u.fogColor = gl.GetUniformLocation(m_program, "uFogColor");
 +        m_u.alphaTest = gl.GetUniformLocation(m_program, "uAlphaTest");
++        m_u.scale = gl.GetUniformLocation(m_program, "uScale");
 +        gl.UseProgram(m_program);
 +        gl.Uniform1i(m_u.tex, 0);
 +        gl.Uniform1i(m_u.index, 1);
 +        gl.Uniform1i(m_u.clut, 2);
++        // RAIDOU: render scale: only with the GPU presenter (gsGlPresenterConfigure decided it; never in compare mode).
++        m_scale = m_compare ? 1 : std::max(1, g_resScale);
++        if (m_scale > 1)
++        {
++            if (!loadGlInterpApi(m_sx, false))
++                return false; // gsGlPresenterConfigure checked these exist: a context without them cannot match the window
++            std::fprintf(stderr, "[gs-gl] render scale %dx: targets are %d x their GS size\n", m_scale, m_scale);
++        }
 +
 +        gl.GenVertexArrays(1, &m_vao);
 +        gl.BindVertexArray(m_vao);
@@ -14146,12 +14206,14 @@ index 0000000..330277e
 +        t.psm = psm;
 +        t.width = width;
 +        t.height = height;
++        t.glWidth = width * m_scale; // RAIDOU: render scale
++        t.glHeight = height * m_scale;
 +        gl.GenTextures(1, &t.tex);
 +        gl.BindTexture(GL_TEXTURE_2D, t.tex);
 +        if (depth)
-+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, width, height, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
++            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, t.glWidth, t.glHeight, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
 +        else
-+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, t.glWidth, t.glHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 +        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 +        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 +        t.syncedGen = 0u; // forces the first upload
@@ -14171,7 +14233,9 @@ index 0000000..330277e
 +            ++t.recUploads;
 +        std::vector<uint32_t> pixels(static_cast<size_t>(t.width) * t.height);
 +        m_cpu.GpuReadRect(t.psm, t.base * 32u, t.bw, 0, 0, t.width, t.height, pixels.data());
-+        gl.BindTexture(GL_TEXTURE_2D, t.tex);
++        // RAIDOU: render scale: into a GS-sized staging texture, then each pixel repeated up into the target.
++        const GLuint into = m_scale > 1 ? staging(t.depth, t.width, t.height).tex : t.tex;
++        gl.BindTexture(GL_TEXTURE_2D, into);
 +        if (t.depth)
 +        {
 +            const double scale = (t.psm == GS_PSM_Z24) ? 1.0 / 16777216.0 : 1.0 / 4294967296.0;
@@ -14184,6 +14248,8 @@ index 0000000..330277e
 +        {
 +            gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t.width, t.height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
 +        }
++        if (m_scale > 1)
++            blitScaled(into, t.tex, t.depth, t.width, t.height, t.glWidth, t.glHeight);
 +        t.syncedGen = std::max(maxGen(t.pages()), 1u); // 0 means 'never uploaded'
 +        t.gpuDirty = false;
 +    }
@@ -14198,7 +14264,16 @@ index 0000000..330277e
 +            ++m_recReadbacks;
 +        // RAIDOU: frame interpolation: how long the GS worker spends in read-backs (the [interp] line)
 +        const auto interpT0 = m_interp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-+        const GLuint fbo = t.depth ? framebufferFor(nullptr, &t) : framebufferFor(&t, nullptr);
++        GLuint fbo = 0u;
++        if (m_scale > 1)
++        {
++            // RAIDOU: render scale: one sample per GS pixel (the one nearest its centre) into a GS-sized copy first.
++            Staging &s = staging(t.depth, t.width, t.height);
++            blitScaled(t.tex, s.tex, t.depth, t.glWidth, t.glHeight, t.width, t.height);
++            fbo = s.fbo;
++        }
++        else
++            fbo = t.depth ? framebufferFor(nullptr, &t) : framebufferFor(&t, nullptr);
 +        gl.BindFramebuffer(GL_FRAMEBUFFER, fbo);
 +        std::vector<uint32_t> pixels(static_cast<size_t>(t.width) * t.height);
 +        if (t.depth)
@@ -14258,6 +14333,64 @@ index 0000000..330277e
 +            std::fprintf(stderr, "[gs-gl] framebuffer incomplete: 0x%X\n", status);
 +        m_fbos[key] = fbo;
 +        return fbo;
++    }
++
++    // RAIDOU: render scale: a GS-sized colour / depth texture with a framebuffer of its own (target syncs).
++    GSGLBackend::Staging &GSGLBackend::staging(bool depth, int width, int height)
++    {
++        Staging &s = m_staging[std::make_tuple(depth, width, height)];
++        if (s.tex != 0u)
++            return s;
++        gl.GenTextures(1, &s.tex);
++        gl.BindTexture(GL_TEXTURE_2D, s.tex);
++        if (depth)
++            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, width, height, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
++        else
++            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        gl.GenFramebuffers(1, &s.fbo);
++        gl.BindFramebuffer(GL_FRAMEBUFFER, s.fbo);
++        gl.FramebufferTexture2D(GL_FRAMEBUFFER, depth ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.tex, 0);
++        if (depth)
++        {
++            m_sx.DrawBuffer(GL_NONE); // a depth-only framebuffer (complete under the GL 3.3 rules)
++            m_sx.ReadBuffer(GL_NONE);
++        }
++        const GLenum status = gl.CheckFramebufferStatus(GL_FRAMEBUFFER);
++        if (status != GL_FRAMEBUFFER_COMPLETE)
++            std::fprintf(stderr, "[gs-gl] staging framebuffer %dx%d%s incomplete: 0x%X\n", width, height, depth ? " depth" : "", status);
++        gl.BindFramebuffer(GL_FRAMEBUFFER, 0u);
++        return s;
++    }
++
++    // RAIDOU: render scale: srcTex (srcW x srcH) stretched onto all of dstTex (dstW x dstH), nearest filter: up, each
++    // pixel repeated; down, the sample nearest each destination pixel's centre. GPU only, nothing waits.
++    void GSGLBackend::blitScaled(GLuint srcTex, GLuint dstTex, bool depth, int srcW, int srcH, int dstW, int dstH)
++    {
++        static GLuint s_read[2] = {}, s_draw[2] = {}; // [depth]
++        GLuint &readFbo = s_read[depth ? 1 : 0], &drawFbo = s_draw[depth ? 1 : 0];
++        for (GLuint *fbo : {&readFbo, &drawFbo})
++            if (*fbo == 0u)
++            {
++                gl.GenFramebuffers(1, fbo);
++                if (depth)
++                {
++                    gl.BindFramebuffer(GL_FRAMEBUFFER, *fbo);
++                    m_sx.DrawBuffer(GL_NONE);
++                    m_sx.ReadBuffer(GL_NONE);
++                }
++            }
++        const GLenum attach = depth ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0;
++        gl.BindFramebuffer(GL_READ_FRAMEBUFFER, readFbo);
++        gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER, attach, GL_TEXTURE_2D, srcTex, 0);
++        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFbo);
++        gl.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, attach, GL_TEXTURE_2D, dstTex, 0);
++        gl.Disable(GL_SCISSOR_TEST); // a blit is scissored; flushBatch sets the scissor again
++        m_sx.BlitFramebuffer(0, 0, srcW, srcH, 0, 0, dstW, dstH, depth ? GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT, GL_NEAREST);
++        gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER, attach, GL_TEXTURE_2D, 0u, 0);
++        gl.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, attach, GL_TEXTURE_2D, 0u, 0);
++        gl.BindFramebuffer(GL_FRAMEBUFFER, 0u);
 +    }
 +
 +    // Why a primitive cannot be drawn on the GPU (nullptr = it can); fills the blend setup.
@@ -14575,9 +14708,13 @@ index 0000000..330277e
 +        if (rec) // RAIDOU: after bindTexture: the texture name / CLUT this draw samples, read-backs it caused
 +            interpRecordBatch(*rec, depth);
 +        gl.BindFramebuffer(GL_FRAMEBUFFER, framebufferFor(color, depth));
-+        gl.Viewport(0, 0, color->width, color->height);
++        // RAIDOU: render scale: the viewport and scissor in GL pixels; vertices stay in GS pixels (uTarget).
++        const int S = m_scale;
++        gl.Viewport(0, 0, color->glWidth, color->glHeight);
 +        gl.Enable(GL_SCISSOR_TEST);
-+        gl.Scissor(ctx.scissor.x0, ctx.scissor.y0, std::max(0, ctx.scissor.x1 - ctx.scissor.x0 + 1), std::max(0, ctx.scissor.y1 - ctx.scissor.y0 + 1));
++        gl.Scissor(ctx.scissor.x0 * S, ctx.scissor.y0 * S, std::max(0, ctx.scissor.x1 - ctx.scissor.x0 + 1) * S,
++                   std::max(0, ctx.scissor.y1 - ctx.scissor.y0 + 1) * S);
++        gl.Uniform2i(m_u.scale, S, m_batchSprite ? 1 : 0);
 +        if (depth)
 +        {
 +            gl.Enable(GL_DEPTH_TEST);
@@ -14749,7 +14886,9 @@ index 0000000..330277e
 +        m_cu.opaque = gl.GetUniformLocation(m_composeProgram, "uOpaque");
 +        m_cu.pmode = gl.GetUniformLocation(m_composeProgram, "uPmode");
 +        m_cu.bg = gl.GetUniformLocation(m_composeProgram, "uBg");
++        m_cu.scale = gl.GetUniformLocation(m_composeProgram, "uScale");
 +        gl.UseProgram(m_composeProgram);
++        gl.Uniform1i(m_cu.scale, m_scale); // RAIDOU: render scale
 +        gl.Uniform1i(gl.GetUniformLocation(m_composeProgram, "uSrc1"), 3); // units 3 / 4: the GS program uses 0-2
 +        gl.Uniform1i(gl.GetUniformLocation(m_composeProgram, "uSrc2"), 4);
 +        gl.GenVertexArrays(1, &m_composeVao); // no attributes: the triangle comes from gl_VertexID
@@ -14757,14 +14896,14 @@ index 0000000..330277e
 +        // The window draws these with raylib as it drew its own frame texture: same size, filter and wrap mode
 +        // (raylib's default GL_REPEAT), so both presenters put the same pixels on screen.
 +        const GLint filter = g_presenterNearest ? GL_NEAREST : GL_LINEAR;
-+        const std::vector<uint8_t> zeros(static_cast<size_t>(kRingWidth) * kRingHeight * 4u, 0u);
++        const std::vector<uint8_t> zeros(static_cast<size_t>(g_ringWidth) * g_ringHeight * 4u, 0u);
 +        bool ok = true;
 +        gl.ActiveTexture(GL_TEXTURE0 + 3);
 +        for (int i = 0; i < g_ringSlotCount; ++i) // RAIDOU: 8 with frame interpolation, else 6
 +        {
 +            gl.GenTextures(1, &m_ringTex[i]);
 +            gl.BindTexture(GL_TEXTURE_2D, m_ringTex[i]);
-+            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kRingWidth, kRingHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, zeros.data());
++            gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g_ringWidth, g_ringHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, zeros.data());
 +            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
 +            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
 +            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
@@ -14785,8 +14924,8 @@ index 0000000..330277e
 +        gl.ActiveTexture(GL_TEXTURE0);
 +        gl.BindFramebuffer(GL_FRAMEBUFFER, 0u);
 +        if (ok)
-+            std::fprintf(stderr, "[present] GPU presenter: %d x %dx%d presentation textures, %s filter\n", g_ringSlotCount, kRingWidth,
-+                         kRingHeight, g_presenterNearest ? "nearest" : "bilinear");
++            std::fprintf(stderr, "[present] GPU presenter: %d x %dx%d presentation textures, %s filter\n", g_ringSlotCount, g_ringWidth,
++                         g_ringHeight, g_presenterNearest ? "nearest" : "bilinear");
 +        // RAIDOU: frame interpolation (PS2X_INTERP=1): the recorder, from the next draw on (this GS worker context).
 +        if (ok && g_interpConfigured.load(std::memory_order_acquire))
 +        {
@@ -14795,7 +14934,7 @@ index 0000000..330277e
 +                m_interp = true;
 +                g_interpRecorder.store(true, std::memory_order_release);
 +                std::fprintf(stderr, "[interp] recorder on (GS worker): takes of displayed frame buffers, memory cap %.0f MB\n",
-+                             static_cast<double>(interpSettings().memCap) / 1048576.0);
++                             static_cast<double>(interpMemCap()) / 1048576.0);
 +            }
 +            else
 +                std::fprintf(stderr, "[interp] recorder unavailable (GL functions missing): no in-between pictures\n");
@@ -14912,7 +15051,7 @@ index 0000000..330277e
 +    void GSGLBackend::drawCompose(int slot, const ComposeParams &p)
 +    {
 +        gl.BindFramebuffer(GL_FRAMEBUFFER, m_ringFbo[slot]);
-+        gl.Viewport(0, 0, kRingWidth, kRingHeight);
++        gl.Viewport(0, 0, g_ringWidth, g_ringHeight);
 +        gl.Disable(GL_SCISSOR_TEST);
 +        gl.Disable(GL_DEPTH_TEST);
 +        gl.Disable(GL_BLEND);
@@ -14939,7 +15078,7 @@ index 0000000..330277e
 +
 +    void GSGLBackend::uploadToRing(int slot, const std::vector<uint8_t> &pixels)
 +    {
-+        const size_t bytes = static_cast<size_t>(kRingWidth) * kRingHeight * 4u;
++        const size_t bytes = static_cast<size_t>(kCpuFrameWidth) * kCpuFrameHeight * 4u;
 +        std::vector<uint8_t> padded;
 +        const uint8_t *data = pixels.data();
 +        if (pixels.size() < bytes) // the CPU CRTC always returns a full 640x512 frame; be safe anyway
@@ -14948,11 +15087,15 @@ index 0000000..330277e
 +            std::memcpy(padded.data(), pixels.data(), pixels.size());
 +            data = padded.data();
 +        }
++        // RAIDOU: render scale: the CPU CRTC's GS-sized frame into a staging texture, each pixel repeated up.
++        const GLuint into = m_scale > 1 ? staging(false, kCpuFrameWidth, kCpuFrameHeight).tex : m_ringTex[slot];
 +        gl.ActiveTexture(GL_TEXTURE0 + 3);
-+        gl.BindTexture(GL_TEXTURE_2D, m_ringTex[slot]);
-+        gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kRingWidth, kRingHeight, GL_RGBA, GL_UNSIGNED_BYTE, data);
++        gl.BindTexture(GL_TEXTURE_2D, into);
++        gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kCpuFrameWidth, kCpuFrameHeight, GL_RGBA, GL_UNSIGNED_BYTE, data);
 +        gl.BindTexture(GL_TEXTURE_2D, 0u);
 +        gl.ActiveTexture(GL_TEXTURE0);
++        if (m_scale > 1)
++            blitScaled(into, m_ringTex[slot], false, kCpuFrameWidth, kCpuFrameHeight, g_ringWidth, g_ringHeight);
 +    }
 +
 +    // RAIDOU: the latched frame into the presentation ring: composed on the GPU from the targets when possible, else
@@ -15040,22 +15183,21 @@ index 0000000..330277e
 +            params = {}; // the CPU CRTC found nothing to show: black
 +            drawCompose(slot, params);
 +        }
++        uint32_t gsWidth = 640u, gsHeight = 448u; // what the window draws without a frame (UploadFrame's black picture)
 +        if (meta.width != 0u && meta.height != 0u)
 +        {
-+            entry.picture.width = meta.width;
-+            entry.picture.height = meta.height;
++            gsWidth = meta.width;
++            gsHeight = meta.height;
 +        }
-+        else
-+        {
-+            entry.picture.width = 640u; // what the window draws without a frame (UploadFrame's black picture)
-+            entry.picture.height = 448u;
-+        }
++        // RAIDOU: render scale: the picture's size in texture pixels; its aspect comes from the GS size.
++        entry.picture.width = gsWidth * static_cast<uint32_t>(m_scale);
++        entry.picture.height = gsHeight * static_cast<uint32_t>(m_scale);
 +        // RAIDOU: 16:9 mode: a frame drawn for 16:9 is shown at that aspect, cropped to [u0, u1] of its width with
 +        // PS2X_WIDESCREEN_FIT (t_latchWide stays the 4:3 whole-picture default when the mode is off).
 +        const GsPresentWide &wide = t_latchWide;
 +        entry.picture.u0 = wide.u0;
 +        entry.picture.u1 = wide.u1;
-+        entry.picture.aspect = gsPresentDisplayAspect(entry.picture.width, entry.picture.height, wide.wide) * (wide.u1 - wide.u0);
++        entry.picture.aspect = gsPresentDisplayAspect(gsWidth, gsHeight, wide.wide) * (wide.u1 - wide.u0);
 +        entry.displayFbp = meta.displayFbp;
 +        entry.gpuComposed = kind == kRingGpu;
 +        if (interpHave) // RAIDOU: before the window can see the entry: it carries the next sequence number
@@ -15208,7 +15350,7 @@ index 0000000..330277e
 +        RecFrame *f = slot->open;
 +        if (!f)
 +        {
-+            if (interpBytes() > interpSettings().memCap)
++            if (interpBytes() > interpMemCap())
 +                return nullptr; // memory cap: this picture is shown as a real frame only
 +            f = interpNewFrame();
 +            f->id = ++m_takeSerial;
@@ -15361,7 +15503,7 @@ index 0000000..330277e
 +    {
 +        InterpSnap s{};
 +        for (size_t i = 0; i < m_freeSnaps.size(); ++i)
-+            if (m_freeSnaps[i].width == t.width && m_freeSnaps[i].height == t.height && m_freeSnaps[i].depth == t.depth)
++            if (m_freeSnaps[i].width == t.glWidth && m_freeSnaps[i].height == t.glHeight && m_freeSnaps[i].depth == t.depth)
 +            {
 +                s = m_freeSnaps[i];
 +                m_freeSnaps[i] = m_freeSnaps.back();
@@ -15370,15 +15512,15 @@ index 0000000..330277e
 +            }
 +        if (s.tex == 0u)
 +        {
-+            s.width = t.width;
-+            s.height = t.height;
++            s.width = t.glWidth;
++            s.height = t.glHeight;
 +            s.depth = t.depth;
 +            gl.GenTextures(1, &s.tex);
 +            gl.BindTexture(GL_TEXTURE_2D, s.tex);
 +            if (t.depth)
-+                gl.TexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, t.width, t.height, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
++                gl.TexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, t.glWidth, t.glHeight, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
 +            else
-+                gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, t.width, t.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++                gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, t.glWidth, t.glHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 +            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 +            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 +            gl.BindTexture(GL_TEXTURE_2D, 0u);
@@ -15390,7 +15532,7 @@ index 0000000..330277e
 +                m_ix.DrawBuffer(GL_NONE); // a depth-only framebuffer (complete under the GL 3.3 rules)
 +                m_ix.ReadBuffer(GL_NONE);
 +            }
-+            m_snapBytes += static_cast<uint64_t>(t.width) * static_cast<uint64_t>(t.height) * 4u;
++            m_snapBytes += static_cast<uint64_t>(t.glWidth) * static_cast<uint64_t>(t.glHeight) * 4u;
 +        }
 +        // Read through framebuffers of its own with only that target attached (and NONE read / draw buffers for depth).
 +        static GLuint s_readColor = 0u, s_readDepth = 0u;
@@ -15409,7 +15551,7 @@ index 0000000..330277e
 +        gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER, t.depth ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
 +        gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, s.fbo);
 +        gl.Disable(GL_SCISSOR_TEST); // a blit is scissored; flushBatch sets the scissor again
-+        m_ix.BlitFramebuffer(0, 0, t.width, t.height, 0, 0, t.width, t.height, t.depth ? GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT,
++        m_ix.BlitFramebuffer(0, 0, t.glWidth, t.glHeight, 0, 0, t.glWidth, t.glHeight, t.depth ? GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT,
 +                             GL_NEAREST);
 +        gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER, t.depth ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0u, 0);
 +        gl.BindFramebuffer(GL_FRAMEBUFFER, 0u);
@@ -15491,7 +15633,7 @@ index 0000000..330277e
 +        {
 +            m_orphanBytes -= std::min<uint64_t>(m_orphanBytes, p.bytes);
 +            // Kept for the next re-decodes (their storage is re-specified anyway), within a quarter of the cap.
-+            if (m_freeTex.size() < 256u && m_freeTexBytes + p.bytes <= interpSettings().memCap / 4u)
++            if (m_freeTex.size() < 256u && m_freeTexBytes + p.bytes <= interpMemCap() / 4u)
 +            {
 +                m_freeTex.emplace_back(name, p.bytes);
 +                m_freeTexBytes += p.bytes;
@@ -15914,6 +16056,7 @@ index 0000000..330277e
 +            bool u4Known[5] = {};
 +            GLint texMode = -1;
 +            float fog[3] = {-1.0f, -1.0f, -1.0f};
++            int spriteSnap = -1; // RAIDOU: render scale: uScale.y
 +        };
 +        struct PendingCheck // RAIDOU: PS2X_INTERP_CHECK=1: read-backs into pixel buffers, compared once their fence signalled
 +        {
@@ -15981,11 +16124,11 @@ index 0000000..330277e
 +        GLuint m_program = 0u, m_vao = 0u, m_vbo = 0u, m_clutTex = 0u, m_composeProgram = 0u, m_composeVao = 0u;
 +        struct
 +        {
-+            GLint target, texMode, texInfo, wrap, wrap2, flags, fogColor, alphaTest;
++            GLint target, texMode, texInfo, wrap, wrap2, flags, fogColor, alphaTest, scale; // RAIDOU: + render scale
 +        } m_u{};
 +        struct
 +        {
-+            GLint mode, circ1, circ2, opaque, pmode, bg;
++            GLint mode, circ1, circ2, opaque, pmode, bg, scale; // RAIDOU: + render scale
 +        } m_cu{};
 +        GLuint m_scratchColor = 0u, m_fboColor = 0u;
 +        int m_scratchW = 0, m_scratchH = 0;
@@ -16154,6 +16297,7 @@ index 0000000..330277e
 +        m_u.flags = m_gl.GetUniformLocation(m_program, "uFlags");
 +        m_u.fogColor = m_gl.GetUniformLocation(m_program, "uFogColor");
 +        m_u.alphaTest = m_gl.GetUniformLocation(m_program, "uAlphaTest");
++        m_u.scale = m_gl.GetUniformLocation(m_program, "uScale");
 +        m_gl.UseProgram(m_program);
 +        m_gl.Uniform1i(m_gl.GetUniformLocation(m_program, "uTex"), 0);
 +        m_gl.Uniform1i(m_gl.GetUniformLocation(m_program, "uIndex"), 1);
@@ -16164,7 +16308,9 @@ index 0000000..330277e
 +        m_cu.opaque = m_gl.GetUniformLocation(m_composeProgram, "uOpaque");
 +        m_cu.pmode = m_gl.GetUniformLocation(m_composeProgram, "uPmode");
 +        m_cu.bg = m_gl.GetUniformLocation(m_composeProgram, "uBg");
++        m_cu.scale = m_gl.GetUniformLocation(m_composeProgram, "uScale");
 +        m_gl.UseProgram(m_composeProgram);
++        m_gl.Uniform1i(m_cu.scale, g_resScale); // RAIDOU: render scale
 +        m_gl.Uniform1i(m_gl.GetUniformLocation(m_composeProgram, "uSrc1"), 3);
 +        m_gl.Uniform1i(m_gl.GetUniformLocation(m_composeProgram, "uSrc2"), 4);
 +
@@ -16195,7 +16341,7 @@ index 0000000..330277e
 +        {
 +            m_gl.GenTextures(1, &p.tex);
 +            m_gl.BindTexture(GL_TEXTURE_2D, p.tex);
-+            m_gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, kRingWidth, kRingHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++            m_gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g_ringWidth, g_ringHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 +            m_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
 +            m_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
 +            m_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
@@ -16222,7 +16368,7 @@ index 0000000..330277e
 +            for (const GLuint pbo : m_checkPbo)
 +            {
 +                m_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
-+                m_gl.BufferData(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(kRingWidth) * kRingHeight * 4, nullptr, GL_STREAM_READ);
++                m_gl.BufferData(GL_PIXEL_PACK_BUFFER, static_cast<GLsizeiptr>(g_ringWidth) * g_ringHeight * 4, nullptr, GL_STREAM_READ);
 +            }
 +            m_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0u);
 +        }
@@ -17183,13 +17329,15 @@ index 0000000..330277e
 +    void InterpReplayer::ensureScratch(const RecFrame &b)
 +    {
 +        bool rebuildCombos = false;
-+        if (m_scratchColor == 0u || m_scratchW != b.width || m_scratchH != b.height)
++        const int S = g_resScale; // RAIDOU: render scale: GL sizes (the take's are GS sizes)
++        const int bw = b.width * S, bh = b.height * S;
++        if (m_scratchColor == 0u || m_scratchW != bw || m_scratchH != bh)
 +        {
 +            if (m_scratchColor == 0u)
 +                m_gl.GenTextures(1, &m_scratchColor);
 +            m_gl.ActiveTexture(GL_TEXTURE0);
 +            m_gl.BindTexture(GL_TEXTURE_2D, m_scratchColor);
-+            m_gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, b.width, b.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++            m_gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, bw, bh, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 +            m_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 +            m_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 +            m_gl.BindTexture(GL_TEXTURE_2D, 0u);
@@ -17197,28 +17345,29 @@ index 0000000..330277e
 +                m_gl.GenFramebuffers(1, &m_fboColor);
 +            m_gl.BindFramebuffer(GL_FRAMEBUFFER, m_fboColor);
 +            m_gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_scratchColor, 0);
-+            m_scratchW = b.width;
-+            m_scratchH = b.height;
++            m_scratchW = bw;
++            m_scratchH = bh;
 +            rebuildCombos = true;
 +        }
 +        for (size_t i = 0; i < b.depths.size() && i < 4u; ++i)
 +        {
 +            ScratchDepth &d = m_depth[i];
 +            const RecDepth &rd = b.depths[i];
-+            if (d.tex != 0u && d.width == rd.width && d.height == rd.height && !rebuildCombos)
++            const int dw = rd.width * S, dh = rd.height * S;
++            if (d.tex != 0u && d.width == dw && d.height == dh && !rebuildCombos)
 +                continue;
-+            if (d.tex == 0u || d.width != rd.width || d.height != rd.height)
++            if (d.tex == 0u || d.width != dw || d.height != dh)
 +            {
 +                if (d.tex == 0u)
 +                    m_gl.GenTextures(1, &d.tex);
 +                m_gl.ActiveTexture(GL_TEXTURE0);
 +                m_gl.BindTexture(GL_TEXTURE_2D, d.tex);
-+                m_gl.TexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, rd.width, rd.height, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
++                m_gl.TexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, dw, dh, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
 +                m_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 +                m_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 +                m_gl.BindTexture(GL_TEXTURE_2D, 0u);
-+                d.width = rd.width;
-+                d.height = rd.height;
++                d.width = dw;
++                d.height = dh;
 +            }
 +            if (d.fboDepth == 0u)
 +            {
@@ -17299,8 +17448,9 @@ index 0000000..330277e
 +            m_gl.BindFramebuffer(GL_FRAMEBUFFER, fbo);
 +            m_boundFbo = fbo;
 +        }
-+        const GLint scissor[4] = {ctx.scissor.x0, ctx.scissor.y0, std::max(0, ctx.scissor.x1 - ctx.scissor.x0 + 1),
-+                                  std::max(0, ctx.scissor.y1 - ctx.scissor.y0 + 1)};
++        const int S = g_resScale; // RAIDOU: render scale (as flushBatch)
++        const GLint scissor[4] = {ctx.scissor.x0 * S, ctx.scissor.y0 * S, std::max(0, ctx.scissor.x1 - ctx.scissor.x0 + 1) * S,
++                                  std::max(0, ctx.scissor.y1 - ctx.scissor.y0 + 1) * S};
 +        if (std::memcmp(scissor, m_c.scissor, sizeof(scissor)) != 0)
 +        {
 +            m_gl.Scissor(scissor[0], scissor[1], scissor[2], scissor[3]);
@@ -17332,6 +17482,11 @@ index 0000000..330277e
 +        {
 +            m_gl.Uniform1i(m_u.texMode, texMode);
 +            m_c.texMode = texMode;
++        }
++        if (m_c.spriteSnap != (rb.sprite ? 1 : 0)) // RAIDOU: render scale
++        {
++            m_gl.Uniform2i(m_u.scale, S, rb.sprite ? 1 : 0);
++            m_c.spriteSnap = rb.sprite ? 1 : 0;
 +        }
 +        const uint64_t clamp = ctx.clamp;
 +        setU4(0, m_u.texInfo, state.textureWidth, state.textureHeight, state.linearFilter ? 1 : 0, state.prim.fst ? (rb.sprite ? 2 : 1) : 0);
@@ -17411,7 +17566,7 @@ index 0000000..330277e
 +    void InterpReplayer::compose(const InterpCompose &p, Picture &pic)
 +    {
 +        m_gl.BindFramebuffer(GL_FRAMEBUFFER, pic.fbo);
-+        m_gl.Viewport(0, 0, kRingWidth, kRingHeight);
++        m_gl.Viewport(0, 0, g_ringWidth, g_ringHeight);
 +        m_gl.Disable(GL_SCISSOR_TEST);
 +        m_gl.Disable(GL_DEPTH_TEST);
 +        m_gl.Disable(GL_BLEND);
@@ -17459,7 +17614,7 @@ index 0000000..330277e
 +        m_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, m_fboReadColor);
 +        m_gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, b.snap.tex, 0);
 +        m_gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, m_fboColor);
-+        m_ix.BlitFramebuffer(0, 0, b.width, b.height, 0, 0, b.width, b.height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
++        m_ix.BlitFramebuffer(0, 0, b.snap.width, b.snap.height, 0, 0, b.snap.width, b.snap.height, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 +        m_gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0u, 0);
 +        for (size_t i = 0; i < b.depths.size() && i < 4u; ++i)
 +        {
@@ -17467,7 +17622,7 @@ index 0000000..330277e
 +            m_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, m_fboReadDepth);
 +            m_gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, rd.snap.tex, 0);
 +            m_gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, m_depth[i].fboDepth);
-+            m_ix.BlitFramebuffer(0, 0, rd.width, rd.height, 0, 0, rd.width, rd.height, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
++            m_ix.BlitFramebuffer(0, 0, rd.snap.width, rd.snap.height, 0, 0, rd.snap.width, rd.snap.height, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
 +            m_gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0u, 0);
 +        }
 +        m_gl.BindVertexArray(m_vao);
@@ -17477,7 +17632,7 @@ index 0000000..330277e
 +        m_gl.UseProgram(m_program);
 +        m_gl.Disable(GL_CULL_FACE); // raylib culls back faces; the GS context never does
 +        // RAIDOU: what every batch shares (flushBatch sets these per batch; here they never change within a render).
-+        m_gl.Viewport(0, 0, b.width, b.height);
++        m_gl.Viewport(0, 0, b.width * g_resScale, b.height * g_resScale); // RAIDOU: render scale (GL pixels)
 +        m_gl.Enable(GL_SCISSOR_TEST);
 +        m_gl.Uniform2f(m_u.target, static_cast<float>(b.width), static_cast<float>(b.height));
 +        m_c = IssueCache{};
@@ -17538,9 +17693,9 @@ index 0000000..330277e
 +        m_check.take = eb.frame->id;
 +        m_check.batches = eb.frame->batches.size();
 +        m_check.prims = eb.frame->verts.size() / 3u;
-+        m_check.w = static_cast<int>(std::min<uint32_t>(newer.picture.width, kRingWidth));
-+        m_check.h = static_cast<int>(std::min<uint32_t>(newer.picture.height, kRingHeight));
-+        const size_t bytes = static_cast<size_t>(kRingWidth) * kRingHeight * 4u;
++        m_check.w = static_cast<int>(std::min<uint32_t>(newer.picture.width, g_ringWidth));
++        m_check.h = static_cast<int>(std::min<uint32_t>(newer.picture.height, g_ringHeight));
++        const size_t bytes = static_cast<size_t>(g_ringWidth) * g_ringHeight * 4u;
 +        const bool async = m_checkPbo[0] != 0u;
 +        if (!async)
 +        {
@@ -17552,12 +17707,12 @@ index 0000000..330277e
 +        m_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, m_checkPic.fbo);
 +        if (async)
 +            m_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, m_checkPbo[0]);
-+        m_gl.ReadPixels(0, 0, kRingWidth, kRingHeight, GL_RGBA, GL_UNSIGNED_BYTE, async ? nullptr : m_checkMine.data());
++        m_gl.ReadPixels(0, 0, g_ringWidth, g_ringHeight, GL_RGBA, GL_UNSIGNED_BYTE, async ? nullptr : m_checkMine.data());
 +        m_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, m_fboReadColor);
 +        m_gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, newer.picture.texture, 0);
 +        if (async)
 +            m_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, m_checkPbo[1]);
-+        m_gl.ReadPixels(0, 0, kRingWidth, kRingHeight, GL_RGBA, GL_UNSIGNED_BYTE, async ? nullptr : m_checkReal.data());
++        m_gl.ReadPixels(0, 0, g_ringWidth, g_ringHeight, GL_RGBA, GL_UNSIGNED_BYTE, async ? nullptr : m_checkReal.data());
 +        m_gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0u, 0);
 +        if (async)
 +            m_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0u);
@@ -17594,7 +17749,7 @@ index 0000000..330277e
 +        m_check.active = false;
 +        if (r == GL_WAIT_FAILED)
 +            return;
-+        const size_t bytes = static_cast<size_t>(kRingWidth) * kRingHeight * 4u;
++        const size_t bytes = static_cast<size_t>(g_ringWidth) * g_ringHeight * 4u;
 +        m_checkMine.resize(bytes);
 +        m_checkReal.resize(bytes);
 +        m_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, m_checkPbo[0]);
@@ -17613,7 +17768,7 @@ index 0000000..330277e
 +        for (int y = 0; y < h; ++y)
 +            for (int x = 0; x < w; ++x)
 +            {
-+                const size_t at = (static_cast<size_t>(y) * kRingWidth + static_cast<size_t>(x)) * 4u;
++                const size_t at = (static_cast<size_t>(y) * g_ringWidth + static_cast<size_t>(x)) * 4u;
 +                int d = 0;
 +                for (int ch = 0; ch < 4; ++ch)
 +                    d = std::max(d, std::abs(static_cast<int>(mine[at + ch]) - static_cast<int>(real[at + ch])));
@@ -17644,7 +17799,7 @@ index 0000000..330277e
 +                for (int pass = 0; pass < 2; ++pass)
 +                    for (int y = 0; y < h; ++y)
 +                        for (int x = 0; x < w; ++x)
-+                            std::fwrite((pass == 0 ? mine : real) + (static_cast<size_t>(y) * kRingWidth + static_cast<size_t>(x)) * 4u, 1, 3, f);
++                            std::fwrite((pass == 0 ? mine : real) + (static_cast<size_t>(y) * g_ringWidth + static_cast<size_t>(x)) * 4u, 1, 3, f);
 +                std::fclose(f);
 +            }
 +        }
@@ -17680,7 +17835,7 @@ index 0000000..330277e
 +    {
 +        if (m_dumpLeft > 0)
 +            --m_dumpLeft;
-+        const size_t bytes = static_cast<size_t>(kRingWidth) * kRingHeight * 4u;
++        const size_t bytes = static_cast<size_t>(g_ringWidth) * g_ringHeight * 4u;
 +        for (std::vector<uint8_t> &v : m_dumpPix)
 +            v.resize(bytes);
 +        GLint readFbo = 0, packBuffer = 0;
@@ -17690,7 +17845,7 @@ index 0000000..330277e
 +        auto readPic = [&](const Picture &p, std::vector<uint8_t> &out)
 +        {
 +            m_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, p.fbo);
-+            m_gl.ReadPixels(0, 0, kRingWidth, kRingHeight, GL_RGBA, GL_UNSIGNED_BYTE, out.data());
++            m_gl.ReadPixels(0, 0, g_ringWidth, g_ringHeight, GL_RGBA, GL_UNSIGNED_BYTE, out.data());
 +        };
 +        if (mid)
 +            readPic(*mid, m_dumpPix[1]);
@@ -17725,7 +17880,7 @@ index 0000000..330277e
 +            for (int pass = 0; pass < 3; ++pass)
 +                for (int y = 0; y < h; ++y)
 +                {
-+                    const uint8_t *src = m_dumpPix[pass].data() + static_cast<size_t>(y) * kRingWidth * 4u;
++                    const uint8_t *src = m_dumpPix[pass].data() + static_cast<size_t>(y) * g_ringWidth * 4u;
 +                    for (int x = 0; x < w; ++x)
 +                    {
 +                        row[3u * x] = src[4u * x];
@@ -17796,8 +17951,8 @@ index 0000000..330277e
 +            if (m_dumpWindow && pair->cut && m_lastDumpedCutB != eb->frame->id) // RAIDOU-DEBUG: once per cut pair
 +            {
 +                m_lastDumpedCutB = eb->frame->id;
-+                dumpPictures(*ea, *eb, nullptr, t, "cut", static_cast<int>(std::min<uint32_t>(newer.picture.width, kRingWidth)),
-+                             static_cast<int>(std::min<uint32_t>(newer.picture.height, kRingHeight)));
++                dumpPictures(*ea, *eb, nullptr, t, "cut", static_cast<int>(std::min<uint32_t>(newer.picture.width, g_ringWidth)),
++                             static_cast<int>(std::min<uint32_t>(newer.picture.height, g_ringHeight)));
 +            }
 +            return false;
 +        }
@@ -17825,12 +17980,12 @@ index 0000000..330277e
 +        pic->lastUse = m_serial + 1u; // the swap after this refresh's draw
 +        eb->frame->winLastUse = m_serial + 1u;
 +        if (m_dumpWindow) // RAIDOU-DEBUG: PS2X_INTERP_DUMP (stalls: read-backs now)
-+            dumpPictures(*ea, *eb, pic, t, "mid", static_cast<int>(std::min<uint32_t>(newer.picture.width, kRingWidth)),
-+                         static_cast<int>(std::min<uint32_t>(newer.picture.height, kRingHeight)));
++            dumpPictures(*ea, *eb, pic, t, "mid", static_cast<int>(std::min<uint32_t>(newer.picture.width, g_ringWidth)),
++                         static_cast<int>(std::min<uint32_t>(newer.picture.height, g_ringHeight)));
 +        out = newer.picture;
 +        out.texture = pic->tex;
-+        out.texWidth = kRingWidth;
-+        out.texHeight = kRingHeight;
++        out.texWidth = g_ringWidth;
++        out.texHeight = g_ringHeight;
 +        ++m_stBetween;
 +        const double ms = std::chrono::duration<double, std::milli>(r1 - t0).count();
 +        m_stCpuMs += ms;
@@ -17936,8 +18091,8 @@ index 0000000..330277e
 +        for (const PairInfo &p : m_pairs)
 +            pairBytes += p.src.capacity() * sizeof(int32_t) + p.shift.capacity() * sizeof(int16_t) + p.blend.capacity();
 +        const double windowMb =
-+            (static_cast<double>(m_scratchW) * m_scratchH * 4.0 + 4.0 * kRingWidth * kRingHeight * 4.0 +
-+             (m_checkPbo[0] != 0u ? 2.0 * kRingWidth * kRingHeight * 4.0 : 0.0) + static_cast<double>(m_glVerts.capacity() * sizeof(GlVertex)) +
++            (static_cast<double>(m_scratchW) * m_scratchH * 4.0 + 4.0 * g_ringWidth * g_ringHeight * 4.0 +
++             (m_checkPbo[0] != 0u ? 2.0 * g_ringWidth * g_ringHeight * 4.0 : 0.0) + static_cast<double>(m_glVerts.capacity() * sizeof(GlVertex)) +
 +             static_cast<double>(pairBytes)) /
 +            1048576.0;
 +        const double gsMb = static_cast<double>(gs.orphanBytes + gs.freeTexBytes + gs.snapBytes + gs.recordBytes + gs.spareRecordBytes) / 1048576.0;
@@ -18038,6 +18193,34 @@ index 0000000..330277e
 +        return false;
 +    g_presenterNearest = nearestFilter;
 +    g_presenterBoundAhead = boundRenderAhead;
++    // RAIDOU: PS2X_RES_SCALE=N (1..8): render N times the PS2's resolution in each direction. Targets can be 2048 GS
++    // rows high, so N is capped by the GPU's texture size limit; scaling needs framebuffer blits (target syncs).
++    // PS2X_RES_SCALE=auto: the smallest scale whose 448-line picture reaches the monitor's height (1080p 3x, 1440p 4x,
++    // 2160p 5x), at most 6.
++    if (const char *e = std::getenv("PS2X_RES_SCALE"); e && *e)
++    {
++        int scale = std::clamp(std::atoi(e), 1, 8);
++        if (std::strcmp(e, "auto") == 0)
++        {
++            const GLFWvidmode *mode = glfwGetPrimaryMonitor() ? glfwGetVideoMode(glfwGetPrimaryMonitor()) : nullptr;
++            const int monitorHeight = mode ? mode->height : 1080;
++            scale = std::clamp((monitorHeight + 447) / 448, 1, 6);
++        }
++        using GetIntegervFn = void(RGL_APIENTRY *)(GLenum, GLint *);
++        const auto getIntegerv = reinterpret_cast<GetIntegervFn>(glfwGetProcAddress("glGetIntegerv"));
++        GLint maxTex = 0;
++        if (getIntegerv)
++            getIntegerv(0x0D33 /* GL_MAX_TEXTURE_SIZE */, &maxTex);
++        if (maxTex > 0)
++            scale = std::min(scale, std::max(1, static_cast<int>(maxTex) / 2048));
++        if (!glfwGetProcAddress("glBlitFramebuffer") || !glfwGetProcAddress("glDrawBuffer") || !glfwGetProcAddress("glReadBuffer"))
++            scale = 1;
++        g_resScale = scale;
++        g_ringWidth = kCpuFrameWidth * scale;
++        g_ringHeight = kCpuFrameHeight * scale;
++        std::fprintf(stderr, "[present] render scale %dx (PS2X_RES_SCALE=%s, GPU texture limit %d): pictures up to %dx%d\n", scale, e,
++                     static_cast<int>(maxTex), g_ringWidth, g_ringHeight);
++    }
 +    g_presenterStatus.store(static_cast<int>(GsPresenterStatus::Waiting), std::memory_order_release);
 +    return true;
 +}
@@ -18373,7 +18556,7 @@ index 0000000..330277e
 +    std::fprintf(stderr,
 +                 "[interp] frame interpolation on (PS2X_INTERP=1): %d presentation textures, snap below %.0f%% paired or %.0f px against "
 +                 "the motion, memory cap %.0f MB%s%s\n",
-+                 g_ringSlotCount, 100.0 * s.snapShare, s.snapPx, static_cast<double>(s.memCap) / 1048576.0,
++                 g_ringSlotCount, 100.0 * s.snapShare, s.snapPx, static_cast<double>(interpMemCap()) / 1048576.0,
 +                 s.blendColor ? ", colours blended" : "", s.check ? ", check mode (PS2X_INTERP_CHECK=1)" : "");
 +    return true;
 +}
@@ -19439,7 +19622,7 @@ index 37b6a4d..433aadb 100644
                 (ctrl & 0x8u);
          return stat;
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index 45cb9d2..c9bf54c 100644
+index 45cb9d2..2186ea3 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
 @@ -5,6 +5,8 @@
@@ -19782,7 +19965,7 @@ index 45cb9d2..c9bf54c 100644
          UpdateTexture(tex, blank.data);
          UnloadImage(blank);
          outWidth = FB_WIDTH;
-@@ -477,10 +736,677 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -477,10 +736,714 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      s_hasUploadedFrame = true;
  }
  
@@ -19867,6 +20050,20 @@ index 45cb9d2..c9bf54c 100644
 +    int64_t hostSteadyNs()
 +    {
 +        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++    }
++
++    // RAIDOU-DEBUG: PS2X_PRESENT_TRACE=1: when the refresh clock sees a missed refresh, where the window loop's time
++    // went since the previous sample: [waitStart, sample (after gsGlPresenterWaitFrame), picture chosen, before
++    // EndDrawing, after EndDrawing] of the previous iteration, then this iteration's wait.
++    struct HostLoopTrace
++    {
++        int64_t waitStart = 0, sample = 0, picked = 0, drawEnd = 0, swapped = 0;
++    };
++    HostLoopTrace g_loopCur, g_loopPrev;
++    bool hostPresentTraceOn()
++    {
++        static const bool on = [] { const char *e = std::getenv("PS2X_PRESENT_TRACE"); return e && e[0] == '1'; }();
++        return on;
 +    }
 +
 +    // Twice the refresh (60 Hz -> 120): never reached while vsync works, a bound on the GPU load if it does not.
@@ -20079,7 +20276,21 @@ index 45cb9d2..c9bf54c 100644
 +            else
 +            {
 +                if (n >= 2.0)
++                {
 +                    p.ipMissed += static_cast<uint64_t>(n) - 1u; // RAIDOU: refreshes this loop missed (t jumps there)
++                    static int s_traced = 0;
++                    if (hostPresentTraceOn() && s_traced < 200) // RAIDOU-DEBUG
++                    {
++                        ++s_traced;
++                        const HostLoopTrace &a = g_loopPrev, &b = g_loopCur;
++                        auto ms = [](int64_t from, int64_t to) { return from && to ? static_cast<double>(to - from) / 1.0e6 : -1.0; };
++                        std::fprintf(stderr,
++                                     "[present-trace] missed %d: %.2f ms since the last sample: picture %.2f, draw %.2f, swap %.2f, "
++                                     "loop rest %.2f, wait %.2f\n",
++                                     static_cast<int>(n) - 1, ms(a.sample, nowNs), ms(a.sample, a.picked), ms(a.picked, a.drawEnd),
++                                     ms(a.drawEnd, a.swapped), ms(a.swapped, b.waitStart), ms(b.waitStart, nowNs));
++                    }
++                }
 +                p.clockNs += 0.1 * err; // phase
 +                p.clockPeriodNs = std::clamp(p.clockPeriodNs + 0.01 * err / n, 0.8 * nominal, 1.25 * nominal); // period
 +            }
@@ -20160,7 +20371,10 @@ index 45cb9d2..c9bf54c 100644
 +    bool hostPresentInterpFrame(GsPresentPicture &picture, GsPresentEntry &shownBase)
 +    {
 +        HostPresent &p = g_hostPresent;
-+        const double clock = hostPresentRefreshClock(hostSteadyNs());
++        const int64_t sampleNs = hostSteadyNs();
++        if (hostPresentTraceOn()) // RAIDOU-DEBUG
++            g_loopCur.sample = sampleNs;
++        const double clock = hostPresentRefreshClock(sampleNs);
 +        const int64_t tau = static_cast<int64_t>(clock - p.delayMs * 1.0e6);
 +        GsPresentPair pair{};
 +        if (!gsGlPresenterAcquireAt(tau, pair))
@@ -20234,6 +20448,12 @@ index 45cb9d2..c9bf54c 100644
 +        // thread only waits; the GS worker and the EE never do). That refresh's latency sample is taken here.
 +        const int64_t pendingVblankNs = p.pendingVblankNs;
 +        p.pendingVblankNs = 0;
++        if (hostPresentTraceOn()) // RAIDOU-DEBUG
++        {
++            g_loopPrev = g_loopCur;
++            g_loopCur = HostLoopTrace{};
++            g_loopCur.waitStart = hostSteadyNs();
++        }
 +        if (gsGlPresenterWaitFrame() && pendingVblankNs != 0)
 +            hostPresentRecordLatency(pendingVblankNs);
 +        if (p.interp) // RAIDOU: frame interpolation configured: interpolate while vsync runs above 61 Hz
@@ -20460,7 +20680,7 @@ index 45cb9d2..c9bf54c 100644
  
      m_eeScheduler = std::make_unique<EeScheduler>(*this);
  
-@@ -500,11 +1426,12 @@ PS2Runtime::PS2Runtime()
+@@ -500,11 +1463,12 @@ PS2Runtime::PS2Runtime()
      m_guestHeapBlocks.clear();
      m_guestHeapBase = kGuestHeapDefaultBase;
      m_guestHeapEnd = kGuestHeapDefaultBase;
@@ -20476,7 +20696,7 @@ index 45cb9d2..c9bf54c 100644
  }
  
  void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
-@@ -529,6 +1456,10 @@ PS2Runtime::~PS2Runtime()
+@@ -529,6 +1493,10 @@ PS2Runtime::~PS2Runtime()
      try
      {
          requestStop();
@@ -20487,7 +20707,7 @@ index 45cb9d2..c9bf54c 100644
          m_iopSubsystem.reset();
          m_iopHost.reset();
  #if defined(PLATFORM_VITA)
-@@ -605,9 +1536,57 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
+@@ -605,9 +1573,57 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
      m_iopSubsystem->onSifTransfer(transfer);
  }
  
@@ -20546,7 +20766,7 @@ index 45cb9d2..c9bf54c 100644
  }
  
  void PS2Runtime::resetIop()
-@@ -664,12 +1643,50 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -664,12 +1680,50 @@ bool PS2Runtime::syncCoreSubsystems()
          return true;
      }
  
@@ -20598,7 +20818,7 @@ index 45cb9d2..c9bf54c 100644
                                       R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
                                       if (!cpuContext)
                                       {
-@@ -679,15 +1696,92 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -679,15 +1733,92 @@ bool PS2Runtime::syncCoreSubsystems()
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
@@ -20694,7 +20914,7 @@ index 45cb9d2..c9bf54c 100644
                                       R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
                                       if (!cpuContext)
                                       {
-@@ -732,11 +1826,30 @@ bool PS2Runtime::initialize(const char *title)
+@@ -732,11 +1863,30 @@ bool PS2Runtime::initialize(const char *title)
          InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
  #else
          SetConfigFlags(FLAG_WINDOW_RESIZABLE);
@@ -20726,7 +20946,7 @@ index 45cb9d2..c9bf54c 100644
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -962,7 +2075,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -962,7 +2112,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
          std::lock_guard<std::mutex> lock(m_guestHeapMutex);
          if (!m_guestHeapConfigured)
          {
@@ -20735,7 +20955,7 @@ index 45cb9d2..c9bf54c 100644
              m_guestHeapSuggestedBase = std::min(suggestedHeapBase, hardLimit);
              m_guestHeapBase = m_guestHeapSuggestedBase;
              m_guestHeapEnd = m_guestHeapSuggestedBase;
-@@ -971,9 +2084,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -971,9 +2121,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
      }
      {
          std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
@@ -20747,7 +20967,7 @@ index 45cb9d2..c9bf54c 100644
      }
  
      LoadedModule module;
-@@ -1064,6 +2176,13 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+@@ -1064,6 +2213,13 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
          paths.cdRoot = paths.elfDirectory;
          paths.mcRoot = paths.elfDirectory / "mc0";
      }
@@ -20761,7 +20981,7 @@ index 45cb9d2..c9bf54c 100644
  
      setIoPaths(paths);
  }
-@@ -1324,6 +2443,49 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
+@@ -1324,6 +2480,49 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
          }
      }
  
@@ -20811,7 +21031,7 @@ index 45cb9d2..c9bf54c 100644
      if (firstReport && policy == MissingFunctionPolicy::BreakOnce)
      {
  #if defined(_MSC_VER)
-@@ -1622,13 +2784,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
+@@ -1622,13 +2821,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
      {
          normalized &= PS2_RAM_MASK;
      }
@@ -20827,7 +21047,7 @@ index 45cb9d2..c9bf54c 100644
      if (guestLimit == 0u || guestLimit > hardLimit)
      {
          return hardLimit;
-@@ -1804,6 +2966,16 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
+@@ -1804,6 +3003,16 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
      coalesceGuestHeapLocked();
  }
  
@@ -20844,19 +21064,26 @@ index 45cb9d2..c9bf54c 100644
  void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
  {
      std::lock_guard<std::mutex> lock(m_guestHeapMutex);
-@@ -2361,6 +3533,11 @@ void PS2Runtime::run()
+@@ -2361,6 +3570,18 @@ void PS2Runtime::run()
      Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
      Texture2D frameTex = LoadTextureFromImage(blank);
      UnloadImage(blank);
 +    // RAIDOU: smooth scaling to the window (448 -> 960 lines is not a whole multiple); PS2X_FILTER=nearest: sharp.
-+    {
++    const bool nearestFilter = [] { // RAIDOU: also decides the area filter below
 +        const char *filter = std::getenv("PS2X_FILTER");
-+        SetTextureFilter(frameTex, (filter && std::strcmp(filter, "nearest") == 0) ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR);
-+    }
++        return filter && std::strcmp(filter, "nearest") == 0;
++    }();
++    SetTextureFilter(frameTex, nearestFilter ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR);
++    // RAIDOU: render scale (PS2X_RES_SCALE): a picture with more pixels than its place on screen is shrunk with an
++    // area filter (k x k bilinear taps spread over each screen pixel's footprint) instead of one bilinear tap, which
++    // skips texels (shimmering edges). Pictures at or below the window's size are drawn exactly as before.
++    Shader areaShader{};
++    int areaTexelLoc = -1, areaStepLoc = -1;
++    bool areaTried = false;
  
      std::atomic<bool> gameThreadFinished{false};
  
-@@ -2410,6 +3587,10 @@ void PS2Runtime::run()
+@@ -2410,6 +3631,10 @@ void PS2Runtime::run()
                                                 << " gp=0x" << dbgGp
                                                 << " dispfb1=0x" << gs.dispfb1
                                                 << " display1=0x" << gs.display1
@@ -20867,7 +21094,7 @@ index 45cb9d2..c9bf54c 100644
                                                 << std::dec
                                                 << " activeThreads=" << eeSnapshot.threads.size()
                                                 << " dma=" << curDma
-@@ -2417,34 +3598,81 @@ void PS2Runtime::run()
+@@ -2417,34 +3642,130 @@ void PS2Runtime::run()
                                                 << " gsw=" << curGs
                                                 << " vif=" << curVif
                                                 << std::endl);
@@ -20899,6 +21126,8 @@ index 45cb9d2..c9bf54c 100644
 +            g_hostPresent.lastCpuWidth = presentWidth; // RAIDOU: kept on screen until the ring's first entry is ready
 +            g_hostPresent.lastCpuHeight = presentHeight;
 +        }
++        if (hostPresentTraceOn()) // RAIDOU-DEBUG
++            g_loopCur.picked = hostSteadyNs();
  
          BeginDrawing();
          ClearBackground(BLACK);
@@ -20944,18 +21173,65 @@ index 45cb9d2..c9bf54c 100644
              dstWidth,
              dstHeight};
 -        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        const float stepX = srcRect.width / std::max(1.0f, dstWidth), stepY = srcRect.height / std::max(1.0f, dstHeight);
++        const bool shrink = !nearestFilter && (stepX > 1.01f || stepY > 1.01f);
++        if (shrink && !areaTried)
++        {
++            areaTried = true;
++            static const char *kAreaFs = R"(#version 330
++in vec2 fragTexCoord;
++in vec4 fragColor;
++uniform sampler2D texture0;
++uniform vec4 colDiffuse;
++uniform vec2 uTexel; // 1 / texture size
++uniform vec2 uStep;  // texture pixels per screen pixel
++out vec4 finalColor;
++void main()
++{
++    ivec2 k = ivec2(clamp(ceil(uStep), 1.0, 8.0));
++    vec2 foot = uStep * uTexel;
++    vec4 sum = vec4(0.0);
++    for (int j = 0; j < k.y; ++j)
++        for (int i = 0; i < k.x; ++i)
++            sum += texture(texture0, fragTexCoord + ((vec2(i, j) + 0.5) / vec2(k) - 0.5) * foot);
++    finalColor = sum / float(k.x * k.y) * colDiffuse * fragColor;
++}
++)";
++            areaShader = LoadShaderFromMemory(nullptr, kAreaFs);
++            if (IsShaderValid(areaShader))
++            {
++                areaTexelLoc = GetShaderLocation(areaShader, "uTexel");
++                areaStepLoc = GetShaderLocation(areaShader, "uStep");
++            }
++            std::fprintf(stderr, "[present] area filter for pictures larger than the window: %s\n", IsShaderValid(areaShader) ? "on" : "unavailable");
++        }
++        const bool area = shrink && IsShaderValid(areaShader);
++        if (area)
++        {
++            const float texel[2] = {1.0f / static_cast<float>(std::max(1, presentTex.width)), 1.0f / static_cast<float>(std::max(1, presentTex.height))};
++            const float step[2] = {std::max(1.0f, stepX), std::max(1.0f, stepY)};
++            BeginShaderMode(areaShader);
++            SetShaderValue(areaShader, areaTexelLoc, texel, SHADER_UNIFORM_VEC2);
++            SetShaderValue(areaShader, areaStepLoc, step, SHADER_UNIFORM_VEC2);
++        }
 +        DrawTexturePro(presentTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
++        if (area)
++            EndShaderMode();
          if (m_debugUiInitialized && m_debugUiDrawCallback)
          {
              m_debugUiDrawCallback(*this, m_debugUiUserData);
          }
++        if (hostPresentTraceOn()) // RAIDOU-DEBUG
++            g_loopCur.drawEnd = hostSteadyNs();
          EndDrawing();
++        if (hostPresentTraceOn())
++            g_loopCur.swapped = hostSteadyNs();
 +        if (g_hostPresent.gl) // RAIDOU: fences for the ring textures just drawn, [present] statistics
 +            hostPresentAfterSwap();
  
          if (WindowShouldClose())
          {
-@@ -2459,6 +3687,11 @@ void PS2Runtime::run()
+@@ -2459,6 +3780,11 @@ void PS2Runtime::run()
      {
          gameThread.join();
      }
