@@ -8,6 +8,7 @@
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/gs/gs_widescreen.h" // RAIDOU: 16:9 mode (PS2X_WIDESCREEN)
 
 namespace ps2_syscalls // runtime/src/lib/Kernel/Syscalls/RPC.h (not on the runner's include path)
 {
@@ -332,6 +333,158 @@ namespace
         std::fprintf(stderr, "[raidou] %s: %s\n", what, ok ? "bound" : "FAILED");
     }
 
+    // ---- RAIDOU: 16:9 mode (PS2X_WIDESCREEN=1; NOTES.md "16:9 mode", include/runtime/gs/gs_widescreen.h) ----
+    // The game builds every 3D projection in one routine, 0x003686B0 (a0 = camera struct; +0x04 aspect 1.165,
+    // +0x18 W 512, +0x30 P, +0x70 screen scale = W / 2, +0x80 screen offset), called through `jal` (27 sites, no tail
+    // `j`, so the function table hook sees all of them) for three static cameras. The offscreen camera 0x003AD640
+    // (a 128x128 render to texture) is never touched.
+    constexpr uint32_t kWsMainCamera = 0x003AD460u;
+    constexpr uint32_t kWsOverlayCamera = 0x003AD810u; // full-screen 3D in the overlay layer
+    // Constants that config/raidou_analyzer.toml [patches] make the game load from here instead of immediates
+    // (lwc1 $fN, imm($zero): EE kernel RAM, used neither by the game nor by the runtime's kernel state; the runtime
+    // pools start at 0x80000, the syscall mirror at 0x11F80). Written before the game runs, in both modes: with the
+    // mode off they hold exactly the constants the unpatched instructions loaded.
+    constexpr uint32_t kWsTableAngle = 0x00007FE4u;       // 0x2210A8 / 0x221218: screen-angle x delta factor, 1.0
+    constexpr uint32_t kWsTableMarkerLeft = 0x00007FE8u;  // marker test (0x159C70): left screen bound, 0.0
+    constexpr uint32_t kWsTableMarkerRight = 0x00007FECu; // ... right bound: 512.0
+    constexpr uint32_t kWsTableLeft = 0x00007FF0u;  // background cell test (0x1570C0 / 0x1578A8): left screen bound, 0.0
+    constexpr uint32_t kWsTableRight = 0x00007FF4u; // ... right bound: 512.0
+    constexpr uint32_t kWsTableCone = 0x00007FF8u;  // particle spawn cone factor (0x242880, at 0x242AD4): 1.5
+    constexpr uint32_t kWsTableScale = 0x00007FFCu; // 0x13D008's screen x scale (camera follow code): 512.0
+    // 0x13CF00 / 0x13D120 (camera follow code) scale NDC by these .data vectors (256, 112, 1, 1), read nowhere else.
+    constexpr uint32_t kWsNdcScaleA = 0x00447DC8u, kWsNdcScaleB = 0x00447DD8u;
+    constexpr uint32_t kWsProjection = 0x003686B0u, kWsProjectionEnd = 0x003688D0u;
+    float g_wsTableK = 1.0f; // the k the table holds now (EE thread): the sky strip hook below follows it
+
+    void wsWriteFloat(uint8_t *rdram, uint32_t address, float value)
+    {
+        if (uint8_t *p = getMemPtr(rdram, address))
+            std::memcpy(p, &value, sizeof(value));
+    }
+
+    // k = 1: the game's own constants. k < 1 (a frame drawn for 16:9):
+    //  - background cells (both modes: the painting is drawn in the game's 512-wide screen space and squeezed by the
+    //    GS): the 16:9 view there, 256 +- 256 / k (-85.33 .. 597.33);
+    //  - markers (0x13CE28's screen x: reference space in mode b, the same bounds; frame space in mode a, 0 .. 512);
+    //  - mode b: the screen-angle helpers' NDC x delta (P[0][0] * k) times 1 / k, the 4:3 angle (everything they
+    //    orient is drawn in reference space and squeezed, then stretched back: it shows at the angle it is drawn at).
+    //    Mode a keeps the game's angle (its 3D is drawn straight into the frame, whose x the presenter stretches);
+    //  - mode b: the camera follow code's own screen scales / k, so it follows the player exactly as in 4:3 (its
+    //    projections come out in the same reference space as the rest).
+    void wsWriteTable(uint8_t *rdram, float k)
+    {
+        const float half = 256.0f / k;
+        const bool modeB = !ps2xWidescreenModeA();
+        g_wsTableK = k;
+        wsWriteFloat(rdram, kWsTableAngle, modeB ? 1.0f / k : 1.0f);
+        wsWriteFloat(rdram, kWsTableMarkerLeft, modeB ? 256.0f - half : 0.0f);
+        wsWriteFloat(rdram, kWsTableMarkerRight, modeB ? 256.0f + half : 512.0f);
+        wsWriteFloat(rdram, kWsTableLeft, 256.0f - half);
+        wsWriteFloat(rdram, kWsTableRight, 256.0f + half);
+        wsWriteFloat(rdram, kWsTableCone, 1.5f / k);
+        wsWriteFloat(rdram, kWsTableScale, modeB ? 512.0f / k : 512.0f);
+        if (ps2xWidescreen() && modeB)
+        {
+            wsWriteFloat(rdram, kWsNdcScaleA, half);
+            wsWriteFloat(rdram, kWsNdcScaleB, half);
+        }
+    }
+
+    // The sky strip of 0x13B0F8 (0x13B234..0x13B3DC): two textured quads drawn by 0x109C38 (x f12, y f13, w f14,
+    // h f15, u f16, v f17, du f18, dv f19), 256 * zoom pixels each, side by side over the 4:3 view (x zoom * 0 and
+    // zoom * 256 plus the zoom offset), U wrapping at 512. The GS squeezes them with the scene's 2D, so in 16:9 they
+    // would cover only the 4:3 centre: each quad is made 1 / k as wide, the left one growing leftwards (its U start
+    // moving back by the same span, wrapped into 0 .. 512 like the game's own), the right one rightwards. Followed
+    // with the table (g_wsTableK), like the background cells drawn with it.
+    constexpr uint32_t kWsQuad = 0x00109C38u;
+    constexpr uint32_t kWsSkyLeftReturn = 0x0013B390u;  // $ra of the jal at 0x13B388
+    constexpr uint32_t kWsSkyRightReturn = 0x0013B3DCu; // $ra of the jal at 0x13B3D4
+    PS2Runtime::RecompiledFunction g_wsQuad = nullptr;
+    void wsQuadHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ra = getRegU32(ctx, 31);
+        if ((ra == kWsSkyLeftReturn || ra == kWsSkyRightReturn) && g_wsTableK < 1.0f)
+        {
+            const float grow = 1.0f / g_wsTableK - 1.0f; // 1/3 at 16:9
+            if (ra == kWsSkyLeftReturn)
+            {
+                ctx->f[12] -= ctx->f[14] * grow;
+                float u = ctx->f[16] - ctx->f[18] * grow;
+                if (u < 0.0f)
+                    u += 512.0f;
+                ctx->f[16] = u;
+            }
+            ctx->f[14] *= 1.0f + grow;
+            ctx->f[18] *= 1.0f + grow;
+        }
+        g_wsQuad(rdram, ctx, runtime);
+    }
+
+    // The routine returned to its caller (it did not stop at one of its calls out, tanf 0x381C90 / matrix multiply
+    // 0x364CD0, or a checkpoint inside, to be resumed later through the function table at 0x3687C0 / 0x3687FC).
+    bool wsProjectionDone(const R5900Context *ctx)
+    {
+        const uint32_t pc = ctx->pc;
+        return pc != 0u && pc != 0x00381C90u && pc != 0x00364CD0u && !(pc >= kWsProjection && pc < kWsProjectionEnd);
+    }
+
+    // Mode a only: +0x80 = centre +0x10 plus the zoom pan (gp-0x2474, added after the routine's calls out). The 3D is
+    // drawn straight into the frame there, so the pan is scaled by k about the centre to stay on the squeezed
+    // background (mode b keeps everything, pan included, in reference space: nothing to do).
+    void wsScalePan(uint8_t *rdram, uint32_t camera, float k)
+    {
+        uint8_t *centre = getMemPtr(rdram, camera + 0x10u), *offset = getMemPtr(rdram, camera + 0x80u);
+        if (!centre || !offset)
+            return;
+        float c = 0.0f, o = 0.0f;
+        std::memcpy(&c, centre, sizeof(c));
+        std::memcpy(&o, offset, sizeof(o));
+        o = c + k * (o - c);
+        std::memcpy(offset, &o, sizeof(o));
+    }
+
+    PS2Runtime::RecompiledFunction g_wsProjection = nullptr; // the generated 0x003686B0 (also its resume entries)
+    void wsProjectionHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t camera = getRegU32(ctx, 4);
+        const bool main = camera == kWsMainCamera;
+        // Widened only while the EE draws for 16:9 (the GS squeezes and the presenter shows 16:9 then).
+        const bool widen = (main || camera == kWsOverlayCamera) && ps2xWsEeWide();
+        const float k = widen ? ps2xWideSqueeze() : 1.0f;
+        if (main)
+        {
+            ps2xWsNoteMainProjection(); // this frame shows the 3D world (the EE's per-vblank 16:9 decision)
+            wsWriteTable(rdram, k);
+        }
+        uint8_t *field = widen ? getMemPtr(rdram, camera + (ps2xWidescreenModeA() ? 0x04u : 0x18u)) : nullptr;
+        if (!field)
+        {
+            g_wsProjection(rdram, ctx, runtime);
+            return;
+        }
+        // Mode b: W / k gives P[0][0] * k (the wider frustum: every EE / VU0 / VU1 clip and cull test derives from P)
+        // and the screen x scale +0x70 = W / 2 / k (reference space). Mode a: aspect / k gives P[0][0] * k only. The
+        // routine reads both fields before its first call out (0x3686D8 / 0x368710; tanf at 0x3687B8), so putting them
+        // back as soon as it returns is right even when it stopped at that call for a checkpoint.
+        float saved = 0.0f;
+        std::memcpy(&saved, field, sizeof(saved));
+        const float scaled = saved / k;
+        std::memcpy(field, &scaled, sizeof(scaled));
+        g_wsProjection(rdram, ctx, runtime);
+        std::memcpy(field, &saved, sizeof(saved));
+        if (ps2xWidescreenModeA() && wsProjectionDone(ctx))
+            wsScalePan(rdram, camera, k);
+    }
+
+    // Mode a: the rest of 0x003686B0 resumed after a checkpoint at one of its calls out (s0 = the camera).
+    void wsProjectionResumeHook(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t camera = getRegU32(ctx, 16);
+        g_wsProjection(rdram, ctx, runtime);
+        if ((camera == kWsMainCamera || camera == kWsOverlayCamera) && ps2xWsEeWide() && wsProjectionDone(ctx))
+            wsScalePan(rdram, camera, ps2xWideSqueeze());
+    }
+
     // Address bindings go through this trampoline. ps2_game_overrides::bindAddressHandler puts the raw runtime
     // handler in the function table, which only works for `jal` calls (the generated caller carries on by itself). A
     // tail `j` returns to the scheduler, which then needs ctx->pc = $ra like a generated stub sets it; without that the
@@ -396,6 +549,24 @@ namespace
         report("sceSifRpcLoop@0x003970A8 (IOP -> EE RPC server loop)", runtime.replaceFunction(kRpcLoopAddress, &raidouRpcLoop));
         g_dbgPadRead = runtime.lookupFunction(0x00379B10u);
         report("DEBUG pad read hook", g_dbgPadRead && runtime.replaceFunction(0x00379B10u, &dbgPadReadHook));
+
+        // RAIDOU: 16:9 mode. The constants table is written in both modes (the patched instructions read it; off, it
+        // holds the game's own values); the projection hook exists only with PS2X_WIDESCREEN=1.
+        wsWriteTable(runtime.memory().getRDRAM(), 1.0f);
+        if (ps2xWidescreen())
+        {
+            g_wsProjection = runtime.lookupFunction(kWsProjection);
+            report(ps2xWidescreenModeA() ? "16:9 mode (PS2X_WIDESCREEN=1, mode a): projection 0x003686B0"
+                                         : "16:9 mode (PS2X_WIDESCREEN=1): projection 0x003686B0",
+                   g_wsProjection && runtime.replaceFunction(kWsProjection, &wsProjectionHook));
+            if (ps2xWidescreenModeA())
+                report("16:9 mode a: projection resume entries 0x003687C0 / 0x003687FC",
+                       g_wsProjection && runtime.replaceFunction(0x003687C0u, &wsProjectionResumeHook) &&
+                           runtime.replaceFunction(0x003687FCu, &wsProjectionResumeHook));
+            g_wsQuad = runtime.lookupFunction(kWsQuad);
+            report("16:9 mode: sky strip quads (0x00109C38 from 0x0013B388 / 0x0013B3D4)",
+                   g_wsQuad && runtime.replaceFunction(kWsQuad, &wsQuadHook));
+        }
     }
 }
 

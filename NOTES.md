@@ -561,6 +561,27 @@ which looks like a VIF parse desync.
   Hook for a later interpolator (gsGlPresenterSetInterpolator) and one display-aspect function
   (gsPresentDisplayAspect). Run 267: 100 Hz monitor, 100 presents/s, 60 new frames/s, all GPU-composed, battles
   60; run 268 (cpu presenter) screenshots match.
+- **16:9 mode (2026-11-29, `PS2X_WIDESCREEN=1`, `PLAY_RAIDOU_WIDESCREEN.bat`; 0 = exact 4:3 behaviour):**
+  - Study (agent workflow, reports kept out of the repo): the whole 3D projection comes from 0x003686B0 (camera in
+    a0; P at +0x30, only P[0][0] scales x; aspect +0x04 = 1.165, W +0x18 = 512). Cameras: main 0x3AD460, overlay
+    0x3AD810, offscreen 0x3AD640 (render-to-texture, never touched). Every EE/VU0/VU1 cull and clip derives from P.
+  - Default `PS2X_WIDESCREEN_MODE=b`: the hook divides W by 0.75 around the call for the main and overlay cameras
+    (wider frustum, screen scale 341.33), so all EE-computed screen positions stay in the game's own extended 4:3
+    space; the GS then squeezes every draw into the 512-wide frame (x' = cx + 0.75 (x - cx), cx = display centre)
+    except fills, fades, the letterbox, the tint grid and copies of frame pixels (classification in GS::vertexKick
+    on the batch copy, decided per PRIM/state write; overlay phase from the frame's Z-only full-frame sprite). Mode a
+    = widen P only and keep PATH1 (3D-anchored 2D lands off-centre).
+  - Painted backgrounds: the cell test in 0x1570C0 / 0x1578A8 and the marker test in 0x159C70 compared x with
+    0/512; 25 config `[patches]` in raidou_analyzer.toml make them (and the particle cone 0x242AD4, the camera-follow
+    scale 0x13D008) read their bounds from a table at guest 0x7FF0 that the overrides fill (game values when off).
+    The painting is only ~630 px wide (16:9 needs ~683): `PS2X_WIDESCREEN_FIT=1` crops a frame to the columns the
+    painting covers (smoothed, between 4:3 and 16:9); default shows black there.
+  - Output: per frame "wide" flag in GS order -> ring entry aspect; IPU movies and frames without the widened 3D
+    are shown 4:3 pillarboxed. Window 1600x900 (`PS2X_WINDOW=WxH`), F11 unchanged. `PS2X_WS_LOG=1`: `[ws]` counts.
+  - Regenerating the game code is needed for the patches (ps2_recomp + tools/sync_recompiled.py = a full rebuild).
+  - Runs 269 (4:3, unchanged, battles 60), 270 (16:9) and 271 (FIT): battles and the cutscene fill 16:9 with correct
+    proportions, HUD/text boxes keep their shape inside the 4:3 centre, movies pillarboxed; along the route the
+    painting always covered the full width.
 
 - **Toward playable (2026-11-25):**
   - **Name entry flickered** between the menu and its light-ray background. The host window thread latched the

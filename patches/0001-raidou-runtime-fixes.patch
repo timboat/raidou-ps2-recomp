@@ -4662,10 +4662,10 @@ index 4c3f641..b7c0cc7 100644
  #endif
 diff --git a/ps2xRuntime/include/runtime/gs/gs_gl_backend.h b/ps2xRuntime/include/runtime/gs/gs_gl_backend.h
 new file mode 100644
-index 0000000..ac37698
+index 0000000..7b99dfa
 --- /dev/null
 +++ b/ps2xRuntime/include/runtime/gs/gs_gl_backend.h
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,129 @@
 +#pragma once
 +// RAIDOU: OpenGL 3.3 GS backend (src/lib/gs/gs_gl_backend.cpp). It keeps a GSCpuBackend as the owner of GS local
 +// memory (uploads, transfers, CLUT loads) and as the fallback rasteriser for anything it does not draw itself;
@@ -4676,6 +4676,7 @@ index 0000000..ac37698
 +// PS2X_GS=gl selects it, PS2X_GS=compare draws everything with both renderers and reports per-frame differences.
 +
 +#include "runtime/gs/gs_backend.h"
++#include "runtime/gs/gs_widescreen.h" // RAIDOU: GsPresentWide (16:9 mode)
 +
 +#include <cstdint>
 +#include <memory>
@@ -4703,15 +4704,17 @@ index 0000000..ac37698
 +// ---------------------------------------------------------------------------------------------------------------
 +
 +// RAIDOU: the one place that decides a presented picture's display aspect (picture width / height on screen) for
-+// the compositor and the window: 4:3 (PS2X_ASPECT=raw: square pixels). A later 16:9 mode decides it per frame here.
-+float gsPresentDisplayAspect(uint32_t width, uint32_t height);
++// the compositor and the window: 4:3 (PS2X_ASPECT=raw: square pixels); `wide` (16:9 mode, a frame drawn for 16:9):
++// ps2xWideAspect(). The aspect of the whole picture: a PS2X_WIDESCREEN_FIT crop multiplies it by the part shown.
++float gsPresentDisplayAspect(uint32_t width, uint32_t height, bool wide = false);
 +
 +struct GsPresentPicture
 +{
 +    unsigned int texture = 0u;        // GL texture name (valid in the window's context)
 +    int texWidth = 0, texHeight = 0;  // texture size
 +    uint32_t width = 0u, height = 0u; // the picture, in the texture's top-left corner
-+    float aspect = 4.0f / 3.0f;       // display aspect (gsPresentDisplayAspect)
++    float aspect = 4.0f / 3.0f;       // display aspect of the part shown (gsPresentDisplayAspect * (u1 - u0))
++    float u0 = 0.0f, u1 = 1.0f;       // RAIDOU: 16:9 mode: columns shown, fractions of `width` (PS2X_WIDESCREEN_FIT)
 +};
 +
 +struct GsPresentEntry
@@ -4789,6 +4792,59 @@ index 0000000..ac37698
 +// the size / frame buffer numbers).
 +void gsGlPresentSetLatchTimes(int64_t vblankHostNs, int64_t vblankIdealNs);
 +bool gsGlPresentTookFrame();
++// RAIDOU: 16:9 mode: how the latch being presented is shown (set before GSRasterBackend::Present, like the times;
++// never set with PS2X_WIDESCREEN=0: the default is today's 4:3 whole picture).
++void gsGlPresentSetLatchWide(const GsPresentWide &layout);
+diff --git a/ps2xRuntime/include/runtime/gs/gs_widescreen.h b/ps2xRuntime/include/runtime/gs/gs_widescreen.h
+new file mode 100644
+index 0000000..f2fd1ae
+--- /dev/null
++++ b/ps2xRuntime/include/runtime/gs/gs_widescreen.h
+@@ -0,0 +1,44 @@
++#pragma once
++// RAIDOU: 16:9 mode (PS2X_WIDESCREEN=1, default 0 = off: nothing below changes anything then). Implemented in
++// src/lib/gs/gs_frontend.cpp (namespace ws), the game side in overrides/zz_raidou_overrides.cpp; NOTES.md "16:9 mode".
++// Not included by ps2_runtime.h: an edit here rebuilds only the files that include it.
++//
++// Model (PS2X_WIDESCREEN_MODE=b, the default): the game keeps drawing in its own 512-pixel 4:3 screen space,
++// extended sideways ("reference space": the 16:9 view is x -85.3 .. 597.3 there). The projection hook widens the
++// frustum (P[0][0] * k) and the screen x scale (camera +0x70 / k) together, so VU1 3D, the EE's world -> screen
++// helpers, 3D-anchored labels, background cells and the camera logic all stay in that space, consistent with each
++// other and with the 2D the game places itself. The GS frontend then squeezes every draw into the 512-pixel frame
++// (x' = cx + k (x - cx), k = (4/3) / aspect = 0.75), except screen effects meant to cover the whole display
++// (clears, Z init, fades, letterbox, the tint grid, full-width fills) and copies that read a frame buffer. The
++// presenter shows such frames 16:9.
++// PS2X_WIDESCREEN_MODE=a: the study's plan A literally: only P[0][0] widened (3D drawn straight into the frame,
++// PATH1 left as it is), the rest squeezed as above; 3D-anchored 2D (labels, markers) then lands off-centre.
++
++#include <cstdint>
++
++// ---- switches (read once; any thread) ----
++bool ps2xWidescreen();        // PS2X_WIDESCREEN=1
++float ps2xWideAspect();       // display aspect of a frame drawn for 16:9 (16/9)
++float ps2xWideSqueeze();      // k = (4/3) / ps2xWideAspect(): 0.75 for 16:9
++bool ps2xWidescreenModeA();   // PS2X_WIDESCREEN_MODE=a (see above)
++int ps2xWidescreenFit();      // PS2X_WIDESCREEN_FIT: 0 = full 16:9 (black where the painting ends), 1 = crop to the painting
++
++// ---- EE side (game hooks; EE thread) ----
++// The game built the main camera's projection (0x003686B0 with the main camera): this frame shows the 3D world.
++void ps2xWsNoteMainProjection();
++// The EE's current decision (made at each vblank, debounced): frames drawn now are drawn for 16:9.
++bool ps2xWsEeWide();
++
++// ---- GIF path of a packet (GS::processGIFPacket cannot be told it without a public header change) ----
++// The calling thread's next GS::processGIFPacket call comes from this GIF path (1-3); taken (reset) by that call.
++void ps2GsNoteGifPath(uint8_t path);
++
++// ---- presentation ----
++// How a latched picture is shown: decided at its present latch, in GS order, from how its frame buffer was drawn.
++struct GsPresentWide
++{
++    bool wide = false;          // drawn for 16:9: shown at ps2xWideAspect(), else 4:3 (pillarboxed on a 16:9 screen)
++    float u0 = 0.0f, u1 = 1.0f; // horizontal part of the picture shown, as fractions of its width (PS2X_WIDESCREEN_FIT)
++};
++// Window thread, CPU presenter: the layout of the picture in the CPU latch slot (the last CPU-latched frame).
++GsPresentWide gsPresentLatchedWide();
 diff --git a/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h b/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h
 index c784ff7..a245d14 100644
 --- a/ps2xRuntime/include/runtime/gs/ps2_gs_memory.h
@@ -10157,10 +10213,10 @@ index f0ad507..8132f01 100644
      if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
          return;
 diff --git a/ps2xRuntime/src/lib/gs/gs_frontend.cpp b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
-index 9281d5f..4274619 100644
+index 9281d5f..20010fb 100644
 --- a/ps2xRuntime/src/lib/gs/gs_frontend.cpp
 +++ b/ps2xRuntime/src/lib/gs/gs_frontend.cpp
-@@ -1,7 +1,19 @@
+@@ -1,17 +1,70 @@
 +#ifdef _WIN32
 +#ifndef NOMINMAX
 +#define NOMINMAX
@@ -10174,13 +10230,16 @@ index 9281d5f..4274619 100644
  #include "runtime/gs/gs_frontend.h"
  #include "runtime/gs/gs_cpu_backend.h"
 +#include "runtime/gs/gs_gl_backend.h" // RAIDOU: GPU presenter (latch times, ring frames)
++#include "runtime/gs/gs_widescreen.h" // RAIDOU: 16:9 mode (PS2X_WIDESCREEN)
  #include "ps2_log.h"
  #include "runtime/ps2_memory.h"
 +#include "../ps2_vif1_worker.h" // RAIDOU: EE-side GS entry points wait for the VIF1 worker (PS2X_VIF1_WORKER)
  #include <atomic>
  #include <algorithm>
++#include <bit>     // RAIDOU: std::popcount (16:9 decision)
++#include <utility> // RAIDOU: std::exchange
  #include <cmath>
-@@ -9,9 +21,47 @@
+ #include <cstdio>
  #include <cstring>
  #include <iostream>
  #include <sstream>
@@ -10228,7 +10287,804 @@ index 9281d5f..4274619 100644
      static constexpr uint32_t kHostFrameWidth = 640u;
  
      GSPrimReg decodePrimRegister(uint64_t value)
-@@ -111,6 +161,748 @@ GS::GS()
+@@ -104,6 +157,796 @@ namespace
+     std::atomic<uint32_t> s_debugLocalCopyCount{0};
+ }
+ 
++// ---------------------------------------------------------------------------------------------------------------
++// RAIDOU: 16:9 mode (PS2X_WIDESCREEN=1; include/runtime/gs/gs_widescreen.h, NOTES.md "16:9 mode"). Off (the
++// default): g_wsEnabled is false and every hook below is skipped, so the GS does exactly what it did before.
++//
++// The EE decides at each vblank whether the frames it draws now are drawn for 16:9 (wsEeVsync: the game built the
++// main camera's projection in 2 of the last 6 vblanks; off again after 20 vblanks without one). That decision
++// travels to the GS in queue order (kAsyncWsState right after the vblank's present latch), so it changes between
++// two frames' GS work, never in the middle of one, and the GS worker (up to a frame behind) never reads an EE global.
++// While it is on, each primitive drawn into a display-sized frame is classified once per PRIM write (so the vertices
++// a strip or fan shares get one transform) and squeezed about the scissor centre or kept:
++//   PATH1 (VU1 3D)                                       squeezed (mode b: reference space) / kept (mode a)
++//   untextured full-frame SPRITE, TEST ATE + ATST ALWAYS  the frame-start colour clear (only before the frame has
++//                                                        content): scene phase again (kept)
++//   untextured full-frame SPRITE, ATST NEVER + ZB_ONLY    the first one starts the overlay phase (kept)
++//   textured, reads frame pixels                         kept (copies / feedback / captures: source and target both in
++//                                                        frame pixels): a display-sized frame drawn in this or the last
++//                                                        latch, or displayed and not redrawn since, or texture memory a
++//                                                        copy / capture of one wrote (WsCopy)
++//   textured, scene phase                                squeezed (the painted background, its depth strips, world 2D)
++//   textured, overlay phase                              squeezed (dialogue, text, HUD, menu art)
++//   untextured LINE / POINT, or Z varying per vertex     EE 3D (the line renderer 0x3767B8): squeezed in mode b
++//                                                        (reference space like PATH1), kept in mode a (frame space)
++//   untextured, scene phase                              kept (clears, Z init, fades, letterbox, the tint grid)
++//   untextured, overlay phase, full width + one colour   kept (fades, flashes: 2d.txt rule 5)
++//   untextured, overlay phase, other                     squeezed (boxes, panels, cursors, gradient panels)
++// The phase is reset at every present latch and at the frame-start clear. Only the batch copy handed to the backend
++// changes (m_vtxQueue never), so both renderers and compare mode see the same squeezed primitives.
++// Per display-sized frame buffer the frontend records whether its last draw was squeezed (and whether IMAGE
++// transfers, e.g. an IPU movie picture, wrote most of it since its frame start): its present latch shows it 16:9 or
++// 4:3. The state is touched only by the thread running the GS work, always under GS::m_stateMutex.
++// ---------------------------------------------------------------------------------------------------------------
++namespace
++{
++    bool wsEnvIs(const char *name, char first)
++    {
++        const char *e = std::getenv(name);
++        return e && e[0] == first;
++    }
++    const bool g_wsEnabled = wsEnvIs("PS2X_WIDESCREEN", '1');
++    const bool g_wsModeA = wsEnvIs("PS2X_WIDESCREEN_MODE", 'a') || wsEnvIs("PS2X_WIDESCREEN_MODE", 'A');
++    const int g_wsFit = wsEnvIs("PS2X_WIDESCREEN_FIT", '1') ? 1 : 0;
++    const bool g_wsLog = wsEnvIs("PS2X_WS_LOG", '1');
++    constexpr float kWsAspect = 16.0f / 9.0f;
++    constexpr float kWsSqueeze = (4.0f / 3.0f) / kWsAspect; // k = 0.75
++    constexpr int kWsFrames = 4;
++    constexpr int kWsCopies = 4;
++    // A frame buffer displayed and not redrawn since, or a copy of frame pixels, that nothing wrote or read as frame
++    // pixels for this many latches (~10 s) is no longer trusted to hold them.
++    constexpr uint64_t kWsStaleLatches = 600u;
++
++    enum WsClass : uint8_t
++    {
++        kWsNotWide = 0, // drawn while the 16:9 decision was off: untouched
++        kWs3dSqueezed,  // PATH1, mode b
++        kWs3dKept,      // PATH1, mode a
++        kWs3dEe,        // untextured EE 3D (LINE / POINT, or Z varying per vertex): squeezed in mode b, kept in mode a
++        kWsBg,          // scene phase, textured, the painted background's cell signature (TEST 0x31801): squeezed
++        kWsScene2d,     // scene phase, other textured 2D (background depth strips, world 2D): squeezed
++        kWsOverlay,     // overlay phase: squeezed
++        kWsFill,        // scene-phase untextured (clears, tint grid, fades, letterbox), overlay full-width flat: kept
++        kWsRtRead,      // textured, reads frame pixels (a frame buffer or a copy of one): kept
++        kWsOffscreen,   // into a frame that is not display-sized (render to texture): untouched
++        kWsClassCount
++    };
++    const char *const kWsClassNames[kWsClassCount] = {"not wide",         "3D squeezed",       "3D kept",
++                                                      "EE 3D",            "BG squeezed",       "scene 2D squeezed",
++                                                      "overlay squeezed", "fills kept",        "skipped-RT",
++                                                      "offscreen"};
++
++    bool wsSqueezes(uint8_t cls)
++    {
++        return cls == kWs3dSqueezed || cls == kWsBg || cls == kWsScene2d || cls == kWsOverlay ||
++               (cls == kWs3dEe && !g_wsModeA);
++    }
++
++    struct WsFrame // a display-sized frame buffer drawn recently
++    {
++        bool used = false;
++        uint32_t fbp = 0u, fbw = 0u;
++        uint8_t psm = 0u;
++        uint32_t blockBegin = 0u, blockEnd = 0u; // its local memory in 256-byte blocks (texture overlap test)
++        uint64_t lastDraw = 0u;                  // WsState::latches at its last draw (recency, eviction)
++        uint64_t lastRead = 0u;                  // ... when a texture last read it while it was displayed
++        bool shownSinceDraw = false;             // displayed at a latch since its last draw: the next draw starts a frame
++        bool wide = false;                       // drawn with the squeeze on (set by its draws since its frame start)
++        bool image = false;                      // IMAGE / texture copies wrote most of it this frame (never squeezable)
++        uint32_t imageArea = 0u;                 // pixels those wrote this frame
++        bool bgSeen = false;                     // painted background drawn this frame ...
++        float bgMin = 0.0f, bgMax = 0.0f;        // ... covering these frame columns (after the squeeze)
++        // A frame starts in this buffer: true when the last one had been displayed (PS2X_WS_LOG counts frames).
++        bool newFrame()
++        {
++            const bool shown = shownSinceDraw;
++            shownSinceDraw = false;
++            wide = false;
++            image = false;
++            imageArea = 0u;
++            bgSeen = false;
++            return shown;
++        }
++    };
++
++    struct WsCopy // texture memory holding frame pixels: a copy / capture of a frame (transition, backdrop, blur)
++    {
++        bool used = false;
++        uint32_t blockBegin = 0u, blockEnd = 0u;
++        uint64_t touched = 0u; // WsState::latches when it was last written from or read as frame pixels
++    };
++
++    struct WsState
++    {
++        bool drawWide = false; // the EE's decision for the frames being drawn now (set in GS order)
++        bool overlay = false;  // phase of the frame being drawn
++        bool decided = false;  // `cls` is valid for the current PRIM / state
++        uint8_t cls = kWsNotWide;
++        uint8_t path = 0u;     // GIF path of the packet being processed (0 = EE register writes / unknown)
++        uint32_t dispFbw = 0u;  // FBW of the frame displayed at the last latch ("display-sized")
++        uint32_t dispRows = 0u; // its display height (DISPLAY DH + 1): caps a frame buffer's tracked rows
++        float dispWidth = 0.0f; // its display width in frame pixels ((DW + 1) / (MAGH + 1)): centre and "full width"
++        uint64_t latches = 0u;
++        WsFrame frames[kWsFrames];
++        int lastFrame = -1;
++        WsCopy copies[kWsCopies];
++        bool lastShownWide = false;
++        float fitHalf = 0.0f; // PS2X_WIDESCREEN_FIT: smoothed half width shown, frame pixels (0 = none yet)
++        // PS2X_WS_LOG
++        uint64_t counts[kWsClassCount] = {};
++        uint64_t logLatches = 0u, logWide = 0u, logFrames = 0u;
++        double logShownSum = 0.0;
++        std::chrono::steady_clock::time_point logSince = std::chrono::steady_clock::now();
++    };
++    WsState g_ws;
++    thread_local uint8_t t_wsNextGifPath = 0u; // ps2GsNoteGifPath -> the same thread's next GS::processGIFPacket
++    thread_local uint8_t t_wsPacketPath = 0u;  // -> processGIFPacketNow on the thread that runs it
++    std::atomic<uint32_t> g_wsMainProjections{0u};
++    std::atomic<bool> g_wsEeWide{false};
++    std::mutex g_wsCpuSlotMutex;
++    GsPresentWide g_wsCpuSlot{}; // the layout of the CPU latch slot's picture (CPU presenter)
++
++    inline void wsInvalidate()
++    {
++        if (g_wsEnabled)
++            g_ws.decided = false;
++    }
++    inline void wsSetPath(uint8_t path)
++    {
++        if (path != g_ws.path)
++        {
++            g_ws.path = path;
++            g_ws.decided = false;
++        }
++    }
++    inline void wsSetDrawWide(bool wide)
++    {
++        if (wide != g_ws.drawWide)
++        {
++            g_ws.drawWide = wide;
++            g_ws.decided = false;
++        }
++    }
++
++    uint32_t wsBitsPerPixel(uint8_t psm)
++    {
++        switch (psm)
++        {
++        case GS_PSM_CT16:
++        case GS_PSM_CT16S:
++        case GS_PSM_Z16:
++        case GS_PSM_Z16S:
++            return 16u;
++        case GS_PSM_T8:
++            return 8u;
++        case GS_PSM_T4:
++            return 4u;
++        default:
++            return 32u; // CT32 / CT24 / Z32 / Z24, and T8H / T4HL / T4HH (kept in 32-bit pages)
++        }
++    }
++
++    WsFrame *wsFindFrame(uint32_t fbp, uint32_t fbw)
++    {
++        for (WsFrame &f : g_ws.frames)
++            if (f.used && f.fbp == fbp && f.fbw == fbw)
++                return &f;
++        return nullptr;
++    }
++
++    WsFrame &wsFrameFor(const GSContext &c)
++    {
++        WsState &s = g_ws;
++        if (s.lastFrame >= 0)
++        {
++            WsFrame &f = s.frames[s.lastFrame];
++            if (f.used && f.fbp == c.frame.fbp && f.fbw == c.frame.fbw)
++                return f;
++        }
++        int pick = -1;
++        for (int i = 0; i < kWsFrames && pick < 0; ++i)
++            if (s.frames[i].used && s.frames[i].fbp == c.frame.fbp && s.frames[i].fbw == c.frame.fbw)
++                pick = i;
++        if (pick < 0)
++        {
++            pick = 0; // a frame buffer not seen yet: a free slot, else the least recently drawn one
++            for (int i = 1; i < kWsFrames; ++i)
++                if (s.frames[pick].used && (!s.frames[i].used || s.frames[i].lastDraw < s.frames[pick].lastDraw))
++                    pick = i;
++            WsFrame &f = s.frames[pick];
++            f = WsFrame{};
++            f.used = true;
++            f.fbp = c.frame.fbp;
++            f.fbw = c.frame.fbw;
++            f.psm = c.frame.psm;
++            f.blockBegin = f.blockEnd = c.frame.fbp * 32u;
++        }
++        s.lastFrame = pick;
++        return s.frames[pick];
++    }
++
++    // The 256-byte blocks rows [y0, y1) of a buffer at block `bp`, `bw` x 64 pixels wide, occupy: whole pages (8 KB:
++    // 64x32 pixels at 32 bits, 64x64 at 16, 128x64 at 8, 128x128 at 4), full rows of them (an over-estimate).
++    void wsRowBlocks(uint32_t bp, uint32_t bw, uint8_t psm, uint32_t y0, uint32_t y1, uint32_t &begin, uint32_t &end)
++    {
++        const uint32_t bpp = wsBitsPerPixel(psm);
++        const uint32_t pageW = bpp >= 16u ? 64u : 128u;
++        const uint32_t pageH = bpp == 32u ? 32u : (bpp == 4u ? 128u : 64u);
++        const uint32_t pagesPerRow = (std::max<uint32_t>(bw, 1u) * 64u + pageW - 1u) / pageW;
++        y1 = std::max(y1, y0 + 1u);
++        begin = bp + (y0 / pageH) * pagesPerRow * 32u;
++        end = bp + ((y1 + pageH - 1u) / pageH) * pagesPerRow * 32u;
++    }
++
++    // The block range a display-sized frame record stands for: its displayed rows (the nominal extent; blockEnd is
++    // what its draws covered so far).
++    uint32_t wsFrameNominalEnd(const WsFrame &f)
++    {
++        uint32_t begin = 0u, end = 0u;
++        wsRowBlocks(f.blockBegin, f.fbw, f.psm, 0u, std::max(g_ws.dispRows, 1u), begin, end);
++        return end;
++    }
++
++    // Do these blocks hold frame pixels? A display-sized frame drawn in this or the previous latch, one displayed and
++    // not redrawn since (at 30 frames/s the buffer on screen was drawn two latches ago; a frozen frame stays on screen
++    // while the game draws the next one from it), or a copy / capture of frame pixels (WsCopy). A hit keeps the
++    // frozen frame / copy trusted while the game keeps reading it.
++    bool wsBlocksHoldFrame(uint32_t begin, uint32_t end)
++    {
++        WsState &s = g_ws;
++        bool hit = false;
++        for (WsFrame &f : s.frames)
++        {
++            if (!f.used || !(begin < f.blockEnd && f.blockBegin < end))
++                continue;
++            if (f.lastDraw + 2u > s.latches)
++                hit = true;
++            else if (f.shownSinceDraw && std::max(f.lastDraw, f.lastRead) + kWsStaleLatches > s.latches)
++            {
++                f.lastRead = s.latches;
++                hit = true;
++            }
++        }
++        for (WsCopy &c : s.copies)
++        {
++            if (!c.used || !(begin < c.blockEnd && c.blockBegin < end))
++                continue;
++            if (c.touched + kWsStaleLatches > s.latches)
++            {
++                c.touched = s.latches;
++                hit = true;
++            }
++            else
++                c.used = false;
++        }
++        return hit;
++    }
++
++    // Does a texture read frame pixels? (Block ranges, rows rounded to whole pages: an over-estimate only keeps a
++    // primitive unsqueezed.)
++    bool wsReadsFrame(const GSTex0Reg &t)
++    {
++        const uint32_t width = (t.tbw != 0u ? t.tbw : 1u) * 64u;
++        const uint32_t rows = 1u << std::min<uint32_t>(t.th, 10u);
++        const uint64_t bytes = static_cast<uint64_t>(width) * rows * wsBitsPerPixel(t.psm) / 8u;
++        const uint64_t begin = t.tbp0, end = begin + std::max<uint64_t>(1u, (bytes + 255u) / 256u);
++        return wsBlocksHoldFrame(static_cast<uint32_t>(begin), static_cast<uint32_t>(std::min<uint64_t>(end, 0xFFFFFFFFu)));
++    }
++
++    // These blocks now hold a copy / capture of frame pixels (a BITBLT out of a frame buffer, or a textured draw that
++    // read frame pixels into a render target): later draws sampling them are kept like frame-buffer reads.
++    void wsAddCopy(uint32_t begin, uint32_t end)
++    {
++        WsState &s = g_ws;
++        if (end <= begin)
++            return;
++        for (WsCopy &c : s.copies)
++        {
++            if (c.used && begin <= c.blockEnd && c.blockBegin <= end) // overlapping or adjacent: one capture, grown
++            {
++                c.blockBegin = std::min(c.blockBegin, begin);
++                c.blockEnd = std::max(c.blockEnd, end);
++                c.touched = s.latches;
++                return;
++            }
++        }
++        int pick = 0; // a free slot, else the least recently used one
++        for (int i = 1; i < kWsCopies; ++i)
++            if (s.copies[pick].used && (!s.copies[i].used || s.copies[i].touched < s.copies[pick].touched))
++                pick = i;
++        WsCopy &c = s.copies[pick];
++        c.used = true;
++        c.blockBegin = begin;
++        c.blockEnd = end;
++        c.touched = s.latches;
++    }
++
++    // Other data (an uploaded texture, 3D rendered to texture) overwrote these blocks: no copy of frame pixels there.
++    void wsForgetCopies(uint32_t begin, uint32_t end)
++    {
++        for (WsCopy &c : g_ws.copies)
++            if (c.used && begin < c.blockEnd && c.blockBegin < end)
++                c.used = false;
++    }
++
++    // Other data (an uploaded texture, a render target of another width) overwrote these blocks: a frame record
++    // there that is not being drawn (not drawn in this or the last latch) no longer stands for a frame buffer.
++    void wsForgetStaleFrames(uint32_t begin, uint32_t end)
++    {
++        WsState &s = g_ws;
++        for (int i = 0; i < kWsFrames; ++i)
++        {
++            WsFrame &f = s.frames[i];
++            if (!f.used || f.lastDraw + 2u > s.latches || !(begin < wsFrameNominalEnd(f) && f.blockBegin < end))
++                continue;
++            f = WsFrame{};
++            if (s.lastFrame == i)
++                s.lastFrame = -1;
++        }
++    }
++
++    // The blocks of its frame buffer one primitive draws into: the rows its vertices cover inside the scissor.
++    void wsDrawnBlocks(const GSPrimitiveBatch &batch, int n, uint32_t &begin, uint32_t &end)
++    {
++        const GSContext &c = batch.state.context;
++        const float ofy = static_cast<float>(c.xyoffset.ofy) / 16.0f;
++        float y0 = 1.0e30f, y1 = -1.0e30f;
++        for (int i = 0; i < n; ++i)
++        {
++            y0 = std::min(y0, batch.vertices[static_cast<size_t>(i)].y - ofy);
++            y1 = std::max(y1, batch.vertices[static_cast<size_t>(i)].y - ofy);
++        }
++        const float top = static_cast<float>(c.scissor.y0), bottom = static_cast<float>(c.scissor.y1) + 1.0f;
++        const uint32_t r0 = static_cast<uint32_t>(std::floor(std::clamp(y0, top, bottom)));
++        const uint32_t r1 = static_cast<uint32_t>(std::ceil(std::clamp(y1, top, bottom)));
++        wsRowBlocks(c.frame.fbp * 32u, c.frame.fbw, c.frame.psm, r0, r1, begin, end);
++    }
++
++    uint8_t wsClassify(const GSPrimitiveBatch &batch, bool fullWidth, int n)
++    {
++        const WsState &s = g_ws;
++        const GSContext &c = batch.state.context;
++        const GSPrimReg &p = batch.state.prim;
++        if (s.path == 1u)
++            return g_wsModeA ? kWs3dKept : kWs3dSqueezed;
++        if (p.tme)
++        {
++            if (wsReadsFrame(c.tex0))
++                return kWsRtRead;
++            if (s.overlay)
++                return kWsOverlay;
++            const uint64_t t = c.test; // ATE, ATST NEVER, AFAIL FB_ONLY, ZTE, ZTST ALWAYS: the background cells
++            const bool bg = (t & 1u) != 0u && ((t >> 1) & 7u) == 0u && ((t >> 12) & 3u) == 1u && ((t >> 16) & 1u) != 0u &&
++                            ((t >> 17) & 3u) == 1u;
++            return bg ? kWsBg : kWsScene2d;
++        }
++        // Untextured 3D the EE projects itself: the line renderer 0x3767B8 (particle sparks 0x242880, 0x218708, ...)
++        // sends LINEs over PATH2 during the 3D pass, projected with the camera's screen scale (reference space in
++        // mode b, like PATH1). Every 2D fill, grid cell, fade and letterbox has one Z for all its vertices (2d.txt;
++        // a SPRITE is flat in Z anyway).
++        bool ee3d = p.type == GS_PRIM_POINT || p.type == GS_PRIM_LINE || p.type == GS_PRIM_LINESTRIP;
++        if (!ee3d && p.type != GS_PRIM_SPRITE)
++            for (int i = 1; i < n && !ee3d; ++i)
++                ee3d = batch.vertices[static_cast<size_t>(i)].z != batch.vertices[0].z;
++        if (ee3d)
++            return kWs3dEe;
++        if (!s.overlay)
++            return kWsFill;
++        // Overlay: kept only when full width and one colour (fades, flashes, letterbox: 2d.txt rule 5). Gradient
++        // panels and the rest are squeezed with the menu art (rule 6). A SPRITE takes one vertex's colour.
++        bool flat = p.type == GS_PRIM_SPRITE || !p.iip;
++        if (!flat)
++        {
++            flat = true;
++            const GSVertex &v0 = batch.vertices[0];
++            for (int i = 1; i < n && flat; ++i)
++            {
++                const GSVertex &v = batch.vertices[static_cast<size_t>(i)];
++                flat = v.r == v0.r && v.g == v0.g && v.b == v0.b && v.a == v0.a;
++            }
++        }
++        return fullWidth && flat ? kWsFill : kWsOverlay;
++    }
++
++    // GS thread, under m_stateMutex: one primitive's batch, before the backend gets it.
++    void wsProcessBatch(GSPrimitiveBatch &batch)
++    {
++        WsState &s = g_ws;
++        const GSContext &c = batch.state.context;
++        const GSPrimReg &p = batch.state.prim;
++        const int n = std::min<int>(batch.vertexCount, 3);
++        if (s.dispFbw == 0u || c.frame.fbw != s.dispFbw || c.frame.psm >= 0x30u)
++        {
++            if (c.frame.psm < 0x30u && n > 0)
++            {
++                // Render to texture. A textured 2D draw that reads frame pixels writes frame pixels (a capture of
++                // the frame, a blur / transition buffer): drawn while the squeeze is on, those are anamorphic and
++                // its target becomes a copy, so drawing that back onto the screen later is kept, not squeezed a
++                // second time (4:3 pixels there are squeezed again like any texture). 3D rendered there replaces
++                // such pixels, and a frame record over these blocks that is not being drawn is gone.
++                uint32_t begin = 0u, end = 0u;
++                wsDrawnBlocks(batch, n, begin, end);
++                if (p.tme && s.path != 1u && wsReadsFrame(c.tex0))
++                {
++                    if (s.drawWide)
++                        wsAddCopy(begin, end);
++                    else
++                        wsForgetCopies(begin, end);
++                }
++                else if (s.path == 1u)
++                    wsForgetCopies(begin, end);
++                wsForgetStaleFrames(begin, end);
++            }
++            if (s.drawWide)
++                ++s.counts[kWsOffscreen];
++            return;
++        }
++        WsFrame &f = wsFrameFor(c);
++        if (f.shownSinceDraw && f.newFrame()) // its first draw since it was displayed: a new frame in this buffer
++            ++s.logFrames;
++        f.lastDraw = s.latches;
++        {
++            // Rows drawn, in whole pages, at most the display's height (a stray large scissor must not make the
++            // textures above the frame buffers look like frame-buffer reads).
++            uint32_t rows = ((static_cast<uint32_t>(c.scissor.y1) + 1u + 31u) / 32u) * 32u;
++            if (s.dispRows != 0u)
++                rows = std::min(rows, ((s.dispRows + 31u) / 32u) * 32u);
++            const uint64_t bytes = static_cast<uint64_t>(c.frame.fbw) * 64u * rows * wsBitsPerPixel(c.frame.psm) / 8u;
++            f.blockEnd = std::max<uint32_t>(f.blockEnd, f.blockBegin + static_cast<uint32_t>(bytes / 256u));
++        }
++        const float ofx = static_cast<float>(c.xyoffset.ofx) / 16.0f;
++        const GSScissorReg &sc = c.scissor;
++        // The screen: the displayed width from frame column 0 (DISPFB DBX is 0 here); before a display is known, the
++        // scissor. In every captured frame both are 0..511 (centre GS x 2048). The display rather than each draw's
++        // scissor, so 2D drawn under a narrower scissor (text clipped to its box) stays aligned with the rest.
++        const float screenLeft = s.dispWidth > 0.0f ? 0.0f : static_cast<float>(sc.x0);
++        const float screenRight = s.dispWidth > 0.0f ? s.dispWidth : static_cast<float>(sc.x1) + 1.0f;
++        const bool scissorFull = static_cast<float>(sc.x0) <= screenLeft + 2.0f && static_cast<float>(sc.x1) + 1.0f >= screenRight - 2.0f;
++        // The primitive's extent, only where a decision needs it (untextured 2D: fills and the phase markers), not
++        // for the bulk of a frame (VU1 3D, textured 2D under a decision already made).
++        const bool untextured2d = !p.tme && s.path != 1u;
++        const bool phaseMarker = untextured2d && p.type == GS_PRIM_SPRITE;
++        bool fullWidth = false;
++        if (scissorFull && (phaseMarker || (untextured2d && !s.decided)))
++        {
++            float x0 = 1.0e30f, x1 = -1.0e30f;
++            for (int i = 0; i < n; ++i)
++            {
++                x0 = std::min(x0, batch.vertices[static_cast<size_t>(i)].x - ofx);
++                x1 = std::max(x1, batch.vertices[static_cast<size_t>(i)].x - ofx);
++            }
++            fullWidth = x0 <= screenLeft + 0.5f && x1 >= screenRight - 0.5f;
++        }
++        bool fullHeight = false;
++        if (phaseMarker && fullWidth)
++        {
++            const float ofy = static_cast<float>(c.xyoffset.ofy) / 16.0f;
++            const float y0 = std::min(batch.vertices[0].y, batch.vertices[1].y) - ofy;
++            const float y1 = std::max(batch.vertices[0].y, batch.vertices[1].y) - ofy;
++            fullHeight = y0 <= static_cast<float>(sc.y0) + 0.5f && y1 >= static_cast<float>(sc.y1) + 0.5f;
++        }
++        if (fullHeight)
++        {
++            const uint64_t t = c.test;
++            const bool ate = (t & 1u) != 0u;
++            const uint32_t atst = static_cast<uint32_t>((t >> 1) & 7u), afail = static_cast<uint32_t>((t >> 12) & 3u);
++            if (ate && atst == 1u && !s.overlay && !f.bgSeen && !f.image)
++            {
++                // The frame-start colour clear (TEST 0x30003), only before the frame has content: a full-screen
++                // flash / fade sprite with this TEST later in the frame must not restart the phase or drop the
++                // frame's background coverage.
++                s.overlay = false;
++                s.decided = false;
++                if (f.newFrame())
++                    ++s.logFrames;
++            }
++            else if (ate && atst == 0u && afail == 2u && !s.overlay)
++            {
++                s.overlay = true; // the overlay's Z clear (TEST 0x32001: ATST NEVER, AFAIL ZB_ONLY)
++                s.decided = false;
++            }
++        }
++        f.wide = s.drawWide; // after a frame start (which clears it): only draws make a frame wide
++        if (!s.drawWide)
++        {
++            ++s.counts[kWsNotWide];
++            return;
++        }
++        if (!s.decided)
++        {
++            s.cls = wsClassify(batch, fullWidth, n);
++            s.decided = true;
++        }
++        ++s.counts[s.cls];
++        if (s.cls == kWsRtRead)
++        {
++            // Frame pixels copied into a display-sized buffer (one not displayed, e.g. a capture kept for a pause
++            // backdrop, is not a frame for long): a copy, so drawing it back later is kept too.
++            uint32_t begin = 0u, end = 0u;
++            wsDrawnBlocks(batch, n, begin, end);
++            wsAddCopy(begin, end);
++        }
++        if (!wsSqueezes(s.cls))
++            return;
++        // x' = cx + k (x - cx) about the screen centre (OFX / 16 + the centre of the screen columns above), rounded to
++        // the GS's 1/16 pixel (std::round: the GS worker may be in VU1's round-toward-zero mode).
++        const float cx = ofx + (screenLeft + screenRight) * 0.5f;
++        float nx0 = 1.0e30f, nx1 = -1.0e30f;
++        for (int i = 0; i < n; ++i)
++        {
++            float &x = batch.vertices[static_cast<size_t>(i)].x;
++            x = std::round((cx + kWsSqueeze * (x - cx)) * 16.0f) / 16.0f;
++            nx0 = std::min(nx0, x - ofx);
++            nx1 = std::max(nx1, x - ofx);
++        }
++        if (!scissorFull)
++        {
++            // A scissor narrower than the screen clips this 2D to a box drawn in the same space: squeeze it with the
++            // draw (window columns, outward to whole pixels). A full-screen scissor stays: mode b's 3D fills it.
++            const float wcx = (screenLeft + screenRight) * 0.5f;
++            const float left = std::floor(wcx + kWsSqueeze * (static_cast<float>(sc.x0) - wcx));
++            const float right = std::ceil(wcx + kWsSqueeze * (static_cast<float>(sc.x1) + 1.0f - wcx)) - 1.0f;
++            GSScissorReg &out = batch.state.context.scissor;
++            out.x0 = static_cast<uint16_t>(std::clamp(left, 0.0f, 2047.0f));
++            out.x1 = static_cast<uint16_t>(std::clamp(right, static_cast<float>(out.x0), 2047.0f));
++        }
++        if (s.cls == kWsBg)
++        {
++            if (!f.bgSeen)
++            {
++                f.bgSeen = true;
++                f.bgMin = nx0;
++                f.bgMax = nx1;
++            }
++            else
++            {
++                f.bgMin = std::min(f.bgMin, nx0);
++                f.bgMax = std::max(f.bgMax, nx1);
++            }
++        }
++    }
++
++    // GS thread, under m_stateMutex, at TRXDIR: a transfer (host -> local IMAGE, or local -> local BITBLT).
++    //  - Into a display-sized frame buffer (its displayed rows): texture data (an IPU movie picture uploaded straight
++    //    into it, 16x16 macroblocks; a copy from texture memory) cannot be squeezed. Once such writes covered half the
++    //    displayed area since the frame start, the frame is shown 4:3 (a small upload into a wide 3D frame is not a
++    //    reason to show that frame squashed). A copy of frame pixels (from a frame buffer or a WsCopy) keeps the
++    //    squeeze state of its source.
++    //  - Elsewhere: a copy of frame pixels makes its destination a WsCopy; other data written there ends one, and
++    //    ends a frame record over those blocks that is not being drawn (the memory was given to textures).
++    void wsOnTransfer(const GSBitBltBuf &b, const GSTrxPos &pos, const GSTrxReg &reg, uint32_t direction)
++    {
++        WsState &s = g_ws;
++        if (direction != 0u && direction != 2u)
++            return;
++        uint32_t dBegin = 0u, dEnd = 0u;
++        wsRowBlocks(b.dbp, b.dbw, b.dpsm, pos.dsay, static_cast<uint32_t>(pos.dsay) + reg.rrh, dBegin, dEnd);
++        bool fromFrame = false;
++        const WsFrame *source = nullptr;
++        if (direction == 2u)
++        {
++            uint32_t sBegin = 0u, sEnd = 0u;
++            wsRowBlocks(b.sbp, b.sbw, b.spsm, pos.ssay, static_cast<uint32_t>(pos.ssay) + reg.rrh, sBegin, sEnd);
++            fromFrame = wsBlocksHoldFrame(sBegin, sEnd);
++            for (const WsFrame &f : s.frames)
++                if (f.used && b.sbw == f.fbw && b.sbp >= f.blockBegin && b.sbp < f.blockEnd)
++                    source = &f;
++        }
++        bool intoFrame = false;
++        for (WsFrame &f : s.frames)
++        {
++            if (!f.used)
++                continue;
++            // Into its displayed rows: with its own layout, or with another one while it is being drawn (a stale
++            // record under another layout is ended below instead).
++            const uint32_t nominalEnd = wsFrameNominalEnd(f);
++            const bool sameLayout = b.dbw == f.fbw && b.dbp >= f.blockBegin && b.dbp < nominalEnd;
++            const bool liveOverlap = f.lastDraw + 2u > s.latches && dBegin < nominalEnd && f.blockBegin < dEnd;
++            if (!sameLayout && !liveOverlap)
++                continue;
++            intoFrame = true;
++            if (f.shownSinceDraw && f.newFrame())
++                ++s.logFrames;
++            f.lastDraw = s.latches;
++            if (fromFrame)
++                f.wide = source ? source->wide : s.drawWide;
++            else
++            {
++                f.imageArea += static_cast<uint32_t>(reg.rrw) * reg.rrh;
++                const float displayed = std::max(s.dispWidth, 1.0f) * static_cast<float>(std::max(s.dispRows, 1u));
++                if (2.0f * static_cast<float>(f.imageArea) >= displayed)
++                    f.image = true;
++            }
++        }
++        if (intoFrame)
++            return;
++        wsForgetCopies(dBegin, dEnd);
++        if (!fromFrame)
++            wsForgetStaleFrames(dBegin, dEnd);
++        else if (s.drawWide) // anamorphic frame pixels (4:3 ones are squeezed like any texture when drawn back)
++            wsAddCopy(dBegin, dEnd);
++    }
++
++    // GS thread, under m_stateMutex: the EE's own frame buffer clear (sceGsSwapDBuff and the like): a frame start.
++    void wsOnClear(const GSContext &c)
++    {
++        if (WsFrame *f = wsFindFrame(c.frame.fbp, c.frame.fbw))
++            if (f->newFrame())
++                ++g_ws.logFrames;
++        g_ws.overlay = false;
++        g_ws.decided = false;
++    }
++
++    // GS thread (or the thread latching inline), under m_stateMutex: how the frame latched now is shown. Resets the
++    // phase (a new frame follows) and prints the PS2X_WS_LOG line.
++    GsPresentWide wsLatch(const GSPresentationRequest &r)
++    {
++        WsState &s = g_ws;
++        GsPresentWide out{};
++        ++s.latches;
++        const bool c1 = (r.pmode & 1u) != 0u, c2 = (r.pmode & 2u) != 0u;
++        if (c1 || c2)
++        {
++            const uint64_t dispfb = c2 ? r.dispfb2 : r.dispfb1;
++            const uint64_t display = c2 ? r.display2 : r.display1;
++            const uint32_t fbp = static_cast<uint32_t>(dispfb & 0x1FFu), fbw = static_cast<uint32_t>((dispfb >> 9) & 0x3Fu);
++            s.dispFbw = fbw;
++            const uint32_t rows = static_cast<uint32_t>((display >> 44) & 0x7FFu) + 1u;
++            if (rows != s.dispRows)
++            {
++                s.dispRows = rows; // another display mode: frame buffer extents are measured again
++                for (WsFrame &f : s.frames)
++                    f.blockEnd = f.blockBegin;
++            }
++            // The displayed width in frame pixels (the CRTC's (DW + 1) / (MAGH + 1)), at most the frame's width.
++            const uint32_t dw = static_cast<uint32_t>((display >> 32) & 0xFFFu) + 1u;
++            const uint32_t magh = static_cast<uint32_t>((display >> 23) & 0xFu) + 1u;
++            const float width = static_cast<float>(std::clamp<uint32_t>(dw / magh, 64u, std::max<uint32_t>(64u, fbw * 64u)));
++            s.dispWidth = width;
++            if (WsFrame *f = wsFindFrame(fbp, fbw))
++            {
++                f->shownSinceDraw = true;
++                out.wide = f->wide && !f->image;
++                if (out.wide && g_wsFit == 1)
++                {
++                    // Crop to the columns the painted background covers, symmetric about the screen centre (the
++                    // picture stays centred), between the 4:3 width and the whole frame; smoothed over a few frames.
++                    const float halfMax = width * 0.5f, halfMin = halfMax * kWsSqueeze;
++                    float target = halfMax;
++                    if (f->bgSeen)
++                    {
++                        const float left = std::max(0.0f, f->bgMin), right = std::min(width, f->bgMax);
++                        target = std::clamp(std::min(halfMax - left, right - halfMax), halfMin, halfMax);
++                    }
++                    // Narrower at once (a scene cut, the camera reaching the painting's edge: no black strip shows),
++                    // wider eased (coverage only grows smoothly while the painting's edge is on screen: no jitter).
++                    if (!s.lastShownWide || s.fitHalf <= 0.0f || target < s.fitHalf)
++                        s.fitHalf = target;
++                    else
++                    {
++                        s.fitHalf += (target - s.fitHalf) * 0.2f;
++                        if (std::fabs(target - s.fitHalf) < 0.25f)
++                            s.fitHalf = target;
++                    }
++                    out.u0 = (halfMax - s.fitHalf) / width;
++                    out.u1 = (halfMax + s.fitHalf) / width;
++                }
++            }
++        }
++        if (!out.wide)
++            s.fitHalf = 0.0f;
++        s.lastShownWide = out.wide;
++        s.overlay = false;
++        s.decided = false;
++        if (g_wsLog)
++        {
++            ++s.logLatches;
++            if (out.wide)
++                ++s.logWide;
++            s.logShownSum += out.wide ? static_cast<double>(out.u1 - out.u0) : 0.0;
++            const auto now = std::chrono::steady_clock::now();
++            const double secs = std::chrono::duration<double>(now - s.logSince).count();
++            if (secs >= 5.0)
++            {
++                // Per drawn frame (frame starts in display-sized buffers), not per latch: the field runs at 30.
++                const double frames = static_cast<double>(std::max<uint64_t>(1u, s.logFrames));
++                char line[720];
++                int at = std::snprintf(line, sizeof(line), "[ws] %.1f s: %llu latches, %llu frames drawn, %llu shown 16:9 (avg width shown %.0f%%), EE %s; per frame:",
++                                       secs, static_cast<unsigned long long>(s.logLatches), static_cast<unsigned long long>(s.logFrames),
++                                       static_cast<unsigned long long>(s.logWide),
++                                       s.logWide ? 100.0 * s.logShownSum / static_cast<double>(s.logWide) : 0.0,
++                                       g_wsEeWide.load(std::memory_order_relaxed) ? "wide" : "4:3");
++                for (int i = 0; i < kWsClassCount && at > 0 && at < static_cast<int>(sizeof(line)); ++i)
++                    at += std::snprintf(line + at, sizeof(line) - static_cast<size_t>(at), "%s %s %.1f", i ? "," : "", kWsClassNames[i],
++                                        static_cast<double>(s.counts[i]) / frames);
++                std::fprintf(stderr, "%s\n", line);
++                std::fill(std::begin(s.counts), std::end(s.counts), 0u);
++                s.logLatches = s.logWide = s.logFrames = 0u;
++                s.logShownSum = 0.0;
++                s.logSince = now;
++            }
++        }
++        return out;
++    }
++
++    // EE thread, once per vblank (GS::asyncVsync): the 16:9 decision for the frames drawn from now on. On when the
++    // main camera's projection was built in 2 of the last 6 vblanks (3D at >= ~20 frames/s, a lone call from a 2D
++    // screen does not count: the 2-frame debounce), off after 20 vblanks without one (a loading stall keeps it).
++    void wsEeVsync()
++    {
++        static uint32_t s_lastCount = 0u, s_history = 0u;
++        const uint32_t count = g_wsMainProjections.load(std::memory_order_relaxed);
++        s_history = (s_history << 1) | (count != s_lastCount ? 1u : 0u);
++        s_lastCount = count;
++        bool wide = g_wsEeWide.load(std::memory_order_relaxed);
++        if (!wide && std::popcount(s_history & 0x3Fu) >= 2)
++            wide = true;
++        else if (wide && (s_history & 0xFFFFFu) == 0u)
++            wide = false;
++        g_wsEeWide.store(wide, std::memory_order_relaxed);
++    }
++}
++
++// ---- RAIDOU: 16:9 mode API (gs_widescreen.h) ----
++bool ps2xWidescreen()
++{
++    static const bool on = wsEnvIs("PS2X_WIDESCREEN", '1');
++    return on;
++}
++
++float ps2xWideAspect()
++{
++    return kWsAspect;
++}
++
++float ps2xWideSqueeze()
++{
++    return kWsSqueeze;
++}
++
++bool ps2xWidescreenModeA()
++{
++    static const bool a = wsEnvIs("PS2X_WIDESCREEN_MODE", 'a') || wsEnvIs("PS2X_WIDESCREEN_MODE", 'A');
++    return a;
++}
++
++int ps2xWidescreenFit()
++{
++    static const int fit = wsEnvIs("PS2X_WIDESCREEN_FIT", '1') ? 1 : 0;
++    return fit;
++}
++
++void ps2xWsNoteMainProjection()
++{
++    g_wsMainProjections.fetch_add(1u, std::memory_order_relaxed);
++}
++
++bool ps2xWsEeWide()
++{
++    return g_wsEeWide.load(std::memory_order_relaxed);
++}
++
++void ps2GsNoteGifPath(uint8_t path)
++{
++    t_wsNextGifPath = path;
++}
++
++GsPresentWide gsPresentLatchedWide()
++{
++    std::lock_guard<std::mutex> lock(g_wsCpuSlotMutex);
++    return g_wsCpuSlot;
++}
++
+ 
+ GS::GS()
+     : m_backend(std::make_unique<GSCpuBackend>())
+@@ -111,6 +954,778 @@ GS::GS()
      reset();
  }
  
@@ -10245,6 +11101,7 @@ index 9281d5f..4274619 100644
 +        kAsyncWriteRegister = 3,
 +        kAsyncClearContext = 4,
 +        kAsyncPresentLatch = 5,
++        kAsyncWsState = 6, // RAIDOU: 16:9 mode: the EE's per-vblank decision for the draws after it (args[0] = wide)
 +    };
 +    // RAIDOU: the displayed frame is latched at each vblank, in order with the GS work (on the GS thread when it
 +    // runs), with the display registers as they were at that vblank. The host window thread used to latch whenever
@@ -10843,11 +11700,19 @@ index 9281d5f..4274619 100644
 +            switch (header.kind)
 +            {
 +            case kAsyncGifPacket:
++                if (g_wsEnabled) // RAIDOU: 16:9 mode: the packet's GIF path (queued with it)
++                    t_wsPacketPath = header.argCount != 0u ? static_cast<uint8_t>(header.args[0]) : uint8_t{0};
 +                processGIFPacketNow(payload, header.sizeBytes);
 +                break;
 +            case kAsyncNativePacked:
 +                processNativePackedGIFPacketNow(payload, header.sizeBytes);
 +                break;
++            case kAsyncWsState: // RAIDOU: 16:9 mode
++            {
++                std::lock_guard<std::recursive_mutex> stateLock(m_stateMutex);
++                wsSetDrawWide(header.args[0] != 0u);
++                break;
++            }
 +            case kAsyncUploadImage:
 +            {
 +                std::lock_guard<std::recursive_mutex> stateLock(m_stateMutex);
@@ -10857,6 +11722,8 @@ index 9281d5f..4274619 100644
 +            case kAsyncClearContext:
 +            {
 +                std::lock_guard<std::recursive_mutex> stateLock(m_stateMutex);
++                if (g_wsEnabled) // RAIDOU: 16:9 mode: a frame start
++                    wsOnClear(m_ctx[header.args[0] != 0u ? 1 : 0]);
 +                if (m_backend)
 +                    m_backend->ClearFramebuffer(m_ctx[header.args[0] != 0u ? 1 : 0], static_cast<uint32_t>(header.args[1]));
 +                break;
@@ -10864,6 +11731,8 @@ index 9281d5f..4274619 100644
 +            case kAsyncWriteRegister:
 +            {
 +                std::lock_guard<std::recursive_mutex> stateLock(m_stateMutex);
++                if (g_wsEnabled) // RAIDOU: 16:9 mode: EE register writes
++                    wsSetPath(0u);
 +                writeRegisterUnlocked(static_cast<uint8_t>(header.args[0]), header.args[1]);
 +                break;
 +            }
@@ -10918,6 +11787,23 @@ index 9281d5f..4274619 100644
 +        else
 +        {
 +            latchHostPresentationFrame();
++        }
++    }
++    if (g_wsEnabled && std::this_thread::get_id() != m_asyncThreadId)
++    {
++        // RAIDOU: 16:9 mode: this vblank's decision for the frames drawn from now on, queued right after the latch
++        // (the GS worker switches between two frames' work); inline GS: set at once.
++        wsEeVsync();
++        const bool wide = g_wsEeWide.load(std::memory_order_relaxed);
++        if (m_asyncThread.joinable() && m_asyncMode == 1)
++        {
++            const uint64_t arg = wide ? 1u : 0u;
++            asyncEnqueue(kAsyncWsState, &arg, 1u, nullptr, 0u);
++        }
++        else
++        {
++            std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++            wsSetDrawWide(wide);
 +        }
 +    }
 +    if (!m_asyncThread.joinable() || std::this_thread::get_id() == m_asyncThreadId)
@@ -10977,7 +11863,7 @@ index 9281d5f..4274619 100644
  void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
  {
      m_localMemoryStorage = vram;
-@@ -124,6 +916,7 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
+@@ -124,6 +1739,7 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
  
  void GS::reset()
  {
@@ -10985,7 +11871,30 @@ index 9281d5f..4274619 100644
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      std::memset(m_ctx, 0, sizeof(m_ctx));
      m_prim = {};
-@@ -197,6 +990,7 @@ GSContext &GS::activeContext()
+@@ -159,6 +1775,22 @@ void GS::reset()
+     m_preferredDisplaySourceFrame = {};
+     m_preferredDisplayDestFbp = 0;
+     m_hasPreferredDisplaySource = false;
++    if (g_wsEnabled)
++    {
++        // RAIDOU: 16:9 mode: frame records and phase start over (the EE decision and the log counters stay). The
++        // runtime has one GS; its state is g_ws.
++        for (WsFrame &f : g_ws.frames)
++            f = WsFrame{};
++        for (WsCopy &c : g_ws.copies)
++            c = WsCopy{};
++        g_ws.lastFrame = -1;
++        g_ws.overlay = false;
++        g_ws.decided = false;
++        g_ws.dispFbw = 0u;
++        g_ws.dispRows = 0u;
++        g_ws.dispWidth = 0.0f;
++        g_ws.fitHalf = 0.0f;
++    }
+     if (m_backend)
+     {
+         m_backend->Flush();
+@@ -197,6 +1829,7 @@ GSContext &GS::activeContext()
  
  void GS::snapshotVRAM()
  {
@@ -10993,7 +11902,7 @@ index 9281d5f..4274619 100644
      // Presentation/debug snapshots run outside m_stateMutex so the EE can keep
      // feeding the GS while a backend performs host-side conversion. Keep the
      // selected backend alive and unswappable for the duration of the call.
-@@ -225,6 +1019,7 @@ const uint8_t *GS::lockDisplaySnapshot(uint32_t &outSize)
+@@ -225,6 +1858,7 @@ const uint8_t *GS::lockDisplaySnapshot(uint32_t &outSize)
  
  GSDebugSnapshot GS::getDebugSnapshot() const
  {
@@ -11001,7 +11910,7 @@ index 9281d5f..4274619 100644
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
  
      GSDebugSnapshot snapshot{};
-@@ -265,6 +1060,7 @@ GSDebugSnapshot GS::getDebugSnapshot() const
+@@ -265,6 +1899,7 @@ GSDebugSnapshot GS::getDebugSnapshot() const
  
  std::vector<GSDebugHistoryEntry> GS::getDebugHistory() const
  {
@@ -11009,7 +11918,7 @@ index 9281d5f..4274619 100644
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
  
      std::vector<GSDebugHistoryEntry> out;
-@@ -279,6 +1075,7 @@ std::vector<GSDebugHistoryEntry> GS::getDebugHistory() const
+@@ -279,6 +1914,7 @@ std::vector<GSDebugHistoryEntry> GS::getDebugHistory() const
  
  void GS::clearDebugHistory()
  {
@@ -11017,7 +11926,7 @@ index 9281d5f..4274619 100644
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      m_debugHistoryWrite = 0;
      m_debugHistoryCount = 0;
-@@ -475,6 +1272,7 @@ void GS::recordPresentDebugEventUnlocked(uint32_t displayFbp, uint32_t sourceFbp
+@@ -475,6 +2111,7 @@ void GS::recordPresentDebugEventUnlocked(uint32_t displayFbp, uint32_t sourceFbp
  
  bool GS::getPreferredDisplaySource(GSFrameReg &outSource, uint32_t &outDestFbp) const
  {
@@ -11025,7 +11934,7 @@ index 9281d5f..4274619 100644
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      if (!m_hasPreferredDisplaySource)
      {
-@@ -526,6 +1324,7 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
+@@ -526,6 +2163,7 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
  
  void GS::latchHostPresentationFrame()
  {
@@ -11033,11 +11942,10 @@ index 9281d5f..4274619 100644
      GSPresentationRequest request{};
      {
          std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-@@ -539,19 +1338,73 @@ void GS::latchHostPresentationFrame()
+@@ -539,19 +2177,81 @@ void GS::latchHostPresentationFrame()
          }
          request = buildPresentationRequestUnlocked();
      }
--
 +    if (const LatchedDisplayRegs *regs = t_latchDisplayRegs)
 +    {
 +        request.pmode = regs->pmode;
@@ -11049,7 +11957,13 @@ index 9281d5f..4274619 100644
 +        request.bgcolor = regs->bgcolor;
 +        request.vsyncTick = regs->vsyncTick;
 +    }
-+
++    GsPresentWide wsLayout{}; // RAIDOU: 16:9 mode: how this latch's picture is shown (in GS order)
++    if (g_wsEnabled)
++    {
++        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++        wsLayout = wsLatch(request);
++    }
+ 
 +    {
 +        // RAIDOU-DEBUG: the game's own frame rate = how often the displayed frame buffer changes, per 5 s of
 +        // presents (one per vblank). "[display] 30 new frames/s" with 60 presents/s = the game draws at 30.
@@ -11098,6 +12012,8 @@ index 9281d5f..4274619 100644
 +                gsGlPresentSetLatchTimes(regs->vblankHostNs, regs->vblankIdealNs);
 +            else
 +                gsGlPresentSetLatchTimes(0, 0);
++            if (g_wsEnabled) // RAIDOU: 16:9 mode: the ring entry's aspect / crop
++                gsGlPresentSetLatchWide(wsLayout);
              frame = m_backend->Present(request);
 +            ringFrame = gsGlPresentTookFrame();
          }
@@ -11109,7 +12025,7 @@ index 9281d5f..4274619 100644
      const uint32_t displayFbp = frame.displayFbp;
      const uint32_t sourceFbp = frame.sourceFbp;
      const uint32_t width = frame.width;
-@@ -559,7 +1412,11 @@ void GS::latchHostPresentationFrame()
+@@ -559,7 +2259,17 @@ void GS::latchHostPresentationFrame()
      const bool usedPreferred = frame.usedPreferred;
      {
          std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
@@ -11119,19 +12035,37 @@ index 9281d5f..4274619 100644
 +        // size / frame buffer numbers are still this frame's (debug panel).
 +        if (!ringFrame)
 +            m_hostPresentationFrame = std::move(frame.pixels);
++        if (g_wsEnabled && !ringFrame)
++        {
++            // RAIDOU: 16:9 mode: the CPU latch slot's picture and its layout change together (CPU presenter).
++            std::lock_guard<std::mutex> wsLock(g_wsCpuSlotMutex);
++            g_wsCpuSlot = wsLayout;
++        }
          m_hostPresentationWidth = width;
          m_hostPresentationHeight = height;
          m_hostPresentationDisplayFbp = displayFbp;
-@@ -640,7 +1497,20 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
+@@ -640,7 +2350,34 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
  
  void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
  {
++    // RAIDOU: 16:9 mode: the GIF path the caller noted (ps2GsNoteGifPath), queued with the packet.
++    const uint8_t wsPath = g_wsEnabled ? std::exchange(t_wsNextGifPath, uint8_t{0}) : uint8_t{0};
 +    if (asyncActive(1u))
 +    {
 +        if (data && sizeBytes >= 16u)
-+            asyncEnqueue(kAsyncGifPacket, nullptr, 0u, data, sizeBytes);
++        {
++            if (g_wsEnabled)
++            {
++                const uint64_t arg = wsPath;
++                asyncEnqueue(kAsyncGifPacket, &arg, 1u, data, sizeBytes);
++            }
++            else
++                asyncEnqueue(kAsyncGifPacket, nullptr, 0u, data, sizeBytes);
++        }
 +        return;
 +    }
++    if (g_wsEnabled)
++        t_wsPacketPath = wsPath;
 +    processGIFPacketNow(data, sizeBytes);
 +}
 +
@@ -11140,10 +12074,12 @@ index 9281d5f..4274619 100644
 +    const auto raidouLockStart = std::chrono::steady_clock::now(); // RAIDOU-DEBUG
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
 +    g_raidouProfNs[6] += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - raidouLockStart).count();
++    if (g_wsEnabled) // RAIDOU: 16:9 mode
++        wsSetPath(std::exchange(t_wsPacketPath, uint8_t{0}));
      if (!data || sizeBytes < 16 || !m_backend)
          return;
  
-@@ -738,6 +1608,19 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+@@ -738,8 +2475,23 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
  }
  
  bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
@@ -11162,8 +12098,12 @@ index 9281d5f..4274619 100644
 +bool GS::processNativePackedGIFPacketNow(const uint8_t *data, uint32_t sizeBytes)
  {
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    if (g_wsEnabled) // RAIDOU: 16:9 mode: the native-packed GIF DMA is PATH3
++        wsSetPath(3u);
      if (!data || sizeBytes < 16u || !m_backend)
-@@ -784,6 +1667,15 @@ void GS::uploadImageNative(uint64_t bitbltbuf,
+         return false;
+ 
+@@ -784,6 +2536,15 @@ void GS::uploadImageNative(uint64_t bitbltbuf,
                             const uint8_t *data,
                             uint32_t sizeBytes)
  {
@@ -11179,7 +12119,7 @@ index 9281d5f..4274619 100644
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      uploadImageNativeUnlocked(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
  }
-@@ -1062,6 +1954,12 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
+@@ -1062,7 +2823,15 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
  
  void GS::writeRegister(uint8_t regAddr, uint64_t value)
  {
@@ -11190,9 +12130,85 @@ index 9281d5f..4274619 100644
 +        return;
 +    }
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    if (g_wsEnabled) // RAIDOU: 16:9 mode: EE register writes
++        wsSetPath(0u);
      writeRegisterUnlocked(regAddr, value);
  }
-@@ -1473,6 +2371,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+ 
+@@ -1155,6 +2924,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+         }
+         m_vtxCount = 0;
+         m_vtxIndex = 0;
++        wsInvalidate(); // RAIDOU: 16:9 mode: one decision per PRIM write
+         break;
+     }
+     case GS_REG_RGBAQ:
+@@ -1241,6 +3011,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+         t.csa = static_cast<uint8_t>((value >> 56) & 0x1F);
+         t.cld = static_cast<uint8_t>((value >> 61) & 0x7);
+         m_backend->LoadClut(t, m_texclut);
++        wsInvalidate(); // RAIDOU: 16:9 mode: texture changed (frame-buffer reads)
+         break;
+     }
+     case GS_REG_CLAMP_1:
+@@ -1280,6 +3051,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+         int ci = (regAddr == GS_REG_XYOFFSET_2) ? 1 : 0;
+         m_ctx[ci].xyoffset.ofx = static_cast<uint16_t>(value & 0xFFFF);
+         m_ctx[ci].xyoffset.ofy = static_cast<uint16_t>((value >> 32) & 0xFFFF);
++        wsInvalidate(); // RAIDOU: 16:9 mode
+         break;
+     }
+     case GS_REG_PRMODECONT:
+@@ -1288,6 +3060,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+         const GSPrimType type = m_primRegister.type;
+         m_prim = m_prmodecont ? m_primRegister : m_prmodeRegister;
+         m_prim.type = type;
++        wsInvalidate(); // RAIDOU: 16:9 mode
+         break;
+     }
+     case GS_REG_PRMODE:
+@@ -1299,6 +3072,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+             m_prim = m_prmodeRegister;
+             m_prim.type = type;
+         }
++        wsInvalidate(); // RAIDOU: 16:9 mode
+         break;
+     }
+     case GS_REG_TEXCLUT:
+@@ -1314,6 +3088,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+         m_ctx[ci].scissor.x1 = static_cast<uint16_t>((value >> 16) & 0x7FF);
+         m_ctx[ci].scissor.y0 = static_cast<uint16_t>((value >> 32) & 0x7FF);
+         m_ctx[ci].scissor.y1 = static_cast<uint16_t>((value >> 48) & 0x7FF);
++        wsInvalidate(); // RAIDOU: 16:9 mode
+         break;
+     }
+     case GS_REG_ALPHA_1:
+@@ -1328,6 +3103,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+     {
+         int ci = (regAddr == GS_REG_TEST_2) ? 1 : 0;
+         m_ctx[ci].test = value;
++        wsInvalidate(); // RAIDOU: 16:9 mode
+         break;
+     }
+     case GS_REG_FRAME_1:
+@@ -1338,6 +3114,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+         m_ctx[ci].frame.fbw = static_cast<uint32_t>((value >> 16) & 0x3F);
+         m_ctx[ci].frame.psm = static_cast<uint8_t>((value >> 24) & 0x3F);
+         m_ctx[ci].frame.fbmsk = static_cast<uint32_t>((value >> 32) & 0xFFFFFFFF);
++        wsInvalidate(); // RAIDOU: 16:9 mode
+         break;
+     }
+     case GS_REG_ZBUF_1:
+@@ -1384,6 +3161,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+     case GS_REG_TRXDIR:
+     {
+         m_trxdir = static_cast<uint32_t>(value & 0x3);
++        if (g_wsEnabled) // RAIDOU: 16:9 mode: transfers into a displayed frame buffer (IPU movie pictures)
++            wsOnTransfer(m_bitbltbuf, m_trxpos, m_trxreg, m_trxdir);
+ 
+         if (m_backend)
+         {
+@@ -1473,6 +3252,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
              m_privRegs->siglblid = (m_privRegs->siglblid & 0xFFFFFFFF00000000ULL) | lo;
              m_privRegs->csr.fetch_or(0x1);
          }
@@ -11200,7 +12216,7 @@ index 9281d5f..4274619 100644
          break;
      }
      case GS_REG_FINISH:
-@@ -1484,6 +2383,13 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1484,6 +3264,13 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
          }
          if (m_privRegs)
              m_privRegs->csr.fetch_or(0x2);
@@ -11214,7 +12230,7 @@ index 9281d5f..4274619 100644
          break;
      }
      case GS_REG_LABEL:
-@@ -1507,9 +2413,14 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
+@@ -1507,9 +3294,14 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
              m_privRegs->display1 = value;
          break;
      case 0x5b:
@@ -11229,7 +12245,7 @@ index 9281d5f..4274619 100644
      case 0x5c:
          if (m_privRegs)
              m_privRegs->display2 = value;
-@@ -1575,6 +2486,20 @@ void GS::vertexKick(bool drawing)
+@@ -1575,7 +3367,23 @@ void GS::vertexKick(bool drawing)
  
      if (drawing && m_backend)
      {
@@ -11248,9 +12264,12 @@ index 9281d5f..4274619 100644
 +            }
 +        }
          GSPrimitiveBatch batch = buildDrawBatch(needed);
++        if (g_wsEnabled) // RAIDOU: 16:9 mode: classify, squeeze the batch copy (never m_vtxQueue)
++            wsProcessBatch(batch);
          updatePreferredDisplaySourceForDraw(batch);
          m_backend->Submit(batch);
-@@ -1617,24 +2542,34 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
+         recordDrawDebugEventUnlocked(needed);
+@@ -1617,24 +3425,38 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
  
  bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
  {
@@ -11262,6 +12281,8 @@ index 9281d5f..4274619 100644
 +        return m_backend != nullptr;
 +    }
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    if (g_wsEnabled) // RAIDOU: 16:9 mode: a frame start
++        wsOnClear(m_ctx[(contextIndex != 0u) ? 1 : 0]);
      return m_backend && m_backend->ClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
  }
  
@@ -11269,6 +12290,8 @@ index 9281d5f..4274619 100644
  {
 +    asyncFence();
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    if (g_wsEnabled) // RAIDOU: 16:9 mode: a frame start
++        wsOnClear(activeContext());
      return m_backend && m_backend->ClearFramebuffer(activeContext(), rgba);
  }
  
@@ -11285,7 +12308,7 @@ index 9281d5f..4274619 100644
      if (!backend)
          backend = std::make_unique<GSCpuBackend>();
  
-@@ -1664,12 +2599,14 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
+@@ -1664,12 +3486,14 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
  
  uint32_t GS::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
  {
@@ -11300,7 +12323,7 @@ index 9281d5f..4274619 100644
      std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
      if (m_backend)
          m_backend->WriteVram(psm, base, bw, x, y, value);
-@@ -1704,6 +2641,13 @@ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
+@@ -1704,6 +3528,13 @@ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
  
  void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)
  {
@@ -11316,10 +12339,10 @@ index 9281d5f..4274619 100644
      if (m_hasPreferredDisplaySource && ctx.frame.fbp == m_preferredDisplayDestFbp)
 diff --git a/ps2xRuntime/src/lib/gs/gs_gl_backend.cpp b/ps2xRuntime/src/lib/gs/gs_gl_backend.cpp
 new file mode 100644
-index 0000000..4f99878
+index 0000000..ed4e68c
 --- /dev/null
 +++ b/ps2xRuntime/src/lib/gs/gs_gl_backend.cpp
-@@ -0,0 +1,2415 @@
+@@ -0,0 +1,2429 @@
 +// RAIDOU: OpenGL 3.3 GS backend. See include/runtime/gs/gs_gl_backend.h and NOTES.md ("GPU renderer").
 +//
 +// Model: GS local memory (the 4 MB `vram`) stays authoritative for everything the CPU side touches. Draws this
@@ -11950,6 +12973,7 @@ index 0000000..4f99878
 +    thread_local int64_t t_latchVblankHostNs = 0;
 +    thread_local int64_t t_latchVblankIdealNs = 0;
 +    thread_local bool t_presentTookFrame = false;
++    thread_local GsPresentWide t_latchWide{}; // RAIDOU: 16:9 mode (gsGlPresentSetLatchWide); default = 4:3, whole picture
 +
 +    int64_t steadyNowNs()
 +    {
@@ -13399,7 +14423,12 @@ index 0000000..4f99878
 +            entry.picture.width = 640u; // what the window draws without a frame (UploadFrame's black picture)
 +            entry.picture.height = 448u;
 +        }
-+        entry.picture.aspect = gsPresentDisplayAspect(entry.picture.width, entry.picture.height);
++        // RAIDOU: 16:9 mode: a frame drawn for 16:9 is shown at that aspect, cropped to [u0, u1] of its width with
++        // PS2X_WIDESCREEN_FIT (t_latchWide stays the 4:3 whole-picture default when the mode is off).
++        const GsPresentWide &wide = t_latchWide;
++        entry.picture.u0 = wide.u0;
++        entry.picture.u1 = wide.u1;
++        entry.picture.aspect = gsPresentDisplayAspect(entry.picture.width, entry.picture.height, wide.wide) * (wide.u1 - wide.u0);
 +        entry.displayFbp = meta.displayFbp;
 +        entry.gpuComposed = kind == kRingGpu;
 +        ringPublish(m_sync, slot, entry, kind, reason);
@@ -13491,14 +14520,17 @@ index 0000000..4f99878
 +
 +// ---- RAIDOU: GPU presenter API (gs_gl_backend.h) ----
 +
-+float gsPresentDisplayAspect(uint32_t width, uint32_t height)
++float gsPresentDisplayAspect(uint32_t width, uint32_t height, bool wide)
 +{
 +    // RAIDOU: the PS2 shows its 640x448 (or 512x448...) frame on a 4:3 screen, so pixels aren't square;
 +    // PS2X_ASPECT=raw keeps square pixels. (Moved here from ps2_runtime.cpp's present loop, same arithmetic.)
++    // 16:9 mode: a frame drawn for 16:9 (`wide`, only ever set with PS2X_WIDESCREEN=1) at ps2xWideAspect().
 +    static const bool s_rawAspect = []() { const char *e = std::getenv("PS2X_ASPECT"); return e && std::strcmp(e, "raw") == 0; }();
 +    const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, width));
 +    const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, height));
-+    return s_rawAspect ? srcWidth / srcHeight : 4.0f / 3.0f;
++    if (s_rawAspect)
++        return srcWidth / srcHeight;
++    return wide ? ps2xWideAspect() : 4.0f / 3.0f;
 +}
 +
 +bool gsGlPresenterConfigure(bool nearestFilter, bool boundRenderAhead)
@@ -13735,11 +14767,18 @@ index 0000000..4f99878
 +    t_presentTookFrame = false;
 +    return took;
 +}
++
++void gsGlPresentSetLatchWide(const GsPresentWide &layout)
++{
++    t_latchWide = layout; // RAIDOU: 16:9 mode
++}
 diff --git a/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp b/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
-index c0507c7..d2ab3f4 100644
+index c0507c7..bc46d29 100644
 --- a/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
 +++ b/ps2xRuntime/src/lib/gs/ps2_gif_arbiter.cpp
-@@ -2,6 +2,17 @@
+@@ -1,7 +1,19 @@
+ #include "runtime/gs/ps2_gif_arbiter.h"
++#include "runtime/gs/gs_widescreen.h" // RAIDOU: ps2GsNoteGifPath (16:9 mode)
  #include <algorithm>
  #include <cstring>
  
@@ -13757,7 +14796,7 @@ index c0507c7..d2ab3f4 100644
  GifArbiter::GifArbiter(ProcessPacketFn processFn)
      : m_processFn(std::move(processFn))
  {
-@@ -28,8 +39,15 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
+@@ -28,8 +40,15 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
      pkt.pathId = pathId;
      pkt.path2DirectHl = (pathId == GifPathId::Path2) && path2DirectHl;
      pkt.path3Image = (pathId == GifPathId::Path3) && isImagePacket(data, sizeBytes);
@@ -13775,7 +14814,7 @@ index c0507c7..d2ab3f4 100644
      m_queue.push_back(std::move(pkt));
  }
  
-@@ -38,19 +56,24 @@ void GifArbiter::drain()
+@@ -38,28 +57,47 @@ void GifArbiter::drain()
      if (!m_processFn)
          return;
  
@@ -13812,7 +14851,12 @@ index c0507c7..d2ab3f4 100644
  
      for (size_t i = 0; i < m_queue.size(); ++i)
      {
-@@ -60,6 +83,17 @@ void GifArbiter::drain()
+         auto &pkt = m_queue[i];
+         if (!pkt.data.empty())
+         {
++            // RAIDOU: 16:9 mode: GS::processGIFPacket (behind m_processFn, on this thread) takes the packet's path;
++            // ProcessPacketFn keeps its signature (public header). A thread-local store, read only in that mode.
++            ps2GsNoteGifPath(static_cast<uint8_t>(pkt.pathId));
              m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
          }
      }
@@ -14655,18 +15699,19 @@ index 37b6a4d..433aadb 100644
                 (ctrl & 0x8u);
          return stat;
 diff --git a/ps2xRuntime/src/lib/ps2_runtime.cpp b/ps2xRuntime/src/lib/ps2_runtime.cpp
-index 45cb9d2..64a7662 100644
+index 45cb9d2..e623174 100644
 --- a/ps2xRuntime/src/lib/ps2_runtime.cpp
 +++ b/ps2xRuntime/src/lib/ps2_runtime.cpp
-@@ -5,6 +5,7 @@
+@@ -5,6 +5,8 @@
  #include "game_overrides.h"
  #include "ps2_runtime_macros.h"
  #include "runtime/gs/gs_frontend.h"
 +#include "runtime/gs/gs_gl_backend.h"
++#include "runtime/gs/gs_widescreen.h" // RAIDOU: 16:9 mode (window size, presenter layout)
  #include "runtime/ee_scheduler.h"
  #include "ThreadNaming.h"
  #include "Kernel/Stubs/Audio.h"
-@@ -12,6 +13,7 @@
+@@ -12,6 +14,7 @@
  #include "Kernel/Stubs/MPEG.h"
  #include "ps2_host_backend.h"
  #include "ps2_iop_host.h"
@@ -14674,7 +15719,7 @@ index 45cb9d2..64a7662 100644
  #include "ps2x/iop/iop_subsystem.h"
  
  #include <iostream>
-@@ -26,6 +28,9 @@
+@@ -26,6 +29,9 @@
  #include <thread>
  #include <unordered_map>
  #include <sstream>
@@ -14684,7 +15729,7 @@ index 45cb9d2..64a7662 100644
  
  namespace ps2_stubs
  {
-@@ -46,8 +51,9 @@ static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x
+@@ -46,9 +52,36 @@ static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x
  static constexpr int HOST_WINDOW_WIDTH = 960;
  static constexpr int HOST_WINDOW_HEIGHT = 544;
  #else
@@ -14694,9 +15739,36 @@ index 45cb9d2..64a7662 100644
 +static constexpr int HOST_WINDOW_WIDTH = 1280;
 +static constexpr int HOST_WINDOW_HEIGHT = 960;
  #endif
++
++// RAIDOU: the window's initial size: 1280x960 (4:3), 1600x900 in the 16:9 mode (PS2X_WIDESCREEN=1; fits a 1080p
++// screen with title bar and task bar); PS2X_WINDOW=WxH (e.g. 1920x1080) overrides either.
++static void hostWindowSize(int &width, int &height)
++{
++    width = HOST_WINDOW_WIDTH;
++    height = HOST_WINDOW_HEIGHT;
++#if !defined(PLATFORM_VITA)
++    if (ps2xWidescreen())
++    {
++        width = 1600;
++        height = 900;
++    }
++    if (const char *e = std::getenv("PS2X_WINDOW"); e && *e)
++    {
++        int w = 0, h = 0;
++        if (std::sscanf(e, "%dx%d", &w, &h) == 2 && w >= 320 && h >= 200 && w <= 16384 && h <= 16384)
++        {
++            width = w;
++            height = h;
++        }
++        else
++            std::fprintf(stderr, "[window] PS2X_WINDOW=%s is not WxH (e.g. 1920x1080): %dx%d\n", e, width, height);
++    }
++#endif
++}
  struct ElfHeader
  {
-@@ -90,7 +96,13 @@ namespace
+     uint32_t magic;
+@@ -90,7 +123,13 @@ namespace
      constexpr uint32_t kGuestHeapDefaultBase = 0x00100000u;
      constexpr uint32_t kGuestHeapDefaultAlignment = 16u;
      constexpr uint32_t kGuestHeapSafetyPad = 0x1000u;
@@ -14711,7 +15783,7 @@ index 45cb9d2..64a7662 100644
  
      constexpr uint32_t COP0_CAUSE_EXCCODE_MASK = 0x0000007Cu;
      constexpr uint32_t COP0_CAUSE_BD = 0x80000000u;
-@@ -373,6 +385,202 @@ namespace
+@@ -373,6 +412,207 @@ namespace
      }
  }
  
@@ -14911,10 +15983,15 @@ index 45cb9d2..64a7662 100644
 +
 +extern std::atomic<bool> g_raidouVblankLatch; // gs_frontend.cpp: frames are latched at the EE's vblank
 +
++// RAIDOU: 16:9 mode: the layout of the picture UploadFrame put in the frame texture, read together with its pixels
++// (the GS worker can latch a new frame between two reads). The present loop shows that picture with this layout on
++// every refresh until the next copy.
++static GsPresentWide s_uploadLayout{};
++
  static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
  {
      static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
-@@ -390,7 +598,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -390,7 +630,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
      if (needsLatch)
      {
@@ -14924,18 +16001,48 @@ index 45cb9d2..64a7662 100644
          s_lastPresentationTick = currentTick;
          s_hasLatchedInitialFrame = true;
      }
-@@ -414,7 +623,9 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
-                                                    &sourceFbp,
-                                                    &usedPreferredDisplaySource))
-     {
+@@ -407,14 +648,32 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+     uint32_t displayFbp = 0u;
+     uint32_t sourceFbp = 0u;
+     bool usedPreferredDisplaySource = false;
+-    if (!rt->gs().copyLatchedHostPresentationFrame(s_scratch,
+-                                                   width,
+-                                                   height,
+-                                                   &displayFbp,
+-                                                   &sourceFbp,
+-                                                   &usedPreferredDisplaySource))
+-    {
 -        Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
++    const bool widescreen = ps2xWidescreen(); // RAIDOU: 16:9 mode
++    GsPresentWide layout = widescreen ? gsPresentLatchedWide() : GsPresentWide{};
++    bool copied = rt->gs().copyLatchedHostPresentationFrame(s_scratch,
++                                                            width,
++                                                            height,
++                                                            &displayFbp,
++                                                            &sourceFbp,
++                                                            &usedPreferredDisplaySource);
++    if (widescreen)
++    {
++        // RAIDOU: 16:9 mode: a frame latched between the layout read and the copy: copy again, with its layout.
++        const GsPresentWide after = gsPresentLatchedWide();
++        if (after.wide != layout.wide || after.u0 != layout.u0 || after.u1 != layout.u1)
++        {
++            s_scratch.clear();
++            copied = rt->gs().copyLatchedHostPresentationFrame(s_scratch, width, height, &displayFbp, &sourceFbp,
++                                                               &usedPreferredDisplaySource);
++            layout = gsPresentLatchedWide();
++        }
++        s_uploadLayout = copied ? layout : GsPresentWide{};
++    }
++    if (!copied)
++    {
 +        // RAIDOU: black, as a PS2 shows while no display circuit is set up (the first ~5 s of boot, or whenever the
 +        // game turns PMODE off); upstream showed a magenta debug placeholder here.
 +        Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLACK);
          UpdateTexture(tex, blank.data);
          UnloadImage(blank);
          outWidth = FB_WIDTH;
-@@ -477,10 +688,379 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
+@@ -477,10 +736,382 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
      s_hasUploadedFrame = true;
  }
  
@@ -14961,7 +16068,7 @@ index 45cb9d2..64a7662 100644
 +        uint32_t lastCpuWidth = FB_WIDTH, lastCpuHeight = DEFAULT_DISPLAY_HEIGHT;
 +    };
 +    HostPresent g_hostPresent;
-+    bool hostPresentGlFrame(Texture2D &, uint32_t &, uint32_t &, float &) { return false; }
++    bool hostPresentGlFrame(Texture2D &, uint32_t &, uint32_t &, float &, float &, float &) { return false; }
 +    void hostPresentAfterSwap() {}
 +}
 +#else
@@ -15138,7 +16245,8 @@ index 45cb9d2..64a7662 100644
 +    // PS2X_PRESENT=gl, before BeginDrawing: the picture of this refresh. false = take the CPU latch slot
 +    // (UploadFrame): before the GS worker's first ring entry, and for good once GL presentation failed. true with
 +    // `tex` untouched = keep the last CPU picture (the ring's first entry is not complete yet).
-+    bool hostPresentGlFrame(Texture2D &tex, uint32_t &width, uint32_t &height, float &aspect)
++    // RAIDOU: `u0` / `u1`: the columns of the picture shown (16:9 mode crop, PS2X_WIDESCREEN_FIT), fractions of `width`.
++    bool hostPresentGlFrame(Texture2D &tex, uint32_t &width, uint32_t &height, float &aspect, float &u0, float &u1)
 +    {
 +        HostPresent &p = g_hostPresent;
 +        ++p.presents;
@@ -15192,6 +16300,8 @@ index 45cb9d2..64a7662 100644
 +        width = picture.width;
 +        height = picture.height;
 +        aspect = picture.aspect;
++        u0 = picture.u0;
++        u1 = picture.u1;
 +        return true;
 +    }
 +
@@ -15315,7 +16425,7 @@ index 45cb9d2..64a7662 100644
  
      m_eeScheduler = std::make_unique<EeScheduler>(*this);
  
-@@ -500,11 +1080,12 @@ PS2Runtime::PS2Runtime()
+@@ -500,11 +1131,12 @@ PS2Runtime::PS2Runtime()
      m_guestHeapBlocks.clear();
      m_guestHeapBase = kGuestHeapDefaultBase;
      m_guestHeapEnd = kGuestHeapDefaultBase;
@@ -15331,7 +16441,7 @@ index 45cb9d2..64a7662 100644
  }
  
  void PS2Runtime::setDebugUiCallbacks(DebugUiCallback initCallback,
-@@ -529,6 +1110,10 @@ PS2Runtime::~PS2Runtime()
+@@ -529,6 +1161,10 @@ PS2Runtime::~PS2Runtime()
      try
      {
          requestStop();
@@ -15342,7 +16452,7 @@ index 45cb9d2..64a7662 100644
          m_iopSubsystem.reset();
          m_iopHost.reset();
  #if defined(PLATFORM_VITA)
-@@ -605,9 +1190,57 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
+@@ -605,9 +1241,57 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
      m_iopSubsystem->onSifTransfer(transfer);
  }
  
@@ -15401,7 +16511,7 @@ index 45cb9d2..64a7662 100644
  }
  
  void PS2Runtime::resetIop()
-@@ -664,12 +1297,50 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -664,12 +1348,50 @@ bool PS2Runtime::syncCoreSubsystems()
          return true;
      }
  
@@ -15453,7 +16563,7 @@ index 45cb9d2..64a7662 100644
                                       R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
                                       if (!cpuContext)
                                       {
-@@ -679,15 +1350,92 @@ bool PS2Runtime::syncCoreSubsystems()
+@@ -679,15 +1401,92 @@ bool PS2Runtime::syncCoreSubsystems()
                                           (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                       m_vu1.state().tBitEnabled =
                                           (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
@@ -15549,8 +16659,16 @@ index 45cb9d2..64a7662 100644
                                       R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
                                       if (!cpuContext)
                                       {
-@@ -735,8 +1483,23 @@ bool PS2Runtime::initialize(const char *title)
-         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
+@@ -732,11 +1531,30 @@ bool PS2Runtime::initialize(const char *title)
+         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
+ #else
+         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+-        InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
++        {
++            int windowWidth = HOST_WINDOW_WIDTH, windowHeight = HOST_WINDOW_HEIGHT; // RAIDOU: 16:9 mode / PS2X_WINDOW
++            hostWindowSize(windowWidth, windowHeight);
++            InitWindow(windowWidth, windowHeight, title);
++        }
          InitAudioDevice();
          m_audioBackend.setAudioReady(IsAudioDeviceReady());
 +        startSpu2AudioStream(m_iopSubsystem.get());
@@ -15573,7 +16691,7 @@ index 45cb9d2..64a7662 100644
          if (m_debugUiInitCallback)
          {
              m_debugUiInitCallback(*this, m_debugUiUserData);
-@@ -962,7 +1725,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -962,7 +1780,7 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
          std::lock_guard<std::mutex> lock(m_guestHeapMutex);
          if (!m_guestHeapConfigured)
          {
@@ -15582,7 +16700,7 @@ index 45cb9d2..64a7662 100644
              m_guestHeapSuggestedBase = std::min(suggestedHeapBase, hardLimit);
              m_guestHeapBase = m_guestHeapSuggestedBase;
              m_guestHeapEnd = m_guestHeapSuggestedBase;
-@@ -971,9 +1734,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
+@@ -971,9 +1789,8 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
      }
      {
          std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
@@ -15594,7 +16712,7 @@ index 45cb9d2..64a7662 100644
      }
  
      LoadedModule module;
-@@ -1064,6 +1826,13 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
+@@ -1064,6 +1881,13 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
          paths.cdRoot = paths.elfDirectory;
          paths.mcRoot = paths.elfDirectory / "mc0";
      }
@@ -15608,7 +16726,7 @@ index 45cb9d2..64a7662 100644
  
      setIoPaths(paths);
  }
-@@ -1324,6 +2093,49 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
+@@ -1324,6 +2148,49 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
          }
      }
  
@@ -15658,7 +16776,7 @@ index 45cb9d2..64a7662 100644
      if (firstReport && policy == MissingFunctionPolicy::BreakOnce)
      {
  #if defined(_MSC_VER)
-@@ -1622,13 +2434,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
+@@ -1622,13 +2489,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
      {
          normalized &= PS2_RAM_MASK;
      }
@@ -15674,7 +16792,7 @@ index 45cb9d2..64a7662 100644
      if (guestLimit == 0u || guestLimit > hardLimit)
      {
          return hardLimit;
-@@ -1804,6 +2616,16 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
+@@ -1804,6 +2671,16 @@ void PS2Runtime::freeGuestBlockLocked(uint32_t guestAddr)
      coalesceGuestHeapLocked();
  }
  
@@ -15691,7 +16809,7 @@ index 45cb9d2..64a7662 100644
  void PS2Runtime::configureGuestHeap(uint32_t guestBase, uint32_t guestLimit)
  {
      std::lock_guard<std::mutex> lock(m_guestHeapMutex);
-@@ -2361,6 +3183,11 @@ void PS2Runtime::run()
+@@ -2361,6 +3238,11 @@ void PS2Runtime::run()
      Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
      Texture2D frameTex = LoadTextureFromImage(blank);
      UnloadImage(blank);
@@ -15703,7 +16821,7 @@ index 45cb9d2..64a7662 100644
  
      std::atomic<bool> gameThreadFinished{false};
  
-@@ -2410,6 +3237,10 @@ void PS2Runtime::run()
+@@ -2410,6 +3292,10 @@ void PS2Runtime::run()
                                                 << " gp=0x" << dbgGp
                                                 << " dispfb1=0x" << gs.dispfb1
                                                 << " display1=0x" << gs.display1
@@ -15714,7 +16832,7 @@ index 45cb9d2..64a7662 100644
                                                 << std::dec
                                                 << " activeThreads=" << eeSnapshot.threads.size()
                                                 << " dma=" << curDma
-@@ -2417,34 +3248,66 @@ void PS2Runtime::run()
+@@ -2417,34 +3303,81 @@ void PS2Runtime::run()
                                                 << " gsw=" << curGs
                                                 << " vif=" << curVif
                                                 << std::endl);
@@ -15739,7 +16857,8 @@ index 45cb9d2..64a7662 100644
 -        UploadFrame(frameTex, this, presentWidth, presentHeight);
 +        Texture2D presentTex = frameTex; // RAIDOU: a presentation ring texture with PS2X_PRESENT=gl
 +        float presentAspect = 0.0f;      // RAIDOU: 0 = gsPresentDisplayAspect of the picture size
-+        if (!g_hostPresent.gl || !hostPresentGlFrame(presentTex, presentWidth, presentHeight, presentAspect))
++        float presentU0 = 0.0f, presentU1 = 1.0f; // RAIDOU: 16:9 mode: columns of the picture shown (fractions)
++        if (!g_hostPresent.gl || !hostPresentGlFrame(presentTex, presentWidth, presentHeight, presentAspect, presentU0, presentU1))
 +        {
 +            UploadFrame(frameTex, this, presentWidth, presentHeight);
 +            g_hostPresent.lastCpuWidth = presentWidth; // RAIDOU: kept on screen until the ring's first entry is ready
@@ -15762,13 +16881,28 @@ index 45cb9d2..64a7662 100644
 -        const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
 -        const float dstWidth = srcWidth * scale;
 -        const float dstHeight = srcHeight * scale;
+-        const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
 +        // RAIDOU: 4:3 (PS2X_ASPECT=raw: square pixels), decided in one place (gsPresentDisplayAspect) for both
-+        // presenters; a ring entry carries the aspect its compositor chose.
-+        const float displayAspect = presentAspect > 0.0f ? presentAspect : gsPresentDisplayAspect(presentWidth, presentHeight);
++        // presenters; a ring entry carries the aspect its compositor chose. 16:9 mode: frames drawn for 16:9 at
++        // 16:9, the rest 4:3 (pillarboxed by the min() below), cropped to [u0, u1] with PS2X_WIDESCREEN_FIT; the CPU
++        // presenter takes the layout UploadFrame read together with the picture in the frame texture.
++        float displayAspect = presentAspect;
++        if (displayAspect <= 0.0f)
++        {
++            if (ps2xWidescreen())
++            {
++                const GsPresentWide layout = s_uploadLayout; // RAIDOU: the frame texture's own (UploadFrame)
++                presentU0 = layout.u0;
++                presentU1 = layout.u1;
++                displayAspect = gsPresentDisplayAspect(presentWidth, presentHeight, layout.wide) * (layout.u1 - layout.u0);
++            }
++            else
++                displayAspect = gsPresentDisplayAspect(presentWidth, presentHeight);
++        }
 +        const float scale = std::min(screenWidth / displayAspect, screenHeight);
 +        const float dstWidth = scale * displayAspect;
 +        const float dstHeight = scale;
-         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
++        const Rectangle srcRect{presentU0 * srcWidth, 0.0f, (presentU1 - presentU0) * srcWidth, srcHeight};
          const Rectangle dstRect{
              (screenWidth - dstWidth) * 0.5f,
              (screenHeight - dstHeight) * 0.5f,
@@ -15786,7 +16920,7 @@ index 45cb9d2..64a7662 100644
  
          if (WindowShouldClose())
          {
-@@ -2459,6 +3322,11 @@ void PS2Runtime::run()
+@@ -2459,6 +3392,11 @@ void PS2Runtime::run()
      {
          gameThread.join();
      }
@@ -19874,16 +21008,17 @@ index 0000000..ade37d3
 +    }
 +}
 diff --git a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
-index f19e281..d2afe76 100644
+index f19e281..9287cea 100644
 --- a/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
 +++ b/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp
-@@ -1,10 +1,14 @@
+@@ -1,10 +1,15 @@
  #include "runtime/ps2_vu1.h"
 +#if defined(_MSC_VER)
 +#include <intrin.h>
 +#endif
  #include "runtime/gs/ps2_gif_arbiter.h"
  #include "runtime/gs/gs_frontend.h"
++#include "runtime/gs/gs_widescreen.h" // RAIDOU: ps2GsNoteGifPath (16:9 mode)
  #include "runtime/ps2_memory.h"
  #include "ps2_vu1_detail.h"
  
@@ -19892,7 +21027,7 @@ index f19e281..d2afe76 100644
  #include <cfenv>
  #include <cmath>
  #include <cstdio>
-@@ -13,6 +17,21 @@
+@@ -13,6 +18,21 @@
  #include <filesystem>
  #include <limits>
  #include <ps2_log.h>
@@ -19914,7 +21049,7 @@ index f19e281..d2afe76 100644
  
  namespace
  {
-@@ -20,6 +39,49 @@ namespace
+@@ -20,6 +40,49 @@ namespace
      {
          return static_cast<uint8_t>(1u << (3u - component));
      }
@@ -19964,7 +21099,7 @@ index f19e281..d2afe76 100644
  }
  
  void VU1Interpreter::addVfRead(InstructionUsage &usage, uint8_t reg, uint8_t lanes)
-@@ -66,20 +128,65 @@ VU1Interpreter::VU1Interpreter(Unit unit)
+@@ -66,20 +129,65 @@ VU1Interpreter::VU1Interpreter(Unit unit)
  
  void VU1Interpreter::resetScheduler()
  {
@@ -20044,7 +21179,7 @@ index f19e281..d2afe76 100644
      m_nextWriteSequence = 0;
      m_efuResourceReady = 0;
      m_workingClip = m_state.clip;
-@@ -106,23 +213,6 @@ float VU1Interpreter::broadcast(const float *vf, uint8_t bc)
+@@ -106,23 +214,6 @@ float VU1Interpreter::broadcast(const float *vf, uint8_t bc)
      return normalizeOperand(vf[bc & 3u]);
  }
  
@@ -20068,7 +21203,7 @@ index f19e281..d2afe76 100644
  float VU1Interpreter::normalizeResult(float value, uint32_t &laneFlags) const
  {
      uint32_t bits = 0;
-@@ -203,6 +293,20 @@ void VU1Interpreter::normalizeFmacResult(float *result, uint8_t dest,
+@@ -203,6 +294,20 @@ void VU1Interpreter::normalizeFmacResult(float *result, uint8_t dest,
          if ((dest & laneForComponent(component)) == 0u)
              continue;
  
@@ -20089,7 +21224,7 @@ index f19e281..d2afe76 100644
          long double exactResult = 0.0L;
          if (calculateFmacExactResult(component, exactResult))
          {
-@@ -478,6 +582,17 @@ uint32_t VU1Interpreter::calculateFmacProductSticky(uint8_t dest) const
+@@ -478,6 +583,17 @@ uint32_t VU1Interpreter::calculateFmacProductSticky(uint8_t dest) const
          }
  
          float product = left * right;
@@ -20107,7 +21242,7 @@ index f19e281..d2afe76 100644
          const long double exactProduct = static_cast<long double>(left) * static_cast<long double>(right);
          const uint8_t productFlags = normalizeFmacExactResult(product, exactProduct);
          // Product-sum instructions report Z/S/U/O from the add/subtract result
-@@ -514,15 +629,7 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
+@@ -514,15 +630,7 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
          status |= flags;
      }
  
@@ -20124,7 +21259,7 @@ index f19e281..d2afe76 100644
      if (!entry)
      {
          reportReservedInstruction(true, 0xFFFFFFFFu);
-@@ -532,7 +639,7 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
+@@ -532,7 +640,7 @@ void VU1Interpreter::updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest,
      *entry = {};
      entry->valid = true;
      entry->issueCycle = m_cycle;
@@ -20133,7 +21268,7 @@ index f19e281..d2afe76 100644
      entry->mac = mac;
      entry->status = status;
      entry->extraSticky = extraSticky;
-@@ -544,7 +651,8 @@ void VU1Interpreter::applyFmacDest(float *dst, float *result, uint8_t dest)
+@@ -544,7 +652,8 @@ void VU1Interpreter::applyFmacDest(float *dst, float *result, uint8_t dest)
  {
      uint8_t laneFlags[4]{};
      normalizeFmacResult(result, dest, laneFlags);
@@ -20143,7 +21278,7 @@ index f19e281..d2afe76 100644
      applyDest(dst, result, dest);
  }
  
-@@ -552,7 +660,8 @@ void VU1Interpreter::applyFmacDestAcc(float *result, uint8_t dest)
+@@ -552,7 +661,8 @@ void VU1Interpreter::applyFmacDestAcc(float *result, uint8_t dest)
  {
      uint8_t laneFlags[4]{};
      normalizeFmacResult(result, dest, laneFlags);
@@ -20153,7 +21288,7 @@ index f19e281..d2afe76 100644
      applyDestAcc(result, dest);
  }
  
-@@ -564,18 +673,16 @@ void VU1Interpreter::queueFsset(uint16_t immediate)
+@@ -564,18 +674,16 @@ void VU1Interpreter::queueFsset(uint16_t immediate)
              entry.writesStatus = false;
      }
  
@@ -20181,7 +21316,7 @@ index f19e281..d2afe76 100644
      }
      reportReservedInstruction(false, 0xFFFFFFFEu);
  }
-@@ -583,18 +690,16 @@ void VU1Interpreter::queueFsset(uint16_t immediate)
+@@ -583,18 +691,16 @@ void VU1Interpreter::queueFsset(uint16_t immediate)
  void VU1Interpreter::queueClip(uint32_t clip)
  {
      m_workingClip = ((m_workingClip << 6) | (clip & 0x3Fu)) & 0xFFFFFFu;
@@ -20209,7 +21344,7 @@ index f19e281..d2afe76 100644
      }
      reportReservedInstruction(true, 0xFFFFFFFDu);
  }
-@@ -607,18 +712,16 @@ void VU1Interpreter::queueFcset(uint32_t clip)
+@@ -607,18 +713,16 @@ void VU1Interpreter::queueFcset(uint32_t clip)
          if (entry.valid && entry.issueCycle == m_cycle)
              entry.writesClip = false;
      }
@@ -20237,7 +21372,7 @@ index f19e281..d2afe76 100644
      }
      reportReservedInstruction(false, 0xFFFFFFFAu);
  }
-@@ -628,7 +731,7 @@ void VU1Interpreter::queueQ(float value, uint32_t latency, uint32_t statusDi)
+@@ -628,7 +732,7 @@ void VU1Interpreter::queueQ(float value, uint32_t latency, uint32_t statusDi)
      uint32_t ignoredFlags = 0u;
      value = normalizeResult(value, ignoredFlags);
      m_fdiv.valid = true;
@@ -20246,7 +21381,7 @@ index f19e281..d2afe76 100644
      m_fdiv.value = value;
      m_fdiv.statusDi = statusDi & 0x30u;
  }
-@@ -642,7 +745,7 @@ void VU1Interpreter::queueP(float value, uint32_t latency)
+@@ -642,7 +746,7 @@ void VU1Interpreter::queueP(float value, uint32_t latency)
          if (!entry.valid)
          {
              entry.valid = true;
@@ -20255,7 +21390,7 @@ index f19e281..d2afe76 100644
              entry.value = value;
              // EFU throughput is one cycle shorter than result visibility.
              m_efuResourceReady = m_cycle + (latency > 0u ? latency - 1u : 0u);
-@@ -659,7 +762,7 @@ void VU1Interpreter::queueStore(uint32_t address, const uint32_t words[4], uint8
+@@ -659,7 +763,7 @@ void VU1Interpreter::queueStore(uint32_t address, const uint32_t words[4], uint8
          if (!store.valid)
          {
              store.valid = true;
@@ -20264,7 +21399,7 @@ index f19e281..d2afe76 100644
              store.address = address;
              store.laneMask = laneMask;
              std::copy(words, words + 4, store.words.begin());
-@@ -680,7 +783,7 @@ void VU1Interpreter::queueVfWrite(uint8_t reg, uint8_t laneMask,
+@@ -680,7 +784,7 @@ void VU1Interpreter::queueVfWrite(uint8_t reg, uint8_t laneMask,
          {
              write = {};
              write.valid = true;
@@ -20273,7 +21408,7 @@ index f19e281..d2afe76 100644
              write.sequence = ++m_nextWriteSequence;
              write.reg = reg;
              write.laneMask = laneMask;
-@@ -706,7 +809,7 @@ void VU1Interpreter::queueViWrite(uint8_t reg, int32_t value, uint32_t latency)
+@@ -706,7 +810,7 @@ void VU1Interpreter::queueViWrite(uint8_t reg, int32_t value, uint32_t latency)
          {
              write = {};
              write.valid = true;
@@ -20282,7 +21417,7 @@ index f19e281..d2afe76 100644
              write.sequence = ++m_nextWriteSequence;
              write.reg = reg;
              write.value = value;
-@@ -727,7 +830,7 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
+@@ -727,7 +831,7 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
          {
              write = {};
              write.valid = true;
@@ -20291,7 +21426,7 @@ index f19e281..d2afe76 100644
              write.sequence = ++m_nextWriteSequence;
              write.laneMask = laneMask;
              std::copy(value, value + 4, write.value.begin());
-@@ -744,10 +847,17 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
+@@ -744,10 +848,17 @@ void VU1Interpreter::queueAccWrite(uint8_t laneMask, const float value[4], uint3
  
  void VU1Interpreter::commitReadyPipelines()
  {
@@ -20312,7 +21447,7 @@ index f19e281..d2afe76 100644
  
          if (entry.writesMac)
              m_state.mac = entry.mac;
-@@ -762,9 +872,12 @@ void VU1Interpreter::commitReadyPipelines()
+@@ -762,9 +873,12 @@ void VU1Interpreter::commitReadyPipelines()
          }
          if (entry.writesClip)
              m_state.clip = entry.clip;
@@ -20327,7 +21462,7 @@ index f19e281..d2afe76 100644
      if (m_fdiv.valid && m_fdiv.readyCycle <= m_cycle)
      {
          m_state.q = m_fdiv.value;
-@@ -782,6 +895,14 @@ void VU1Interpreter::commitReadyPipelines()
+@@ -782,6 +896,14 @@ void VU1Interpreter::commitReadyPipelines()
          }
      }
  
@@ -20342,7 +21477,7 @@ index f19e281..d2afe76 100644
      for (PendingStore &store : m_storePipeline)
      {
          if (!store.valid || store.readyCycle > m_cycle)
-@@ -800,6 +921,14 @@ void VU1Interpreter::commitReadyPipelines()
+@@ -800,6 +922,14 @@ void VU1Interpreter::commitReadyPipelines()
          store = {};
      }
  
@@ -20357,7 +21492,7 @@ index f19e281..d2afe76 100644
      for (PendingVfWrite &write : m_vfWritePipeline)
      {
          if (!write.valid || write.readyCycle > m_cycle)
-@@ -815,6 +944,14 @@ void VU1Interpreter::commitReadyPipelines()
+@@ -815,6 +945,14 @@ void VU1Interpreter::commitReadyPipelines()
          write = {};
      }
  
@@ -20372,7 +21507,7 @@ index f19e281..d2afe76 100644
      for (PendingViWrite &write : m_viWritePipeline)
      {
          if (!write.valid || write.readyCycle > m_cycle)
-@@ -824,6 +961,14 @@ void VU1Interpreter::commitReadyPipelines()
+@@ -824,6 +962,14 @@ void VU1Interpreter::commitReadyPipelines()
          write = {};
      }
  
@@ -20387,7 +21522,7 @@ index f19e281..d2afe76 100644
      for (PendingAccWrite &write : m_accWritePipeline)
      {
          if (!write.valid || write.readyCycle > m_cycle)
-@@ -838,6 +983,16 @@ void VU1Interpreter::commitReadyPipelines()
+@@ -838,6 +984,16 @@ void VU1Interpreter::commitReadyPipelines()
          }
          write = {};
      }
@@ -20404,7 +21539,7 @@ index f19e281..d2afe76 100644
  }
  
  void VU1Interpreter::progressXgkick()
-@@ -857,11 +1012,19 @@ void VU1Interpreter::progressXgkick()
+@@ -857,11 +1013,19 @@ void VU1Interpreter::progressXgkick()
          }
  
          const uint32_t qwordOffset = m_xgkick.copiedBytes;
@@ -20429,7 +21564,7 @@ index f19e281..d2afe76 100644
          m_xgkick.copiedBytes += 16u;
  
          if (m_xgkick.currentTagEnd == 0u)
-@@ -919,7 +1082,9 @@ void VU1Interpreter::finishXgkick()
+@@ -919,10 +1083,15 @@ void VU1Interpreter::finishXgkick()
      if (!m_xgkick.active)
          return;
  
@@ -20439,8 +21574,14 @@ index f19e281..d2afe76 100644
 +    else if (m_activeMemory)
          m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
      else if (m_activeGs)
++    {
++        ps2GsNoteGifPath(1u); // RAIDOU: 16:9 mode: XGKICK is PATH1
          m_activeGs->processGIFPacket(m_xgkick.packet.data(), m_xgkick.totalBytes);
-@@ -932,7 +1097,39 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
++    }
+     m_xgkick.active = false;
+ }
+ 
+@@ -932,7 +1101,39 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
          return;
  
      const uint32_t sourceAddress = (qwordAddress * 16u) % m_activeVuDataSize;
@@ -20481,7 +21622,7 @@ index f19e281..d2afe76 100644
      m_xgkick.active = true;
      m_xgkick.sourceAddress = sourceAddress;
      m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.
-@@ -945,8 +1142,10 @@ void VU1Interpreter::advanceOneCycle()
+@@ -945,8 +1146,10 @@ void VU1Interpreter::advanceOneCycle()
      m_state.cycles = m_cycle;
      // LSU commits become visible at the cycle boundary before PATH1 consumes
      // its next qword from VU memory.
@@ -20494,7 +21635,7 @@ index f19e281..d2afe76 100644
  }
  
  void VU1Interpreter::advanceTo(uint64_t targetCycle)
-@@ -982,99 +1181,105 @@ bool VU1Interpreter::pipelinesPending() const
+@@ -982,99 +1185,105 @@ bool VU1Interpreter::pipelinesPending() const
  
  void VU1Interpreter::flushPipelines()
  {
@@ -20676,7 +21817,7 @@ index f19e281..d2afe76 100644
  VU1Interpreter::InstructionUsage VU1Interpreter::decodeUpperUsage(uint32_t upper) const
  {
      InstructionUsage usage;
-@@ -1528,6 +1733,54 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::decodeInstructionPair(con
+@@ -1528,6 +1737,54 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::decodeInstructionPair(con
          if (decoded.lowerUsage.vfWrite.reg == upperWriteReg)
              decoded.suppressedLowerVf = upperWriteReg;
      }
@@ -20731,7 +21872,7 @@ index f19e281..d2afe76 100644
      return decoded;
  }
  
-@@ -1535,8 +1788,44 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
+@@ -1535,8 +1792,44 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
                                               const PS2Memory *memory, uint64_t generation)
  {
      const uint32_t pairCount = std::min<uint32_t>(codeSize / 8u, kMaxDecodedPairs);
@@ -20776,7 +21917,7 @@ index f19e281..d2afe76 100644
  
      m_cachedVuCode = vuCode;
      m_cachedMemory = memory;
-@@ -1545,17 +1834,20 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
+@@ -1545,17 +1838,20 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
      m_decodedCodeCacheValid = true;
  }
  
@@ -20800,7 +21941,7 @@ index f19e281..d2afe76 100644
  
      const uint64_t generation = m_unit == Unit::VU1 ? memory->getVU1CodeGeneration() : memory->getVU0CodeGeneration();
      if (!m_decodedCodeCacheValid ||
-@@ -1568,12 +1860,37 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::getDecodedInstructionPair
+@@ -1568,12 +1864,37 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::getDecodedInstructionPair
      }
      const uint32_t pairIndex = pc / 8u;
      if (pairIndex >= kMaxDecodedPairs)
@@ -20839,7 +21980,7 @@ index f19e281..d2afe76 100644
      RUNTIME_ERROR(
          "[VU" << (m_unit == Unit::VU1 ? "1" : "0")
                << " reserved " << (upper ? "upper" : "lower")
-@@ -1629,199 +1946,60 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1629,199 +1950,60 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
      m_activeGs = &gs;
      m_activeMemory = memory;
  
@@ -20950,8 +22091,7 @@ index f19e281..d2afe76 100644
 -            m_state.i = normalizeOperand(immediate);
 -        }
 -        else if (decoded.upperVfShadowReg != 0u)
-+        if (stepResult == 2)
-         {
+-        {
 -            float oldVf[4]{};
 -            float upperVf[4]{};
 -            std::memcpy(oldVf,
@@ -20997,7 +22137,8 @@ index f19e281..d2afe76 100644
 -            queueVfWrite(lowerWrite.reg, lowerWrite.lanes, newLowerVf, latency);
 -        }
 -        if (decoded.upperUsage.accWrite != 0u)
--        {
++        if (stepResult == 2)
+         {
 -            std::memcpy(newAcc, m_state.acc, sizeof(newAcc));
 -            std::memcpy(m_state.acc, oldAcc, sizeof(oldAcc));
 -            // ACC is forwarded to the next upper instruction. Its arithmetic
@@ -21079,7 +22220,7 @@ index f19e281..d2afe76 100644
      }
  
      if (programEnded)
-@@ -1832,7 +2010,34 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
+@@ -1832,7 +2014,34 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
          m_pendingHaltD = false;
          m_pendingHaltT = false;
      }

@@ -10924,3 +10924,52 @@ critical = [
   "_kDebugException", # Uses SIMD instructions
 ]
 
+# RAIDOU: 16:9 mode (PS2X_WIDESCREEN; NOTES.md "16:9 mode"). These instructions load constants from a table the
+# runtime keeps in unused EE kernel RAM (overrides/zz_raidou_overrides.cpp, kWsTable*, written before the game runs)
+# instead of immediates:
+#   0x7FF0 / 0x7FF4  left / right screen-x bounds of the background-cell test (0x1570C0, 0x1578A8)
+#   0x7FE8 / 0x7FEC  left / right screen-x bounds of the marker test (0x159C70)
+#   0x7FF8           particle spawn cone factor (0x242880)
+#   0x7FFC           0x13D008's x scale
+#   0x7FE4           factor on the screen-angle x delta of 0x2210A8 / 0x221218
+# With the mode off the table holds the game's own values (0.0, 512.0 / 0.0, 512.0 / 1.5 / 512.0 / 1.0), so every
+# compare and product is the same as before. In a frame drawn for 16:9: -85.333, 597.333 / -85.333, 597.333 (mode a
+# 0.0, 512.0) / 2.0 / 682.667 (mode a 512.0) / 1.333 (mode a 1.0). Only free registers are used (f29 is saved by 0x1570C0's
+# prologue and unused in its loops 2 and 3; f0 is reloaded before every use in 0x1578A8 / 0x159C70; in 0x2210A8 /
+# 0x221218 f13 is atan2's x argument, loaded with the factor in the bc1f delay slot both paths run and multiplied by
+# dx (f0, unchanged on both paths) in the jal's delay slot); no patched address is a branch target or a
+# function-table resume entry, and a moved branch keeps its target and its delay slot. Loop 1 of 0x1570C0 has no
+# spare register: its shared 0.0 (x left and y top) becomes the left bound and y+size is offset by it, then
+# recomputed before the row advance.
+[patches]
+instructions = [
+  { address = "0x00157340", value = "0xC41B7FF0" }, # 0x1570C0 loop 1: lwc1 $f27,0x7FF0($zero): left bound (was mtc1 $zero,$f27, x left and y top)
+  { address = "0x00157344", value = "0xC41D7FF4" }, # 0x1570C0 loop 1: lwc1 $f29,0x7FF4($zero): right bound (was lui $at,0x4400)
+  { address = "0x00157348", value = "0x461BC600" }, # 0x1570C0 loop 1: add.s $f24,$f24,$f27: y top test f24 < f27 stays y+size < 0 (was mtc1 $at,$f29)
+  { address = "0x00157418", value = "0x00000000" }, # 0x1570C0 loop 1: nop (was b 0x157428): f24 = y+size again at 0x157420 before mov.s $f22,$f24
+  { address = "0x00157558", value = "0xC41C7FF4" }, # 0x1570C0 loop 2: lwc1 $f28,0x7FF4($zero): right bound (was lui $at,0x4400)
+  { address = "0x0015755C", value = "0xC41D7FF0" }, # 0x1570C0 loop 2: lwc1 $f29,0x7FF0($zero): left bound (was mtc1 $at,$f28)
+  { address = "0x0015757C", value = "0x461DB834" }, # 0x1570C0 loop 2: c.lt.s $f23,$f29: x+size < left (was c.lt.s $f23,$f25)
+  { address = "0x00157750", value = "0xC41C7FF4" }, # 0x1570C0 loop 3: lwc1 $f28,0x7FF4($zero): right bound (was lui $at,0x4400)
+  { address = "0x00157754", value = "0xC41D7FF0" }, # 0x1570C0 loop 3: lwc1 $f29,0x7FF0($zero): left bound (was mtc1 $at,$f28)
+  { address = "0x00157774", value = "0x461DB834" }, # 0x1570C0 loop 3: c.lt.s $f23,$f29: x+size < left (was c.lt.s $f23,$f25)
+  { address = "0x00157A44", value = "0xC4007FF0" }, # 0x1578A8: lwc1 $f0,0x7FF0($zero): left bound (was c.lt.s $f23,$f27)
+  { address = "0x00157A48", value = "0x4600B834" }, # 0x1578A8: c.lt.s $f23,$f0: x+size < left (was bc1t 0x157C1C)
+  { address = "0x00157A4C", value = "0x45010073" }, # 0x1578A8: bc1t 0x157C1C, same target one slot later (was its delay slot lui $a0,0x47)
+  { address = "0x00157A50", value = "0x3C040047" }, # 0x1578A8: lui $a0,0x47, the delay slot (was lui $at,0x4400)
+  { address = "0x00157A54", value = "0xC4007FF4" }, # 0x1578A8: lwc1 $f0,0x7FF4($zero): right bound for 'right < x' at 0x157A58 (was mtc1 $at,$f0)
+  { address = "0x00242AD4", value = "0xC40C7FF8" }, # 0x242880: lwc1 $f12,0x7FF8($zero): spawn cone factor (was lui $at,0x3FC0)
+  { address = "0x00242AD8", value = "0x00000000" }, # 0x242880: nop (was mtc1 $at,$f12)
+  { address = "0x0013D010", value = "0xC4037FFC" }, # 0x13D008: lwc1 $f3,0x7FFC($zero): x scale (was lui $at,0x4400)
+  { address = "0x0013D014", value = "0x00000000" }, # 0x13D008: nop (was mtc1 $at,$f3)
+  { address = "0x00159DE8", value = "0xC4007FE8" }, # 0x159C70 marker test: lwc1 $f0,0x7FE8($zero): left bound (was c.lt.s $f1,$f24)
+  { address = "0x00159DEC", value = "0x46000834" }, # 0x159C70: c.lt.s $f1,$f0: x < left (was swc1 $f2,0x4($sp))
+  { address = "0x00159DF0", value = "0xE7A20004" }, # 0x159C70: swc1 $f2,0x4($sp), moved one slot (was bc1t 0x159E40)
+  { address = "0x00159DF4", value = "0x45010012" }, # 0x159C70: bc1t 0x159E40, same target one slot later (was its delay slot mov.s $f4,$f2)
+  { address = "0x00159DF8", value = "0x46001106" }, # 0x159C70: mov.s $f4,$f2, the delay slot (was lui $at,0x4400)
+  { address = "0x00159DFC", value = "0xC4007FEC" }, # 0x159C70: lwc1 $f0,0x7FEC($zero): right bound for 'right < x' at 0x159E00 (was mtc1 $at,$f0)
+  { address = "0x002211B8", value = "0xC40D7FE4" }, # 0x2210A8: lwc1 $f13,0x7FE4($zero): x delta factor, bc1f delay slot, both paths (was mov.s $f13,$f0)
+  { address = "0x002211E0", value = "0x46006B42" }, # 0x2210A8: mul.s $f13,$f13,$f0: atan2 x argument = dx * factor, the jal's delay slot (was nop)
+  { address = "0x00221328", value = "0xC40D7FE4" }, # 0x221218: lwc1 $f13,0x7FE4($zero): x delta factor, bc1f delay slot, both paths (was mov.s $f13,$f0)
+  { address = "0x00221350", value = "0x46006B42" }, # 0x221218: mul.s $f13,$f13,$f0: atan2 x argument = dx * factor, the jal's delay slot (was nop)
+]
